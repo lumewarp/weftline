@@ -26,10 +26,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::settings::ToolServerSettings;
+use crate::types::MAX_REQUEST_IMAGE_BYTES;
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(5);
+/// Room for the largest accepted images as base64, plus text. The default of rmcp
+/// (16 MiB) is already too small for those.
+const MAX_RESPONSE_BYTES: usize = MAX_REQUEST_IMAGE_BYTES / 3 * 4 + 8 * 1024 * 1024;
 const MAX_CONCURRENT_POSTS: usize = 64;
 
 #[derive(Clone)]
@@ -211,6 +215,8 @@ impl ServerManager {
             .reinit_on_expired_session(false);
         config.max_concurrent_requests = MAX_CONCURRENT_POSTS;
         config.retry_config = Arc::new(NeverRetry::default());
+        config.max_json_response_size = MAX_RESPONSE_BYTES;
+        config.max_sse_event_size = MAX_RESPONSE_BYTES;
         if let Some(token) = &self.settings.token {
             config = config.auth_header(token.expose());
         }

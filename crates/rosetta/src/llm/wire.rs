@@ -292,8 +292,30 @@ struct ErrorBody {
     message: Option<String>,
 }
 
+/// Some endpoints quote the request in their errors. Removes the image data.
+fn redact_base64(body: &str) -> String {
+    // Longer than any ID or token worth reading.
+    const MIN_RUN: usize = 100;
+    let is_base64 = |c: char| c.is_ascii_alphanumeric() || "+/=-_\\".contains(c);
+    let mut out = String::with_capacity(body.len().min(4096));
+    let mut rest = body;
+    while let Some(start) = rest.find(is_base64) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let len = rest.find(|c| !is_base64(c)).unwrap_or(rest.len());
+        if len >= MIN_RUN || out.ends_with("base64,") {
+            out.push_str("[data removed]");
+        } else {
+            out.push_str(&rest[..len]);
+        }
+        rest = &rest[len..];
+    }
+    out + rest
+}
+
 /// Shortens an error body for inclusion in `LlmError` without cutting mid-char.
 pub(crate) fn truncate_body(body: &str) -> String {
+    let body = redact_base64(body);
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return "<empty body>".to_owned();

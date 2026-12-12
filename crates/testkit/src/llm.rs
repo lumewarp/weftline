@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
@@ -256,6 +256,7 @@ impl FakeLlm {
         });
         let app = Router::new()
             .route("/v1/chat/completions", post(chat))
+            .layer(DefaultBodyLimit::disable())
             .with_state(inner.clone());
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await

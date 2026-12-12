@@ -70,9 +70,12 @@ fn default_config_path() -> PathBuf {
 }
 
 fn init_tracing() {
-    let filter =
-    // Our tool client reports connection problems itself, once per outage.
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,rmcp=off"));
+    let mut filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Our tool client reports connection problems itself, once per outage. At level
+    // trace, rmcp prints whole tool results.
+    if !std::env::var("RUST_LOG").is_ok_and(|value| value.contains("rmcp")) {
+        filter = filter.add_directive("rmcp=off".parse().expect("valid directive"));
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())

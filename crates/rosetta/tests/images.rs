@@ -833,3 +833,91 @@ async fn cancelled_blocked_timed_out_and_unknown_behave_as_before_with_vision_tr
     slow_gate.open();
     assert_eq!(count_stored_images(core.db_path()).await, 0);
 }
+
+#[tokio::test]
+async fn largest_accepted_images_arrive_and_one_more_is_left_out() {
+    const MIB: usize = 1024 * 1024;
+    let png = |size: usize| {
+        let mut bytes = png_bytes(7);
+        bytes.resize(size, 0x5A);
+        b64(&bytes)
+    };
+    let mcp = FakeMcp::start().await;
+    mcp.tool("shot_a", empty_schema())
+        .blocks(vec![
+            ToolContent::image(png(5 * MIB), "image/png"),
+            ToolContent::image(png(5 * MIB), "image/png"),
+            ToolContent::image(png(2 * MIB), "image/png"),
+            ToolContent::image(png(MIB), "image/png"),
+        ])
+        .register();
+    let llm = FakeLlm::start(Arc::new(|req: &ChatRequest| {
+        match req.tool_results().first() {
+            None => Reply::tool("demo__shot_a", json!({})),
+            Some(result) => Reply::text(format!("{}|{}", req.images().len(), result.text)),
+        }
+    }))
+    .await;
+    let mut core = CoreHarness::new(
+        &vision_config(llm.base_url(), mcp.url(), true, "20s"),
+        &[("prompt.md", "You inspect images.")],
+    );
+    core.start().await;
+    let done = run_once(&core, "s-large").await;
+    assert_eq!(done["type"], "run.completed", "{done}");
+    let text = done["data"]["text"].as_str().unwrap();
+    assert!(text.starts_with("3|[image image/png]\n"), "{text}");
+    assert!(text.ends_with("total image size limit exceeded]"), "{text}");
+}
+
+#[tokio::test]
+async fn image_data_in_an_endpoint_error_is_removed() {
+    let mcp = FakeMcp::start().await;
+    let image = b64(&png_bytes(9));
+    mcp.tool("shot_a", empty_schema())
+        .blocks(vec![ToolContent::image(&image, "image/png")])
+        .register();
+    let llm = FakeLlm::start(Arc::new(|req: &ChatRequest| {
+        if req.tool_results().is_empty() {
+            return Reply::tool("demo__shot_a", json!({}));
+        }
+        let data = req.images()[0].url.clone();
+        let long = "QUJD".repeat(200);
+        Reply::status(400, format!("cannot read {data} or {long} in messages.3"))
+    }))
+    .await;
+    let mut core = CoreHarness::new(
+        &vision_config(llm.base_url(), mcp.url(), true, "5s"),
+        &[("prompt.md", "You inspect images.")],
+    );
+    core.start().await;
+    let done = run_once(&core, "s-echo").await;
+    assert_eq!(done["type"], "run.failed");
+    let message = done["data"]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(
+            "cannot read data:image/png;base64,[data removed] or [data removed] in messages.3"
+        ),
+        "{message}"
+    );
+    assert!(!core.stderr().contains(&image));
+}
+
+/// Starts one run and returns the event that ended it.
+async fn run_once(core: &CoreHarness, session: &str) -> Value {
+    let mut cli = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+    cli.initialize(&[]).await;
+    cli.subscribe("events", json!({ "origin": "self", "types": ["run.*"] }))
+        .await;
+    cli.start_run(json!({
+        "agent": "assistant",
+        "session": session,
+        "request_id": format!("req-{session}"),
+        "input": [{ "type": "text", "text": "Look" }],
+    }))
+    .await;
+    cli.next_event_matching(DEFAULT_TIMEOUT, |ev| {
+        matches!(ev["type"].as_str(), Some("run.completed" | "run.failed"))
+    })
+    .await
+}
