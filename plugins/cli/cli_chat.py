@@ -450,9 +450,9 @@ async def amain(args: argparse.Namespace) -> int:
         done, _ = await asyncio.wait(
             {client_task, repl_task, quit_task}, return_when=asyncio.FIRST_COMPLETED
         )
-        if client_task in done:
+        for task in done - {quit_task}:
             try:
-                await client_task
+                await task
             except FatalError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 code = 1

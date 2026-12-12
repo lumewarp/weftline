@@ -273,8 +273,9 @@ def _validate_guest_path(path: str, *, allow_empty: bool = False) -> str:
         raise ValueError("path must be a string")
     if not path and not allow_empty:
         raise ValueError("path must not be empty")
-    if any(ch in path for ch in ("\x00", "\r", "\n")):
-        raise ValueError("path must not contain null or newline characters")
+    # The path is one line of the reply, also for readers that know more line breaks.
+    if "\x00" in path or len(f"{path}.".splitlines()) > 1:
+        raise ValueError("path must not contain null or line break characters")
     if len(path.encode("utf-8")) > MAX_PATH_BYTES:
         raise ValueError(f"path is longer than {MAX_PATH_BYTES} bytes")
     return path
@@ -367,6 +368,10 @@ def cmd_import(dest_path, file_name, expected_size):
     fd = None
     tmp = None
     try:
+        # Left by an import that was killed. A session has one call at a time.
+        for entry in os.listdir(parent):
+            if entry.startswith(".ws-import-"):
+                os.unlink(os.path.join(parent, entry))
         fd, tmp = tempfile.mkstemp(prefix=".ws-import-", dir=parent)
         os.fchmod(fd, 0o644)
         total = 0
@@ -424,6 +429,7 @@ def cmd_export(src_path, max_bytes):
     total = 0
     out = sys.stdout.buffer
     try:
+        before = os.fstat(fd)
         while True:
             want = min(65536, max_bytes - total + 1)
             chunk = os.read(fd, want)
@@ -433,6 +439,12 @@ def cmd_export(src_path, max_bytes):
                 fail(f"File grew past the {max_bytes}-byte limit while reading: {path}")
             out.write(chunk)
             total += len(chunk)
+        after = os.fstat(fd)
+        # Files in /proc have content but size 0.
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or (
+            after.st_size not in (0, total)
+        ):
+            fail(f"File changed while it was read. Wait for its writer, or copy it first: {path}")
         out.flush()
         sys.stderr.write(f"sent {total}\n")
     except OSError as exc:
@@ -611,10 +623,11 @@ def _change(state: _SessionState, call: Awaitable[Any], timeout: float) -> Any:
 
 async def _next_event(handle: Any, deadline: float) -> Any:
     """The next output or exit event of a program in the VM."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:  # output that already waits would never time out
+        raise _Deadline
     try:
-        event = await asyncio.wait_for(
-            handle.recv(), timeout=max(0.0, deadline - time.monotonic())
-        )
+        event = await asyncio.wait_for(handle.recv(), timeout=remaining)
     except asyncio.TimeoutError:
         raise _Deadline from None
     if event is None:
@@ -1428,15 +1441,15 @@ class SandboxManager:
             set_handle: Callable[[Any], None],
         ) -> ExportResult:
             started_at = time.monotonic()
-            handle = await self._start_helper(
-                sb, set_handle, Stdin.null(), "export", src_path, str(limit)
-            )
-            deadline = time.monotonic() + to
             stderr_buf = bytearray()
             pending = bytearray()
             exit_code: int | None = None
 
             async with file_store.open_writer(out_name, max_bytes=limit) as writer:
+                handle = await self._start_helper(
+                    sb, set_handle, Stdin.null(), "export", src_path, str(limit)
+                )
+                deadline = time.monotonic() + to
                 try:
                     while exit_code is None:
                         event = await _next_event(handle, deadline)
@@ -1449,11 +1462,10 @@ class SandboxManager:
                         if len(pending) >= CHUNK_SIZE or exit_code is not None:
                             await writer.write(bytes(pending))
                             pending.clear()
-                except (StorageFullError, FileTooLargeError) as exc:
-                    # Our own limit: end only the helper, so the VM stays up.
+                except (StorageFullError, FileTooLargeError):
                     with contextlib.suppress(Exception):
                         await _sdk(handle.kill(), timeout=1.0)
-                    raise HelperError(str(exc)) from exc
+                    raise
 
                 if exit_code != 0:
                     msg = stderr_buf.decode("utf-8", errors="replace").strip()
@@ -1461,10 +1473,7 @@ class SandboxManager:
                 # Something in the VM may have ended the helper halfway.
                 if bytes(stderr_buf).strip() != f"sent {writer.size}".encode():
                     raise HelperError("The file was not read completely. Try again.")
-                try:
-                    meta = await writer.commit()
-                except StorageFullError as exc:
-                    raise HelperError(str(exc)) from exc
+                meta = await writer.commit()
 
             duration = time.monotonic() - started_at
             _log(
@@ -1482,7 +1491,14 @@ class SandboxManager:
                 vm_is_new=vm_is_new,
             )
 
-        return await self._submit_call(session_id, timeout, _exec)
+        async def _exec_with_limits(*args: Any) -> ExportResult:
+            # Our own limit or disk, not a failure of the VM: it stays up.
+            try:
+                return await _exec(*args)
+            except (StorageFullError, FileTooLargeError) as exc:
+                raise HelperError(str(exc)) from exc
+
+        return await self._submit_call(session_id, timeout, _exec_with_limits)
 
     async def view_image(
         self,

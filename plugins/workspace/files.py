@@ -538,7 +538,7 @@ class FileStore:
         create_task = asyncio.create_task(asyncio.to_thread(self._create_temp_sync))
         try:
             tmp_path, fh = await asyncio.shield(create_task)
-        except BaseException:
+        except BaseException as exc:
             if not create_task.done():
                 await _run_uninterruptible(asyncio.wait({create_task}))
             if not create_task.cancelled() and create_task.exception() is None:
@@ -548,7 +548,7 @@ class FileStore:
                 )
             if reserved:
                 await _run_uninterruptible(self._release_reservation(reserved))
-            raise
+            raise _disk_error(exc)
         writer = FileWriter(self, safe_name, tmp_path, fh, reserved, limit)
         try:
             yield writer

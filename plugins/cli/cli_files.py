@@ -56,7 +56,7 @@ def format_export_hint(tool: object, outcome: object, text: object) -> str | Non
     file_id: str | None = None
     name: str | None = None
     size: int | None = None
-    for raw_line in text.splitlines():
+    for raw_line in text.split("\n"):
         key, sep, value = raw_line.partition(":")
         if not sep:
             continue

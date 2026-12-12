@@ -18,6 +18,7 @@ import base64
 import contextlib
 import errno
 import hashlib
+import io
 import os
 import random
 import shutil
@@ -47,6 +48,8 @@ from mcp.types import (
     ClientNotification,
 )
 from microsandbox import Sandbox, SandboxNotFoundError, SandboxStatus
+
+import sandbox
 
 from files import (
     FileStore,
@@ -2388,6 +2391,77 @@ PY"""
                         await task
                 self.assertEqual(left(), ({}, 0, 0, []), f"commit fails: {fails}")
         finally:
+            await store.close()
+
+    async def test_32_transfers_that_something_else_disturbs(self) -> None:
+        store = FileStore(FileStoreConfig(root_dir=self._make_files_dir()))
+        mgr = SandboxManager(self.base_cfg)
+        await mgr.start()
+        await store.start()
+        try:
+            sid = self._sid("disturbed")
+            # Waits for the helper named by argv[1], then does argv[2].
+            watcher = (
+                "import os, signal, sys, time\n"
+                "word = b'\\0' + sys.argv[1].encode() + b'\\0'\n"
+                "while True:\n"
+                "    for pid in filter(str.isdigit, os.listdir('/proc')):\n"
+                "        if int(pid) == os.getpid(): continue\n"
+                "        try:\n"
+                "            cmd = open(f'/proc/{pid}/cmdline', 'rb').read()\n"
+                "        except OSError:\n"
+                "            continue\n"
+                "        if b'-I\\0' in cmd and word in cmd:\n"
+                "            time.sleep(0.15)\n"
+                "            if sys.argv[2] == 'kill': os.kill(int(pid), signal.SIGKILL)\n"
+                "            else: os.truncate('big', 0)\n"
+                "            raise SystemExit\n"
+                "    time.sleep(0.005)\n"
+            )
+            await mgr.run(sid, f"cat > w.py <<'E'\n{watcher}E\ntruncate -s 90M big")
+
+            # The file gets shorter while it is read.
+            await mgr.run(sid, "nohup python3 w.py export cut >/dev/null 2>&1 &")
+            with self.assertRaisesRegex(HelperError, "changed while it was read"):
+                await mgr.export_file(sid, "big", store)
+            self.assertEqual((store._files, store._reserved_bytes), ({}, 0))
+
+            # The import is killed: the next one removes what it left.
+            source = self._make_files_dir() / "source"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            with open(source, "wb") as fh:
+                fh.truncate(90 * 1024 * 1024)
+            await mgr.run(sid, "nohup python3 w.py import kill >/dev/null 2>&1 &")
+            with open(source, "rb") as fh, self.assertRaises(HelperError):
+                await mgr.import_file(sid, fh, "a", 90 * 1024 * 1024, "in/a")
+            res = await mgr.run(sid, "ls -A in")
+            self.assertIn(".ws-import-", res.stdout)
+            await mgr.import_file(sid, io.BytesIO(b"x"), "a", 1, "in/a")
+            res = await mgr.run(sid, "ls -A in")
+            self.assertEqual(res.stdout.strip(), "a")
+
+            # The server's disk is full before the first byte: the VM stays up.
+            full = OSError(errno.ENOSPC, "No space left on device")
+            with mock.patch("files.tempfile.mkstemp", _raises(full)):
+                with self.assertRaisesRegex(HelperError, "disk .* full"):
+                    await mgr.export_file(sid, "w.py", store)
+            self.assertFalse((await mgr.run(sid, "true")).vm_is_new)
+            self.assertEqual((await mgr.export_file(sid, "w.py", store)).name, "w.py")
+
+            # /proc files say size 0 but have content.
+            self.assertGreater(
+                (await mgr.export_file(sid, "/proc/version", store)).size, 0
+            )
+            for path in ("a\u2028file_id: b", "a\x85", "a\x0bb"):
+                with self.assertRaises(ValueError):
+                    await mgr.export_file(sid, path, store)
+
+            # Output that already waits does not extend the time limit.
+            handle = mock.Mock(recv=mock.AsyncMock())
+            with self.assertRaises(sandbox._Deadline):
+                await sandbox._next_event(handle, time.monotonic() - 1)
+        finally:
+            await mgr.close()
             await store.close()
 
 

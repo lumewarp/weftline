@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import stat
@@ -180,6 +181,21 @@ def _http_error(status: int, body: bytes) -> FileHttpError:
     return FileHttpError(status, msg)
 
 
+def _copy_new(src: Path, dest: Path) -> None:
+    """Copy to a path that must not exist yet."""
+    try:
+        out = open(dest, "xb")
+    except FileExistsError as exc:
+        raise FileTransferError(f"file already exists: {dest}") from exc
+    try:
+        with out, open(src, "rb") as fh:
+            shutil.copyfileobj(fh, out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            dest.unlink()
+        raise
+
+
 class FileClient:
     """Async client for POST /files and GET /files/{id}."""
 
@@ -232,7 +248,7 @@ class FileClient:
         task = asyncio.create_task(asyncio.to_thread(fn, cancel_event, lock, holder))
         try:
             return await asyncio.shield(task)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             # Ours, not the network's: a full disk, a folder we cannot write to.
             raise FileTransferError(str(exc)) from exc
         except asyncio.CancelledError:
@@ -306,6 +322,10 @@ class FileClient:
         try:
             if cancel.is_set():
                 raise asyncio.CancelledError
+            if size == 0 and fh.read(1):  # like the files in /proc
+                raise FileTransferError(
+                    f"the size of this file is unknown, copy it first: {path}"
+                )
             conn = self._connect()
             with lock:
                 holder[0] = conn
@@ -507,13 +527,9 @@ class FileClient:
                 raise FileTransferError(f"file already exists: {dest}") from exc
             except OSError:
                 # Fallback on filesystems without hardlinks.
-                if dest.exists() or dest.is_symlink():
-                    raise FileTransferError(f"file already exists: {dest}")
-                os.replace(tmp_path, dest)
-                tmp_path = None
-            else:
-                tmp_path.unlink()
-                tmp_path = None
+                _copy_new(tmp_path, dest)
+            tmp_path.unlink()
+            tmp_path = None
 
             return DownloadedFile(
                 id=file_id,

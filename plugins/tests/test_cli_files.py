@@ -472,6 +472,29 @@ class FileClientTests(unittest.TestCase):
                     await client.download(fid, tmp)
             with self.assertRaises(FileTransferError):
                 await client.upload("nul\0byte")
+            with self.assertRaisesRegex(FileTransferError, "size of this file"):
+                await client.upload("/proc/version")
+            source = Path(tmp) / "a.txt"
+            source.write_bytes(b"content")
+            with self.assertRaises(FileTransferError):
+                await FileClient(f"{srv.url}/a b", srv.token).upload(source)
+
+            # A disk without hard links: still never overwrites.
+            no_links = mock.Mock(side_effect=OSError(errno.EPERM, "no links"))
+            with mock.patch("rosetta_files.os.link", no_links):
+                got = await client.download(fid, Path(tmp) / "new.txt")
+                self.assertEqual(got.path.read_bytes(), b"content")
+
+                def appears(*_: Any) -> None:
+                    (Path(tmp) / "race.txt").write_bytes(b"mine")
+                    raise OSError(errno.EPERM, "no links")
+
+                no_links.side_effect = appears
+                with self.assertRaisesRegex(FileTransferError, "already exists"):
+                    await client.download(fid, Path(tmp) / "race.txt")
+            self.assertEqual((Path(tmp) / "race.txt").read_bytes(), b"mine")
+            left = [p.name for p in Path(tmp).glob(".rosetta-dl-*")]
+            self.assertEqual(left, [])
 
     def test_sanitize_filename_edge_cases(self) -> None:
         self.assertEqual(sanitize_filename("../../etc/passwd"), "passwd")
