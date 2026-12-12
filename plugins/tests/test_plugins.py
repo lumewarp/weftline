@@ -1,7 +1,10 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["websockets>=15,<18", "mcp>=1.30,<2"]
+# dependencies = ["rosetta-plugin", "websockets>=15,<18", "mcp>=1.30,<2"]
+#
+# [tool.uv.sources]
+# rosetta-plugin = { path = "../client", editable = true }
 # ///
 """Tests for the example plugins, run with:
 
@@ -30,7 +33,7 @@ from typing import Any
 
 PLUGINS = Path(__file__).resolve().parents[1]
 WORKTREE = PLUGINS.parent
-sys.path.insert(0, str(PLUGINS))
+sys.path[:0] = [str(PLUGINS / "approval"), str(PLUGINS / "cli")]
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -1039,7 +1042,7 @@ class ProcessTests(unittest.TestCase):
         proc = await asyncio.create_subprocess_exec(
             "uv",
             "run",
-            str(PLUGINS / "cli_chat.py"),
+            str(PLUGINS / "cli" / "cli_chat.py"),
             "--agent",
             "assistant",
             "--session",
@@ -1092,7 +1095,7 @@ class ProcessTests(unittest.TestCase):
             proc = await asyncio.create_subprocess_exec(
                 "uv",
                 "run",
-                str(PLUGINS / "approval.py"),
+                str(PLUGINS / "approval" / "approval.py"),
                 cwd=str(WORKTREE),
                 env=env,
                 stdin=asyncio.subprocess.PIPE,
@@ -1155,7 +1158,7 @@ class ProcessTests(unittest.TestCase):
         proc = await asyncio.create_subprocess_exec(
             "uv",
             "run",
-            str(PLUGINS / "demo_tools.py"),
+            str(PLUGINS / "demo_tools" / "demo_tools.py"),
             cwd=str(WORKTREE),
             env=env,
             stdin=asyncio.subprocess.DEVNULL,

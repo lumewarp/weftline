@@ -5,7 +5,7 @@
 # ///
 """Demo MCP tools for examples/config/rosetta.yaml.
 
-    uv run plugins/demo_tools.py
+    uv run plugins/demo_tools/demo_tools.py
 
 Listens on http://127.0.0.1:8000/mcp (override the port with DEMO_PORT).
 `lookup` only reads made-up service state. `deploy` changes that in-memory

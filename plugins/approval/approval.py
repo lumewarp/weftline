@@ -1,11 +1,14 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["websockets>=15,<18"]
+# dependencies = ["rosetta-plugin"]
+#
+# [tool.uv.sources]
+# rosetta-plugin = { path = "../client", editable = true }
 # ///
 """Approve Rosetta `tool.before` hooks at a terminal.
 
-    APPROVAL_PLUGIN_TOKEN=... uv run plugins/approval.py
+    APPROVAL_PLUGIN_TOKEN=... uv run plugins/approval/approval.py
 
 ROSETTA_URL defaults to ws://127.0.0.1:8787/plugin/v1. Open requests are
 kept in APPROVAL_STATE (default .rosetta-approval.json) before the plugin

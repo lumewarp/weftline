@@ -1,0 +1,10 @@
+[project]
+name = "rosetta-plugin"
+version = "0.1.0"
+description = "Python client for the Rosetta plugin protocol"
+requires-python = ">=3.11"
+dependencies = ["websockets>=15,<18"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

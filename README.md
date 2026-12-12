@@ -91,7 +91,7 @@ Core 不會自己讀 `.env`。改了 `.env` 以後，要在跑 core 的 terminal
 ### 3.4 Terminal 1：demo tools
 
 ```bash
-uv run plugins/demo_tools.py
+uv run plugins/demo_tools/demo_tools.py
 ```
 
 預期看到：
@@ -148,7 +148,7 @@ RUST_LOG=info,rosetta=debug,rmcp=off ./target/release/rosetta --config examples/
 ### 3.6 Terminal 3：approval
 
 ```bash
-uv run plugins/approval.py
+uv run plugins/approval/approval.py
 ```
 
 這個 terminal 平常沒有輸出，等到 `demo.deploy` 需要核准時才會顯示內容。它會把未完成的核准寫入目前目錄的 `.rosetta-approval.json`，重啟後還在。這個檔案已在 `.gitignore` 裡。
@@ -156,7 +156,7 @@ uv run plugins/approval.py
 ### 3.7 Terminal 4：chat
 
 ```bash
-uv run plugins/cli_chat.py --agent assistant --session default
+uv run plugins/cli/cli_chat.py --agent assistant --session default
 ```
 
 預期看到 `>`。直接輸入文字就會開始一個 run。
@@ -298,7 +298,7 @@ Chat 和 approval 會自己重連；approval 可能保留原本的提示，也�
 
 ## 5. 寫自己的 plugin
 
-Plugin 協定在 [docs/protocol.md](docs/protocol.md)。Python 的 client 在 [plugins/rosetta_plugin.py](plugins/rosetta_plugin.py)，它處理 WebSocket、JSON-RPC id、重連、事件與 hook 呼叫。把這個檔案放在你自己的 plugin 旁邊。
+Plugin 協定在 [docs/protocol.md](docs/protocol.md)。Python 的 client 在 [plugins/client](plugins/client)，它處理 WebSocket、JSON-RPC id、重連、事件與 hook 呼叫。每個 plugin 各有一個資料夾，在檔案開頭用 `[tool.uv.sources]` 引用這個 client。如果 plugin 不在這個 repo，把 `rosetta_plugin.py` 複製到旁邊也可以。
 
 先在設定的 `plugins` 加上：
 
@@ -313,13 +313,16 @@ plugins:
 
 在 `.env` 加上 `HELLO_PLUGIN_TOKEN=$(openssl rand -hex 24)`，重新載入並重啟 core。
 
-建立 `hello.py`：
+建立 `plugins/hello/hello.py`：
 
 ```python
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["websockets>=15,<18"]
+# dependencies = ["rosetta-plugin"]
+#
+# [tool.uv.sources]
+# rosetta-plugin = { path = "../client", editable = true }
 # ///
 import asyncio, os
 from rosetta_plugin import RosettaClient
@@ -353,8 +356,7 @@ asyncio.run(main())
 
 ```bash
 set -a; source .env; set +a
-cd plugins
-ROSETTA_URL=ws://127.0.0.1:8787/plugin/v1 uv run hello.py
+ROSETTA_URL=ws://127.0.0.1:8787/plugin/v1 uv run plugins/hello/hello.py
 ```
 
 預期印出模型對「你好」的回覆，然後程式結束。這個 plugin 會自己觸發一個 run、訂閱自己的事件、處理完再 ack。

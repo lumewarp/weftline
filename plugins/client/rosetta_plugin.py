@@ -1,11 +1,7 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["websockets>=15,<18"]
-# ///
 """A small client for the Rosetta plugin protocol (docs/protocol.md).
 
-Copy this file next to a plugin. It owns the WebSocket, JSON-RPC ids, events,
+Plugins in this repository depend on this folder; elsewhere, copying this one
+file next to a plugin works too. It owns the WebSocket, JSON-RPC ids, events,
 hook calls and reconnecting. Core may call a hook while `initialize` is still
 outstanding: the reader starts first and core requests run in their own tasks.
 Events reach `on_event` one at a time, in arrival order.
