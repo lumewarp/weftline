@@ -1,0 +1,52 @@
+# A small working setup. Export LLM_BASE_URL, LLM_API_KEY, LLM_DEFAULT_MODEL,
+# CLI_PLUGIN_TOKEN and APPROVAL_PLUGIN_TOKEN before starting rosetta. Plugin
+# tokens are yours to choose: `openssl rand -hex 24` makes a good one.
+server:
+  listen: 127.0.0.1:8787
+  database: rosetta.sqlite
+
+models:
+  main:
+    base_url: ${LLM_BASE_URL}
+    api_key: ${LLM_API_KEY}
+    model: ${LLM_DEFAULT_MODEL}
+
+plugins:
+  cli:
+    token: ${CLI_PLUGIN_TOKEN}
+    allow: [trigger, subscribe]
+    agents: [assistant]
+  approval:
+    token: ${APPROVAL_PLUGIN_TOKEN}
+    allow: [subscribe, "hook:tool.before"]
+    agents: []
+
+tools:
+  demo:
+    url: http://127.0.0.1:8000/mcp
+
+agents:
+  assistant:
+    model: main
+    prompt: prompts/assistant.md
+    tools:
+      demo.lookup:
+        replay: safe
+      demo.deploy:
+        replay: unsafe
+    hooks:
+      - plugin: approval
+        point: tool.before
+        mode: gate
+        match: [demo.deploy]
+        timeout: 5s
+        on_failure: block
+
+limits:
+  llm:
+    concurrency: 4
+  queue:
+    max: 100
+  tools:
+    demo:
+      concurrency: 2
