@@ -71,7 +71,7 @@ fn default_config_path() -> PathBuf {
 
 fn init_tracing() {
     let filter =
-    // Our tool client reports connection problems itself, once per attempt.
+    // Our tool client reports connection problems itself, once per outage.
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,rmcp=off"));
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

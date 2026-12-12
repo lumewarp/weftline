@@ -280,20 +280,24 @@ impl ServerManager {
     }
 
     async fn background_loop(self: Arc<Self>) {
+        let mut reported = false;
         while !self.shutdown.is_cancelled() {
             if let Err(err) = self.ensure_connected().await {
                 let retry_at = self.outage().map_or_else(Instant::now, |o| o.retry_at);
-                debug!(
-                    server = %self.name,
-                    error = %err,
-                    "MCP tool server unavailable; retrying with backoff"
-                );
+                // Once per outage; the retries in between are only for debugging.
+                if reported {
+                    debug!(server = %self.name, error = %err, "MCP tool server still unavailable");
+                } else {
+                    warn!(server = %self.name, error = %err, "MCP tool server unavailable; retrying");
+                    reported = true;
+                }
                 tokio::select! {
                     _ = self.shutdown.cancelled() => break,
                     _ = tokio::time::sleep_until(retry_at.max(Instant::now() + INITIAL_BACKOFF)) => {}
                 }
                 continue;
             }
+            reported = false;
 
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
