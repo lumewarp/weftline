@@ -1,6 +1,7 @@
 # A small working setup. Export LLM_BASE_URL, LLM_API_KEY, LLM_DEFAULT_MODEL,
 # CLI_PLUGIN_TOKEN and APPROVAL_PLUGIN_TOKEN before starting rosetta. Plugin
 # tokens are yours to choose: `openssl rand -hex 24` makes a good one.
+# The workspace tool server is optional; core starts without it.
 server:
   listen: 127.0.0.1:8787
   database: rosetta.sqlite
@@ -24,6 +25,11 @@ plugins:
 tools:
   demo:
     url: http://127.0.0.1:8000/mcp
+  # See README section 5. WORKSPACE_TOKEN is optional, but when set it must
+  # match the value given to the workspace server container.
+  workspace:
+    url: http://127.0.0.1:8001/mcp
+    token: ${WORKSPACE_TOKEN:-}
 
 agents:
   assistant:
@@ -34,6 +40,11 @@ agents:
         replay: safe
       demo.deploy:
         replay: unsafe
+      workspace.run:
+        replay: unsafe
+        timeout: 330s
+        bind:
+          session_id: core.session_id
     hooks:
       - plugin: approval
         point: tool.before
@@ -50,3 +61,5 @@ limits:
   tools:
     demo:
       concurrency: 2
+    workspace:
+      concurrency: 4

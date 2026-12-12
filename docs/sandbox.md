@@ -1,174 +1,120 @@
-# 沙盒評估（草稿）
+# 沙盒：每個 session 一個 microVM
 
-> 狀態：設計評估，還沒有實作或測試。協定見 [protocol.md](protocol.md)。
+> 狀態：已實作，程式在 [plugins/workspace](../plugins/workspace)。這是目前採用的做法；沒有 KVM 的主機才用 Deno + Pyodide 備案。協定見 [protocol.md](protocol.md)。
 
 ## 結論
 
-協定撐得住「每個 Discord 使用者有自己的沙盒和人設」，而且 core 不需要認識沙盒。做法是寫一個 **workspace plugin**，它同時使用兩個接點：
+每個 session 一台 KVM microVM，使用 microsandbox 0.8.4（libkrun）。全部 VM 跑在同一個 sandbox container 裡；core 透過 MCP 呼叫 `workspace.run`，不需要認識 microVM。
 
-- **Hook**（`run.before`）：讀出這個人的 `SOUL.md`，補入 run
-- **Tool**（MCP）：按需啟動沙盒，執行程式、讀寫檔案
+- Agent loop、LLM 金鑰、權限、核准和事件紀錄都在 core。VM 只執行模型給的指令。
+- 一個 session 一台 VM。`/work` 在呼叫之間、VM 閒置關閉後、container 重啟後都還在。
+- VM 沒有網路，也讀不到 server 的環境變數、檔案或別的 VM。
+- 閒置 10 分鐘停止 VM；7 天沒有使用就刪除 VM 和 `/work`。
+- 同時最多 4 台 VM；超過時關掉最久沒用的閒置 VM。
+- 指令是 shell，不是只有 Python。VM 才是邊界，把語言限制成 Python 不會更安全。
 
-## Agent 在沙盒外，沙盒只放工作區
+## 為什麼是 microVM
 
-| | Agent loop 在 core（採用） | 每人的沙盒裡各跑一個 agent |
-|---|---|---|
-| LLM 金鑰 | 只在 core | 每個沙盒都拿得到，使用者的程式可能偷走 |
-| 純聊天 | 不用啟動沙盒 | 每個人都要有一個執行中的沙盒 |
-| 權限、核准、紀錄 | 由 core 統一執行 | 在使用者能動手腳的環境裡，不可信 |
-| 中斷後接續 | 用 core 的事件紀錄 | 每個沙盒要自己處理 |
+要的是完整的 Linux：shell、Python、套件、git。Pyodide（WASM）做不到這些；Landlock 這類行程沙盒則要自己補檔案和網路規則，先前的測試還看到 Landlock 沒擋住 UDP。
 
-對使用者來說，體驗仍然是「我有一個自己的環境」。
+microVM 用 KVM 當邊界，可以跑完整的 Linux，也可以用 `Network.none()` 明確斷網。代價是需要 `/dev/kvm`，而且 microsandbox 還是 beta。
 
-## 誰負責什麼
+## 架構
 
-| | 負責 |
-|---|---|
-| **Discord plugin** | 決定這次對話用哪個工作區、哪份人設，要不要共用也在這裡設定 |
-| **Workspace plugin** | 檔案怎麼存、怎麼載入、何時開關沙盒、同時寫入怎麼處理 |
-| **Core** | 把 Discord plugin 給的 ID 可靠地傳給 workspace plugin，不讓模型更改。不知道有沙盒或檔案 |
+```text
+core ── MCP/HTTP ──> server.py ──> session A 的 microVM  (/work)
+                         └────────> session B 的 microVM  (/work)
 
-Discord plugin 在 context 附上兩個 ID，內容由它自己決定：
-
-| 想要的效果 | `workspace_id` | `profile_id` |
-|---|---|---|
-| 全部共用 | `user-7` | `user-7` |
-| 檔案分開，人設共用 | `user-7/guild-3` | `user-7` |
-| 全部分開 | `user-7/guild-3` | `user-7/guild-3` |
-| 整個頻道共用檔案 | `channel-42` | `user-7` |
-
-更改共用方式只需要改 Discord plugin 的設定，core 和 workspace plugin 都不用動。
-
-## 三種檔案
-
-| 類型 | 內容 | 在沙盒裡 | 範圍 | 怎麼修改 |
-|---|---|---|---|---|
-| **可丟棄** | 程式、暫存檔、下載的 metrics | 可讀寫 | 一個 session | 直接寫，沙盒關閉就消失 |
-| **不可更新** | `SOUL.md`、`AGENT.md` | 唯讀 | `profile_id` | 只能由使用者修改，或 agent 提出後由使用者確認 |
-| **可修改** | `memory/`、`files/` | 唯讀副本 | `workspace_id` | 透過 `save_file` 存回 |
-
-「可修改」的檔案在沙盒裡也是唯讀副本，要保留成果時必須明確呼叫 `save_file`。這樣 `run_code` 只會動到暫存區，需要處理同時寫入的就只剩 `save_file`。
-
-代價是直接在原地修改大型專案會比較不方便，需要先複製到暫存區，再存回改過的檔案。
-
-## 按需啟用
-
-暫存目錄**一個 session 一個**，行程則每次執行才開。持久檔案放在沙盒外：
-
-1. 使用者傳訊息時，hook 直接從儲存讀取人設。**純聊天到這裡為止，不開沙盒。**
-2. 模型第一次呼叫 `run_code` 時才啟動沙盒，並由 workspace plugin 放入檔案副本。
-3. 執行完就結束行程，把記憶體還回去。同一個 session 的暫存目錄保留，下次執行還讀得到，但 Python 變數不會保留。
-4. Session 閒置一段時間後刪除暫存目錄，已存回的檔案不受影響。
-
-每次執行都要重新載入套件（pandas 約 4 秒），換來的是閒置時不占記憶體。
-
-Incident agent 用同一套機制，只是沒有 `workspace_id` 和 `profile_id`，所以只有可丟棄的檔案。
-
-## 同時使用的 race condition
-
-Core 讓同一個 session 依序執行，但同一個人的兩個 session 會同時進行，並可能共用檔案。這由 workspace plugin 處理：
-
-| 情況 | 處理 |
-|---|---|
-| 兩邊同時跑程式 | 各有自己的沙盒和暫存區，互不影響 |
-| 兩邊都讀了 v1，先後存回 | `save_file` 要帶讀到的版本。第一個成功變成 v2，第二個收到 `conflict`，由模型重讀後再改 |
-| 兩邊同時新增記憶 | 每則記憶是獨立檔案，只新增，不互相覆蓋 |
-| 對話途中人設被修改 | 進行中的 run 用開始時的版本，下一個 run 才用新版 |
-| 讀到寫一半的檔案 | 先寫入暫存檔，完成後一次替換 |
-| 同一個 session 重疊執行 | 以 session 為單位加鎖，一次只有一個行程使用暫存目錄 |
-| 正要刪除暫存目錄時又有呼叫 | 用同一把鎖，刪除前再確認沒有執行中的工作 |
-| Core 重啟，但沙盒裡的程式還在跑 | 用 `call_id` 認出是同一次執行。新的執行要等舊的結束或先終止它 |
-
-不採用「同一個人一次只能跑一個 run」，因為一個長任務會卡住他其他頻道的對話；而且等待核准的 run 不占名額，這個限制也擋不住所有情況。
-
-## 人設不是權限
-
-`SOUL.md` 是使用者能寫的內容，所以要當成不可信的資料：
-
-- 寫「你可以重啟伺服器」沒有作用。可用的工具只由 core 的設定決定。
-- 它排在 agent 的 `prompt` 之後，也不能改模型或限制。
-- **Agent 要改 `SOUL.md` 或 `AGENT.md` 時，需要使用者確認。** 否則它讀到的惡意網頁或訊息，可能把指令寫進去，之後每次對話都生效。
-- `memory/` 可以讓 agent 自己寫，但只以 `background` 補入，不當成指示。
-
-確認流程使用 `tool.before` 的核准 hook。確認的人必須是人設的擁有者。
-
-## 設定範例
-
-```yaml
-plugins:
-  workspace:
-    token: ${WORKSPACE_PLUGIN_TOKEN}
-    allow: ["hook:run.before"]
-    context: [discord.profile_id, discord.workspace_id]
-
-tools:
-  workspace:
-    url: http://workspace:8000/mcp
-
-agents:
-  discord-bot:
-    tools:
-      workspace.run_code:
-        bind:
-          session_id: core.session_id
-          workspace_id: discord.workspace_id
-      workspace.read_file:
-        replay: safe
-        bind:
-          session_id: core.session_id
-          workspace_id: discord.workspace_id
-      workspace.save_file:
-        bind:
-          session_id: core.session_id
-          workspace_id: discord.workspace_id
-    hooks:
-      - plugin: workspace
-        point: run.before
-        mode: mutate
-        timeout: 2s
-        on_failure: continue
-
-  incident:
-    tools:
-      workspace.run_code:
-        bind:
-          session_id: core.session_id
-          workspace_id: { omit: true }   # 沒有工作區，也不能讓模型自己填
+一個 container，內含 server 與所有 microVM；container 需要 /dev/kvm。
 ```
 
-Incident agent 一定要把 `workspace_id` 設為 `omit`。否則這個參數會露給模型，惡意的 log 內容可能誘導它讀取某個使用者的檔案。Workspace plugin 收到沒有 `workspace_id` 的呼叫時，只提供暫存目錄。
+| 檔案（在 `plugins/workspace/`） | 內容 |
+|---|---|
+| `server.py` | FastMCP server，只有 `run(session_id, command, timeout_seconds=60)` |
+| `sandbox.py` | VM 的建立、執行、停止、閒置關閉、過期刪除；唯一使用 microsandbox SDK 的地方 |
+| `guest/Dockerfile`、`guest/ws-run` | VM 裡的系統與指令包裝 |
+| `Dockerfile`、`build.sh` | server image，裡面帶著 guest image 檔 |
+| `test_workspace.py` | 用真的 microVM 跑的測試 |
+| `test_e2e.py` | 真的 core、假的 LLM 和真的 container 一起測 |
 
-`save_file` 中斷後不自動重跑。若模型重試，版本檢查會擋下重複寫入。
+## VM 裡有什麼
 
-## 執行環境
+Guest image 是固定的 `python:3.12-slim-bookworm`，加上：
 
-所有 session 共用**一個沙盒 container**，在裡面切分。這個 container 必須和 core 分開，裡面不放任何金鑰。
+- Python 3.12、pandas 3.1.2、scipy 1.18.1、matplotlib 3.11.2、tabulate 0.10.0。
+- git 2.39.5、ripgrep 13.0.0。
+- 非 root 帳號 `agent`（uid 1000）。`/work` 是它的家目錄，指令在這裡執行。
+- `MPLBACKEND=Agg`，畫圖不需要螢幕。
 
-在 Docker 預設安全設定下實測（2026-12-12，Linux 6.18，WSL2）：
+Server 以 uid 1000 執行，container 使用唯讀 rootfs、`--cap-drop ALL` 和 `no-new-privileges`。VM 只看得到自己的 rootfs 和 `/work`。
 
-| 做法 | 預設設定能不能用 | 測試結果 |
+## 生命週期
+
+| 事件 | 行為 |
+|---|---|
+| 第一次呼叫 | 建立 VM，約 0.8–0.9 秒；回覆會註明這是新的 VM，`/work` 沒有舊檔案 |
+| 呼叫已停止的 VM | 重新啟動，約 0.7–0.8 秒 |
+| 呼叫還開著的 VM | 在執行中的 VM 下指令，約 0.05–0.06 秒 |
+| 閒置 10 分鐘 | 停止 VM；`/work` 保留 |
+| 7 天沒有使用 | 刪除 VM 和 `/work` 的檔案 |
+| 同時超過 4 台 | 關掉最久沒用的閒置 VM；都在忙時，新的呼叫最多等 30 秒 |
+| 指令逾時或被取消 | 先溫和停止 VM，檔案保留；3 秒內沒停才強制關，這時最後幾秒寫的檔案可能遺失，回覆會說明 |
+| VM 停不下來 | 保留它的名額並定時重試；這段期間同一個 session 的新指令不會執行，會請模型稍後再試 |
+| 同一個 session 有重疊呼叫 | 新的呼叫先停掉舊的，因為 core 已經放棄舊的 |
+| 背景行程占滿 VM，新指令啟動不了 | 停止 VM 並回報原因；檔案保留，下一次呼叫正常 |
+| Container 重啟（`docker stop`） | VM 留在 `/msb` volume，下次呼叫重新啟動，檔案還在 |
+| Server 或 container 被強制終止 | 下次啟動時收拾殘留的 VM；最後幾秒寫的檔案可能遺失 |
+
+VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止，但指令本身結束就回覆，不會等背景行程。
+
+## 上限
+
+| 項目 | 預設 | 超過時 |
 |---|---|---|
-| **microsandbox 0.8.4（libkrun microVM）** | 能，但要給 `/dev/kvm` | 非 root、移除所有 capability 也能跑。主機檔案、環境變數、內網都讀不到，可完全斷網，有完整 Linux |
-| **Deno + Pyodide（WASM）** | 能，不需任何權限 | 讀主機檔案、讀環境變數、啟動程式、連網都被擋下 |
-| Landlock | 能，不需任何權限 | 檔案和 TCP 被擋下，**UDP 沒擋住**，要再用 seccomp 補 |
-| bubblewrap | 不能 | 關閉 container 的 seccomp 後才能用。檔案和行程都有隔離 |
-| gVisor | 沒測 | 通常每個 session 一個 container，需要動到節點 |
+| 指令時間 | 60 秒，模型最多要求 300 秒 | 停止 VM，回報逾時 |
+| VM 記憶體 | 1 GiB | VM 裡的程式被終止 |
+| VM CPU | 1 | 變慢 |
+| VM 磁碟 | 2 GiB | 寫入失敗 |
+| stdout | 32 KiB | 截斷，指令繼續 |
+| stderr | 8 KiB | 截斷，指令繼續 |
+| 輸出總量 | 50 MiB | 停止 VM |
+| Container | 5 GiB 記憶體、4 CPU | 保護主機 |
 
-**決定：v1 用 Deno + Pyodide，只支援 Python。** k8s 上是一個固定的 pod，不會隨 session 增加。沙盒藏在 MCP 工具後面，日後要換成下面的 microsandbox，或 k8s 上的 agent-sandbox + gVisor，core 和 Discord plugin 都不受影響。
+這些數字都可以用 `WORKSPACE_*` 環境變數調整；container 的記憶體和 CPU 則是 docker 參數。
 
-### Deno + Pyodide
+## 隔離邊界
 
-每次執行開一個 Deno 行程，Deno 只允許讀取套件目錄。只能執行 Python，沒有 shell、git，也不能執行一般的 Linux 程式。
+- **沒有網路。** VM 使用 `Network.none()`。測試從 VM 內對 container 的監聽端送 TCP、UDP 和 DNS，監聽端收到 0 個封包，DNS 也解析失敗。VM 內有些連線會顯示「連上」，但那是外層的假回應，封包沒有離開。
+- **看不到 server 的環境變數和檔案。** 測試在 server 放了一個環境變數 canary，VM 內讀不到。
+- **VM 之間分開。** 每台有自己的 rootfs 和 `/work`；VM 內的行程不能讀另一台的檔案。
+- **指令以非 root 的 `agent` 執行。** VM 裡的人可以改 VM 內的東西，所以指令的期限由 server 自己計算，工具結果也不用來做權限判斷。
+- **VM 被殺掉時 server 還活著。** Container 記憶體不足時，被殺的是 VM 行程；server 回報錯誤，下一次呼叫重新開機。
 
-**預裝套件**：寫在 `packages.txt`，建 image 時下載並固定版本，執行時離線載入。範例在 [examples/python-sandbox](../examples/python-sandbox)，已在斷網、唯讀、非 root 的 container 測過。
+## 已知限制
 
-- Pyodide 內建支援 300 多個，包含 numpy、scikit-learn、statsmodels、pyarrow、polars、duckdb。
-- 其他套件必須是純 Python。含 C 或 Rust 的（例如 `psycopg2-binary`）會在建 image 時失敗。
-- `torch`、`prophet` 不在內建清單裡。
-- 只載入程式有 `import` 的套件，所以多裝只會增加 image 大小，不會拖慢其他執行。
-- 把套件清單寫進 `run_code` 的工具說明，模型才知道能用什麼。
+- **檔案還進不去，也拿不出來。** 目前沒有上傳或下載。資料只能由模型寫在指令裡；大量 metrics 或現成檔案要等下一步。
+- **圖片送不到使用者手上。** Core 會把工具回傳的圖片換成 `[image ... omitted]`。在 VM 裡畫圖看不到，請用文字或表格回答。
+- **microsandbox 是 beta。** 版本鎖在 0.8.4；升級時要重跑全部測試，特別是 `ws-run` 和取消時的狀態轉換。已經避開的一個問題：SDK 的呼叫若中途被打斷，約 3–5% 會留下一個鎖，30 分鐘內所有 session 都不能用，重啟也沒用。所以 `sandbox.py` 從不打斷 SDK 呼叫，啟動時也會清掉被強制終止的 server 留下的鎖。
+- **一個 `/msb` volume 只能給一個 server 用。** 啟動時清鎖、收拾殘留的 VM，都假設沒有別的 server 在用。
+- **不要從 server 的行程直接打開 `/msb/db/msb.db`。** SDK 內建自己的 SQLite，同一個行程裡再用 Python 的 `sqlite3` 開同一個檔案會弄壞它。
+- **所有 VM 行程在主機側共用一個帳號。** 它們都用 uid 1000，資料都在同一個 `/msb` volume。如果有人突破 KVM，同一個 container 的其他 VM 都會受影響。
+- **7 天的期限看的是主機時鐘。** 主機時間如果突然往前跳超過 7 天，已停止的 VM 會被當成過期刪除。
+- **需要 `/dev/kvm`。** 沒有 KVM 的 CI 跑不了測試；k8s 上怎麼提供 `/dev/kvm` 還沒處理。
+- **VM 裡沒有網路，所以不能下載套件。** 可用的套件就是 guest image 裡固定的那些。
 
-每個行程的記憶體（實測，資料另計）：
+## 沒有 KVM 的備案：Deno + Pyodide
+
+沒有 `/dev/kvm` 時，microVM 不能跑。備案是每次執行開一個 Deno 行程，裡面載入 Pyodide（WASM）。它只能執行 Python，沒有 shell、git，也不能執行一般的 Linux 程式。
+
+範例在 [examples/python-sandbox](../examples/python-sandbox)。它目前是獨立的 runner（`build.ts`、`run.ts`），還沒有接成 MCP server；要用的話得另外包一層。
+
+- 套件寫在 `packages.txt`，建 image 時下載並固定版本，執行時從本機載入，不需要網路。
+- Pyodide 內建 300 多個套件，包含 numpy、scikit-learn、statsmodels、pyarrow、polars、duckdb。
+- 其他套件必須是純 Python。含 C 或 Rust 的套件（例如 `psycopg2-binary`）會在 build 時失敗。
+- `torch`、`prophet` 不在內建清單。
+- 只載入程式有 `import` 的套件。
+
+先前量到的記憶體（不含資料）：
 
 | 載入 | 記憶體 |
 |---|---|
@@ -176,43 +122,10 @@ Incident agent 一定要把 `workspace_id` 設為 `omit`。否則這個參數會
 | pandas | 約 340 MB |
 | pandas、scipy、matplotlib | 約 590 MB |
 
-記憶體是這裡的瓶頸，所以要限制同時執行的數量，其他的排隊。同時 2 個、pod 上限 2 GB 是合理的起點。
+## 還沒做
 
-### 備案：microsandbox
-
-每個 session 一個 microVM，全部開在同一個沙盒 container 裡。
-
-| 項目 | 測試結果 |
-|---|---|
-| 開機並執行一次 | 約 0.8 秒（image 已下載） |
-| 同時開 8 個 | 共約 1.2 秒 |
-| 在開著的 VM 執行指令 | 約 0.1 秒 |
-| 每個閒置 VM 的記憶體 | 約 56 MB |
-| 100 萬筆分組計算 p95 | 0.11 秒（原生 0.06 秒） |
-
-- **預設可以連外網**，所以要明確設定 `--no-net`，需要時再加允許清單。
-- 掛載為唯讀的 `SOUL.md`，在 VM 裡用 root 也改不了。
-- 官方標示為 **beta，預期會有不相容的變更**。版本要鎖定，並只在 workspace plugin 裡使用。
-- 官方有 MCP server，但不直接給 agent 使用。它提供建立和管理沙盒的工具，等於讓模型決定用哪個沙盒。
-
-`/dev/kvm` 從哪來：
-
-| 環境 | 狀況 |
-|---|---|
-| 自架實體機 | 通常可以，要在 BIOS 開啟虛擬化 |
-| VPS | 看供應商有沒有開放巢狀虛擬化 |
-| EC2 | [部分機型支援](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html)，例如 M7i、M8i、C7i、C8i |
-| GKE | [要在節點上啟用](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/nested-virtualization)，文件要求 pod 設為 privileged |
-
-k8s 上用 device plugin 提供 `/dev/kvm`，理論上可以避免 privileged，還沒測試。
-
-### 共用 container 的限制
-
-- **隔離被突破時，同一個 container 裡所有人的資料都會受影響。** 所以持久檔案只由 workspace plugin 在另一個 container 保管，需要時才送入副本。
-- **資源會互相影響。** 每個 VM 或行程都要限制記憶體、CPU 時間和執行時間，否則一個人用光記憶體，其他人也會中斷。
-- 以上測試只確認基本的限制有效，不是完整的安全測試。
-
-## 還沒決定
-
-1. **個人沙盒能不能連網？** 預設禁止。若要下載資料，需要允許清單。
-2. **容量上限和刪除方式。** 每個工作區能存多少，以及使用者怎麼要求清空。
+- 把檔案送進或送出 VM。
+- 把 VM 裡的圖片送回使用者。
+- 開放網路；需要的話要另外的 proxy，網域允許清單擋不住有心人。
+- k8s 上的 `/dev/kvm` device plugin。
+- 升級 microsandbox 到 0.9 之後的版本；到時要重新評估額外的隔離和目前的 container 設定。

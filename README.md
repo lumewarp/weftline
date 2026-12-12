@@ -23,7 +23,8 @@ Core 只有一個資料庫（SQLite），事件先寫入資料庫才對外回覆
 - MCP 工具，包含工具白名單、`bind`、`replay` 與 timeout。
 - Streaming LLM 回覆、tool calls、approval 暫停與恢復。
 - 全域 LLM 並行數、排隊上限與 per-context 限制。
-- `--check` 設定檢查、Docker image，以及 `cli`、`approval`、`demo tools` 三個範例 plugin。
+- `--check` 設定檢查、Docker image，以及 `cli`、`approval`、`demo tools` 與 `workspace` 四個範例 plugin。
+- Workspace plugin：每個 session 一台 KVM microVM，可以跑 shell、Python 與 git。
 
 不在這一版（協定第 13 節）：
 
@@ -32,7 +33,7 @@ Core 只有一個資料庫（SQLite），事件先寫入資料庫才對外回覆
 - 同時執行多個 core 寫同一個資料庫。v1 只有一個 core，k8s 上是 replica 1。
 - 協定標示「保留」的功能：`steer`、`model.before`、圖片與檔案。
 - 清除舊事件。v1 全部保留。
-- [docs/sandbox.md](docs/sandbox.md) 描述的沙盒。那是設計評估，還沒有實作。
+- Workspace VM 的網路、檔案上傳與圖片顯示（見 [docs/sandbox.md](docs/sandbox.md)）。
 
 ## 3. 從零開始跑
 
@@ -122,6 +123,8 @@ demo tools: http://127.0.0.1:8000/mcp
 listening on http://127.0.0.1:8787
 INFO rosetta::tools::client: connected to MCP tool server server=demo
 ```
+
+範例設定也有 `workspace`。沒有啟動第 5 節的 workspace server 時，core 還是會啟動，只是 log 會多一行 `MCP tool server unavailable; retrying server=workspace`；其他工具照常可用。
 
 Core 會建立 `examples/config/rosetta.sqlite`。`database` 和 `prompt` 的相對路徑都以設定檔所在目錄為準。
 
@@ -296,7 +299,155 @@ Chat 和 approval 會自己重連；approval 可能保留原本的提示，也�
 
 送出前移除敏感資料：`.env` 內容、`Authorization` header、plugin token、API key、endpoint 網址、`.rosetta-approval.json` 裡面的工具參數，以及任何你不想公開的 prompt。Core 的設定錯誤訊息會把引號中的值換成 `***`，但不要只依賴這個行為。
 
-## 5. 寫自己的 plugin
+## 5. Workspace：每個 session 一個 microVM
+
+`plugins/workspace` 是一個 MCP tool server，提供 `workspace.run`。Agent 用它在隔離的 Linux microVM 裡執行 shell 指令。每個 session 一台 VM，`/work` 在呼叫之間保留；VM 沒有網路，也讀不到 server 的環境變數和檔案，或別的 VM 的檔案。
+
+範例設定已經把 `workspace.run` 給 `assistant`，`session_id` 由 core 填入，模型不能改。沒有啟動 workspace 時，core 仍會啟動，只是這個工具不能用；其他功能照常。
+
+### 5.1 需要什麼
+
+- Linux 主機。`/dev/kvm` 必須存在，而且 container 可以讀寫。
+- Docker。建置時需要網路下載 Python 套件；啟動後不需要 registry。
+- 給 container 約 5 GiB 記憶體和 4 CPU。每台 VM 預設 1 GiB 記憶體、1 CPU、2 GiB 磁碟。
+
+`/dev/kvm` 的群組通常是 `kvm`。下面的指令用 `--group-add "$(stat -c %g /dev/kvm)"` 把群組帶進 container，不需要把使用者加入 `kvm`。VPS 或雲端主機要有巢狀虛擬化；沒有 `/dev/kvm` 時，server 會印出原因並結束。
+
+### 5.2 建置
+
+```bash
+./plugins/workspace/build.sh
+```
+
+這會建 guest image 和 server image。guest 是 VM 裡的 Linux，server image 把 guest image 包在裡面，所以啟動時不需要連 registry。guest image 的 tag 由內容決定；`/msb` 裡沒有這個 tag 時，第一次啟動會載入，約 9 秒。
+
+預設 image 名稱是 `rosetta-workspace`。
+
+### 5.3 啟動
+
+```bash
+docker run -d --rm --name rosetta-workspace \
+  --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp:rw,size=64m --tmpfs /run:rw,size=16m \
+  --memory 5g --memory-swap 5g --pids-limit 512 --cpus 4 \
+  -v rosetta-workspace-msb:/msb \
+  -p 127.0.0.1:8001:8001 \
+  rosetta-workspace
+```
+
+`--read-only`、`--cap-drop ALL` 和 `no-new-privileges` 是刻意收緊。除了 `/dev/kvm`，只有 `/msb` 是持久掛載；`/tmp` 與 `/run` 是 microsandbox 的暫存空間。`/msb` 保存 VM 和 `/work`，所以同一個 volume 在 container 重啟後還在；不要刪掉它，除非要清空全部。一個 volume 只能給一個 workspace container 用。
+
+停止時用 `docker stop rosetta-workspace`，server 會先把開著的 VM 好好關掉。`docker kill` 或 `docker rm -f` 會直接中斷 VM，最後幾秒寫的檔案可能遺失。
+
+看啟動 log：
+
+```bash
+docker logs rosetta-workspace
+```
+
+預期有 `workspace server: http://0.0.0.0:8001/mcp`。`/dev/kvm` 不可用時會顯示 `workspace startup error: ...` 並結束。
+
+### 5.4 選用的 token
+
+Server 信任每個請求裡的 `session_id`：誰能連到這個 port，就能用任何 session 的 VM。範例只綁 `127.0.0.1`，不要直接對外開放。
+
+要跨主機使用時，設定同一個 `WORKSPACE_TOKEN`。Server 從環境變數讀；core 從 `tools.workspace.token` 讀。範例設定是 `${WORKSPACE_TOKEN:-}`，所以兩邊共用同一個環境變數：
+
+```bash
+echo "WORKSPACE_TOKEN=$(openssl rand -hex 24)" >> .env
+set -a; source .env; set +a
+```
+
+在 5.3 的 `docker run` 指令加上 `-e WORKSPACE_TOKEN`，再重啟 container 和 core。Token 只是一個 bearer header，沒有 TLS；跨主機時要放在 TLS proxy 後面。
+
+### 5.5 VM 的生命週期
+
+| 事件 | 行為 |
+|---|---|
+| 第一次呼叫 | 建立 VM，約 0.8–0.9 秒；回覆會註明這是新的 VM |
+| 後續呼叫，VM 已停止 | 重新啟動，約 0.7–0.8 秒 |
+| 後續呼叫，VM 還開著 | 約 0.05–0.06 秒 |
+| 閒置 10 分鐘 | 停止 VM；`/work` 保留 |
+| 7 天沒有使用 | 刪除 VM 和 `/work` 的檔案 |
+| 同時超過 4 台 | 關掉最久沒用的閒置 VM；都在忙時，新的呼叫最多等 30 秒 |
+| 指令逾時或被取消 | 先溫和停止，檔案保留；3 秒沒停才強制關，這時最後幾秒寫的檔案可能遺失，回覆會說明 |
+| Container 重啟 | VM 留在 `/msb`，下次呼叫重新啟動，檔案還在 |
+
+VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止，但指令結束就回覆，不會等它。
+
+### 5.6 上限
+
+| 項目 | 預設 | 說明 |
+|---|---|---|
+| 指令時間 | 60 秒，最多 300 秒 | 模型可以帶 `timeout_seconds`；範例的 core timeout 是 330 秒 |
+| VM 記憶體 | 1 GiB | 超過時 VM 裡的程式被終止 |
+| VM CPU | 1 | 只占 1 個 vCPU |
+| VM 磁碟 | 2 GiB | 寫入失敗 |
+| stdout / stderr | 32 KiB / 8 KiB | 截斷，指令繼續 |
+| 輸出總量 | 50 MiB | 超過就停止 VM |
+| Container | 5 GiB 記憶體、4 CPU | 保護主機 |
+
+VM 的數字可以用 `WORKSPACE_*` 環境變數調整；container 的記憶體和 CPU 是 docker 參數。
+
+### 5.7 手動測試
+
+先照第 3 節啟動 demo tools、core、approval 和 chat。Workspace 可以在 core 之前或之後啟動；core 會自己重連。
+
+在 chat 輸入：
+
+```text
+用 Python 算 1 到 100 的平方和
+```
+
+預期模型呼叫 `workspace.run`，回覆包含 `338350`。第一次呼叫會建立 VM，多花的時間約 1 秒。
+
+接著輸入：
+
+```text
+在 /work/hello.txt 寫入 hello from my vm，然後印出來
+```
+
+再輸入：
+
+```text
+讀取 /work/hello.txt
+```
+
+預期看到 `hello from my vm`。同一個 session 的下一次呼叫還在同一個 VM；VM 閒置關閉後再呼叫，檔案也還在。
+
+開另一個 session：
+
+```bash
+uv run plugins/cli/cli_chat.py --agent assistant --session other
+```
+
+輸入 `讀取 /work/hello.txt`。預期 VM 回報檔案不存在，因為這是另一個 session、另一台 VM。第一次呼叫的回覆會標示 `new workspace VM started`。
+
+### 5.8 測試
+
+`test_workspace.py` 用真的 microVM 跑完整測試。它需要 KVM，約 2 分鐘：
+
+```bash
+docker run --rm --name rosetta-workspace-test \
+  --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp:rw,size=64m --tmpfs /run:rw,size=16m \
+  --memory 4g --memory-swap 4g --pids-limit 512 --cpus 4 \
+  -v rosetta-workspace-test-msb:/msb \
+  rosetta-workspace python -m unittest -v /app/test_workspace.py
+```
+
+測試會建立自己的 VM，正常結束後刪除。
+
+`test_e2e.py` 用真的 core、假的 LLM 和真的 container 一起測，約 40 秒：
+
+```bash
+cargo build --release
+uv run plugins/workspace/test_e2e.py
+```
+
+## 6. 寫自己的 plugin
 
 Plugin 協定在 [docs/protocol.md](docs/protocol.md)。Python 的 client 在 [plugins/client](plugins/client)，它處理 WebSocket、JSON-RPC id、重連、事件與 hook 呼叫。每個 plugin 各有一個資料夾，在檔案開頭用 `[tool.uv.sources]` 引用這個 client。如果 plugin 不在這個 repo，把 `rosetta_plugin.py` 複製到旁邊也可以。
 
@@ -368,7 +519,7 @@ ROSETTA_URL=ws://127.0.0.1:8787/plugin/v1 uv run plugins/hello/hello.py
 - `message.delta` 沒有 `cursor`，也不寫入資料庫，斷線不補送。需要完整內容時用 `message.completed`。
 - 訂閱名稱一旦建立，`filter` 就固定了；要改 filter 必須先 `events.unsubscribe`，否則會回 `conflict`。
 
-## 6. 設定
+## 7. 設定
 
 設定檔路徑的順序是：`--config`、`$ROSETTA_CONFIG`、目前目錄的 `rosetta.yaml`。
 
@@ -485,7 +636,7 @@ bind:
 
 `per_context` 的每一項需要 `key`、`running`、`queued`，三個都必填。`key` 必須是某個 plugin 的 context key。
 
-## 7. Docker
+## 8. Docker
 
 建置 image：
 
@@ -536,7 +687,7 @@ curl http://127.0.0.1:8787/healthz
 - Named volume 會沿用 image 裡 `/data` 的擁有者（uid 10001）。如果改用 host 的 bind mount，目錄要讓 uid 10001 可寫。
 - Container 內的使用者是 uid 10001，不是 root。
 
-## 8. Crash 後保留什麼
+## 9. Crash 後保留什麼
 
 | 情況 | 重啟後 |
 |---|---|
@@ -560,7 +711,7 @@ curl http://127.0.0.1:8787/healthz
 
 SIGKILL 測過；停電沒有測，不要把它當成保證。
 
-## 9. 開發
+## 10. 開發
 
 測試指令：
 
@@ -576,6 +727,6 @@ uv run plugins/tests/test_plugins.py
 ## 文件
 
 - [docs/protocol.md](docs/protocol.md)：plugin 協定 v1，包含 trigger、subscribe、hook、錯誤碼與中斷處理。
-- [docs/sandbox.md](docs/sandbox.md)：沙盒設計評估，尚未實作。
+- [docs/sandbox.md](docs/sandbox.md)：workspace microVM 的做法、隔離邊界與限制。
 - [examples/config](examples/config)：本文件使用的範例設定。
-- [plugins](plugins)：Python client 與三個範例 plugin。
+- [plugins](plugins)：Python client 與四個範例 plugin。
