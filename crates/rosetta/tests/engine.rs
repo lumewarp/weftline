@@ -407,9 +407,12 @@ impl HookRunner for PassThroughHooks {
         call: &ToolCall,
         _tool: &QualifiedTool,
         arguments: JsonObject,
-        _bound: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<ToolBefore> {
-        let frozen = self.store.freeze_arguments(&call.id, &arguments).await?;
+        let frozen = self
+            .store
+            .freeze_arguments(&call.id, &arguments, bound)
+            .await?;
         Ok(ToolBefore::Proceed(frozen))
     }
 }
@@ -758,9 +761,12 @@ impl HookRunner for BlockSpecificToolHooks {
         call: &ToolCall,
         _tool: &QualifiedTool,
         arguments: JsonObject,
-        _bound: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<ToolBefore> {
-        let frozen = self.store.freeze_arguments(&call.id, &arguments).await?;
+        let frozen = self
+            .store
+            .freeze_arguments(&call.id, &arguments, bound)
+            .await?;
         if frozen.get("action").and_then(Value::as_str) == Some(self.blocked_arg.as_str()) {
             Ok(ToolBefore::Blocked {
                 reason: "policy denied".to_owned(),
@@ -1091,9 +1097,12 @@ impl HookRunner for SuspendingGateHooks {
         call: &ToolCall,
         _tool: &QualifiedTool,
         arguments: JsonObject,
-        _bound: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<ToolBefore> {
-        let frozen = self.store.freeze_arguments(&call.id, &arguments).await?;
+        let frozen = self
+            .store
+            .freeze_arguments(&call.id, &arguments, bound)
+            .await?;
         if self.point == HookPoint::ToolBefore {
             let slot = HookSlot {
                 run_id: run.id.clone(),
@@ -1282,11 +1291,17 @@ impl Store for FlakyExpiryStore {
         &self,
         call_id: &CallId,
         arguments: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<JsonObject> {
-        self.inner.freeze_arguments(call_id, arguments).await
+        self.inner.freeze_arguments(call_id, arguments, bound).await
     }
-    async fn start_tool(&self, call_id: &CallId, tool: &QualifiedTool) -> StoreResult<()> {
-        self.inner.start_tool(call_id, tool).await
+    async fn start_tool(
+        &self,
+        call_id: &CallId,
+        tool: &QualifiedTool,
+        replay: Replay,
+    ) -> StoreResult<()> {
+        self.inner.start_tool(call_id, tool, replay).await
     }
     async fn finish_tool(
         &self,
@@ -1760,9 +1775,12 @@ impl HookRunner for InjectingHooks {
         call: &ToolCall,
         _tool: &QualifiedTool,
         arguments: JsonObject,
-        _bound: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<ToolBefore> {
-        let frozen = self.store.freeze_arguments(&call.id, &arguments).await?;
+        let frozen = self
+            .store
+            .freeze_arguments(&call.id, &arguments, bound)
+            .await?;
         Ok(ToolBefore::Proceed(frozen))
     }
 }
@@ -2069,13 +2087,16 @@ impl HookRunner for BlockingHooks {
         call: &ToolCall,
         _tool: &QualifiedTool,
         arguments: JsonObject,
-        _bound: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<ToolBefore> {
         if self.block_point == HookPoint::ToolBefore {
             self.entered.notify_one();
             std::future::pending::<()>().await;
         }
-        let frozen = self.store.freeze_arguments(&call.id, &arguments).await?;
+        let frozen = self
+            .store
+            .freeze_arguments(&call.id, &arguments, bound)
+            .await?;
         Ok(ToolBefore::Proceed(frozen))
     }
 }
@@ -2398,11 +2419,17 @@ impl Store for DelayedCreateRunStore {
         &self,
         call_id: &CallId,
         arguments: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<JsonObject> {
-        self.inner.freeze_arguments(call_id, arguments).await
+        self.inner.freeze_arguments(call_id, arguments, bound).await
     }
-    async fn start_tool(&self, call_id: &CallId, tool: &QualifiedTool) -> StoreResult<()> {
-        self.inner.start_tool(call_id, tool).await
+    async fn start_tool(
+        &self,
+        call_id: &CallId,
+        tool: &QualifiedTool,
+        replay: Replay,
+    ) -> StoreResult<()> {
+        self.inner.start_tool(call_id, tool, replay).await
     }
     async fn finish_tool(
         &self,
@@ -2678,6 +2705,9 @@ struct FaultyDbStore {
     fail_start_tool: AtomicBool,
     /// `fail_run` fails as well: the database is gone completely.
     fail_fail_run: AtomicBool,
+    /// Simulates the cancel API committing between `load_run` and
+    /// the engine's check of the cancel token.
+    cancel_on_running_load: Mutex<Option<CancellationToken>>,
 }
 
 #[async_trait]
@@ -2713,7 +2743,15 @@ impl Store for FaultyDbStore {
         {
             return Err(StoreError::Database("transient busy".into()));
         }
-        self.inner.load_run(run_id).await
+        let state = self.inner.load_run(run_id).await?;
+        if state.run.status == RunStatus::Running {
+            let token = self.cancel_on_running_load.lock().unwrap().take();
+            if let Some(token) = token {
+                let _ = self.inner.request_cancel("discord", run_id).await?;
+                token.cancel();
+            }
+        }
+        Ok(state)
     }
     async fn history(&self, run: &Run, limit: u32) -> StoreResult<Vec<PastRun>> {
         self.inner.history(run, limit).await
@@ -2739,14 +2777,20 @@ impl Store for FaultyDbStore {
         &self,
         call_id: &CallId,
         arguments: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<JsonObject> {
-        self.inner.freeze_arguments(call_id, arguments).await
+        self.inner.freeze_arguments(call_id, arguments, bound).await
     }
-    async fn start_tool(&self, call_id: &CallId, tool: &QualifiedTool) -> StoreResult<()> {
+    async fn start_tool(
+        &self,
+        call_id: &CallId,
+        tool: &QualifiedTool,
+        replay: Replay,
+    ) -> StoreResult<()> {
         if self.fail_start_tool.load(Ordering::SeqCst) {
             return Err(StoreError::Database("disk full".into()));
         }
-        self.inner.start_tool(call_id, tool).await
+        self.inner.start_tool(call_id, tool, replay).await
     }
     async fn finish_tool(
         &self,
@@ -2849,6 +2893,7 @@ async fn database_errors_transient_and_persistent() {
                 always_fail_loads: AtomicBool::new(false),
                 fail_start_tool: AtomicBool::new(false),
                 fail_fail_run: AtomicBool::new(false),
+                cancel_on_running_load: Mutex::new(None),
             });
             let llm = FakeLlm::new();
             llm.push_reply(ChatReply {
@@ -2887,6 +2932,7 @@ async fn database_errors_transient_and_persistent() {
                 always_fail_loads: AtomicBool::new(false),
                 fail_start_tool: AtomicBool::new(false),
                 fail_fail_run: AtomicBool::new(false),
+                cancel_on_running_load: Mutex::new(None),
             });
             let sched = FakeScheduler::new();
             let (engine, _) = build_engine(
@@ -2925,6 +2971,7 @@ fn faulty_store(inner: Arc<dyn Store>) -> Arc<FaultyDbStore> {
         always_fail_loads: AtomicBool::new(false),
         fail_start_tool: AtomicBool::new(false),
         fail_fail_run: AtomicBool::new(false),
+        cancel_on_running_load: Mutex::new(None),
     })
 }
 
@@ -3243,13 +3290,19 @@ impl Store for CountingAbortStore {
         &self,
         call_id: &CallId,
         arguments: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<JsonObject> {
-        let r = self.inner.freeze_arguments(call_id, arguments).await;
+        let r = self.inner.freeze_arguments(call_id, arguments, bound).await;
         self.after_call().await;
         r
     }
-    async fn start_tool(&self, call_id: &CallId, tool: &QualifiedTool) -> StoreResult<()> {
-        let r = self.inner.start_tool(call_id, tool).await;
+    async fn start_tool(
+        &self,
+        call_id: &CallId,
+        tool: &QualifiedTool,
+        replay: Replay,
+    ) -> StoreResult<()> {
+        let r = self.inner.start_tool(call_id, tool, replay).await;
         self.after_call().await;
         r
     }
@@ -3429,9 +3482,12 @@ impl HookRunner for ApprovalForUnsafeHooks {
         call: &ToolCall,
         tool: &QualifiedTool,
         arguments: JsonObject,
-        _bound: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<ToolBefore> {
-        let frozen = self.store.freeze_arguments(&call.id, &arguments).await?;
+        let frozen = self
+            .store
+            .freeze_arguments(&call.id, &arguments, bound)
+            .await?;
         if tool == &qt("srv", "unsafe") {
             let slot = HookSlot {
                 run_id: run.id.clone(),
@@ -3711,4 +3767,640 @@ async fn interruption_abort_after_every_nth_store_call() {
         }
     })
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// Races and configuration changes between two steps of a run
+// ---------------------------------------------------------------------------
+
+mod between_steps {
+    use super::*;
+    use rosetta::hooks::Hooks;
+    use rosetta::ports::{HookCallError, PluginLink};
+    use rosetta::settings::{HookSettings, OnFailure};
+    use rosetta::types::{ContextValue, HookCall, HookReply};
+
+    fn gate_hook() -> HookSettings {
+        HookSettings {
+            plugin: "approval".to_owned(),
+            point: HookPoint::ToolBefore,
+            mode: HookMode::Gate,
+            match_tools: None,
+            timeout: Duration::from_secs(5),
+            on_failure: OnFailure::Block,
+            max_added_bytes: 32 * 1024,
+        }
+    }
+
+    fn set_bound_value(settings: &mut Settings, value: &str) {
+        settings
+            .agents
+            .get_mut("bot")
+            .unwrap()
+            .tools
+            .get_mut(&qt("srv", "bound"))
+            .unwrap()
+            .bind = BTreeMap::from([(
+            "user_id".to_owned(),
+            Bind::Value(ContextValue::Text(value.to_owned())),
+        )]);
+    }
+
+    struct RecordingSuspendLink {
+        seen: Arc<Mutex<Option<(HookId, JsonObject)>>>,
+        expires_at: Timestamp,
+    }
+
+    #[async_trait]
+    impl PluginLink for RecordingSuspendLink {
+        async fn call_hook(
+            &self,
+            _plugin: &str,
+            call: HookCall,
+            _timeout: Duration,
+        ) -> Result<HookReply, HookCallError> {
+            let bound = call
+                .data
+                .get("bound")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            *self.seen.lock().unwrap() = Some((call.hook_id.clone(), bound));
+            Ok(HookReply::Suspend {
+                expires_at: self.expires_at,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_change_after_gate_approval_does_not_execute() {
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+
+            let mut settings1 = default_settings();
+            settings1.agents.get_mut("bot").unwrap().hooks = vec![gate_hook()];
+            set_bound_value(&mut settings1, "old");
+            let seen1: Arc<Mutex<Option<(HookId, JsonObject)>>> = Arc::new(Mutex::new(None));
+            let link1 = Arc::new(RecordingSuspendLink {
+                seen: Arc::clone(&seen1),
+                expires_at: Utc::now() + ChronoDuration::minutes(30),
+            });
+            let hooks1 = Arc::new(Hooks::new(
+                Arc::new(settings1.clone()),
+                store.clone(),
+                link1,
+            ));
+            let tools1 = FakeTools::new(FakeTools::default_specs());
+            *tools1.bound_fn.lock().unwrap() = Box::new(|_agent, _tool, _run| {
+                Ok(JsonObject::from_iter([(
+                    "user_id".to_owned(),
+                    Value::String("old".to_owned()),
+                )]))
+            });
+            let llm1 = FakeLlm::new();
+            llm1.push_reply(ChatReply {
+                calls: vec![ModelToolCall {
+                    id: "p1".to_owned(),
+                    name: "srv__bound".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+                ..Default::default()
+            });
+            let sched1 = FakeScheduler::new();
+            let (engine1, _) = build_engine(
+                settings1,
+                store.clone(),
+                llm1,
+                tools1,
+                hooks1,
+                sched1.clone(),
+            );
+
+            let accepted = engine1
+                .start_run(new_run_req("bind-1", Some("s-bind"), "go"))
+                .await
+                .unwrap();
+            let run = sched1.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine1.execute(run, CancellationToken::new()).await,
+                RunExit::Suspended
+            );
+
+            let (hook_id, approved_bound) = seen1.lock().unwrap().clone().expect("gate ran");
+            assert_eq!(
+                approved_bound.get("user_id"),
+                Some(&Value::String("old".to_owned()))
+            );
+
+            let resolved = store
+                .resolve_hook(
+                    "approval",
+                    &hook_id,
+                    &HookDecision::Continue,
+                    None,
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(resolved, ResolveHook::Resuming(_)));
+
+            let mut settings2 = default_settings();
+            settings2.agents.get_mut("bot").unwrap().hooks = vec![gate_hook()];
+            set_bound_value(&mut settings2, "new");
+            let seen2: Arc<Mutex<Option<(HookId, JsonObject)>>> = Arc::new(Mutex::new(None));
+            let link2 = Arc::new(RecordingSuspendLink {
+                seen: Arc::clone(&seen2),
+                expires_at: Utc::now() + ChronoDuration::minutes(30),
+            });
+            let hooks2 = Arc::new(Hooks::new(
+                Arc::new(settings2.clone()),
+                store.clone(),
+                link2,
+            ));
+            let tools2 = FakeTools::new(FakeTools::default_specs());
+            *tools2.bound_fn.lock().unwrap() = Box::new(|_agent, _tool, _run| {
+                Ok(JsonObject::from_iter([(
+                    "user_id".to_owned(),
+                    Value::String("new".to_owned()),
+                )]))
+            });
+            let llm2 = FakeLlm::new();
+            llm2.push_reply(ChatReply {
+                text: Some("done".to_owned()),
+                ..Default::default()
+            });
+            let sched2 = FakeScheduler::new();
+            let (engine2, _) = build_engine(
+                settings2,
+                store.clone(),
+                llm2,
+                tools2.clone(),
+                hooks2,
+                sched2.clone(),
+            );
+
+            engine2.recover().await.unwrap();
+            let resumed = sched2.take_submitted().pop().unwrap();
+            assert_eq!(resumed.status, RunStatus::Resuming);
+            assert_eq!(
+                engine2.execute(resumed, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+
+            assert!(
+                seen2.lock().unwrap().is_none(),
+                "the resolved gate must not be asked again"
+            );
+            assert!(tools2.calls().is_empty(), "the gate approved other values");
+            let state = store.load_run(&accepted.run_id).await.unwrap();
+            let result = state.turns[0].calls[0].result.as_ref().unwrap();
+            assert_eq!(result.outcome, ToolOutcome::Error);
+            assert_eq!(state.run.status, RunStatus::Completed);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn replay_change_after_start_does_not_resend_an_unsafe_call() {
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let settings1 = default_settings(); // srv.unsafe is replay=unsafe
+            let entered = Arc::new(Notify::new());
+            let tools1 = FakeTools::new(FakeTools::default_specs());
+            {
+                let entered = Arc::clone(&entered);
+                tools1.set_handler(move |_inv, _cancel| {
+                    let entered = Arc::clone(&entered);
+                    async move {
+                        entered.notify_one();
+                        std::future::pending::<ToolResult>().await
+                    }
+                });
+            }
+            let llm1 = FakeLlm::new();
+            llm1.push_reply(ChatReply {
+                calls: vec![ModelToolCall {
+                    id: "p1".to_owned(),
+                    name: "srv__unsafe".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+                ..Default::default()
+            });
+            let sched1 = FakeScheduler::new();
+            let (engine1, _) = build_engine(
+                settings1,
+                store.clone(),
+                llm1,
+                tools1.clone(),
+                PassThroughHooks::new(store.clone()),
+                sched1.clone(),
+            );
+            let accepted = engine1
+                .start_run(new_run_req("replay-1", Some("s-replay"), "go"))
+                .await
+                .unwrap();
+            let run = sched1.take_submitted().pop().unwrap();
+            let token = CancellationToken::new();
+            let handle = {
+                let engine1 = engine1.clone();
+                let token = token.clone();
+                tokio::spawn(async move { engine1.execute(run, token).await })
+            };
+            entered.notified().await;
+            handle.abort();
+            let _ = handle.await;
+
+            assert_eq!(tools1.calls().len(), 1, "first send must have happened");
+            let state = store.load_run(&accepted.run_id).await.unwrap();
+            let call = &state.turns[0].calls[0];
+            assert_eq!(call.status, ToolCallStatus::Started);
+            let first_call_id = call.id.clone();
+
+            let mut settings2 = default_settings();
+            settings2
+                .agents
+                .get_mut("bot")
+                .unwrap()
+                .tools
+                .get_mut(&qt("srv", "unsafe"))
+                .unwrap()
+                .replay = Replay::Safe;
+            let tools2 = FakeTools::new(FakeTools::default_specs());
+            let llm2 = FakeLlm::new();
+            llm2.push_reply(ChatReply {
+                text: Some("done".to_owned()),
+                ..Default::default()
+            });
+            let sched2 = FakeScheduler::new();
+            let (engine2, _) = build_engine(
+                settings2,
+                store.clone(),
+                llm2,
+                tools2.clone(),
+                PassThroughHooks::new(store.clone()),
+                sched2.clone(),
+            );
+            engine2.recover().await.unwrap();
+            let run2 = sched2.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine2.execute(run2, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            assert!(
+                tools2.calls().is_empty(),
+                "call {first_call_id} was already sent while it was replay: unsafe"
+            );
+            let state = store.load_run(&accepted.run_id).await.unwrap();
+            let result = state.turns[0].calls[0].result.as_ref().unwrap();
+            assert_eq!(result.outcome, ToolOutcome::Unknown);
+        })
+        .await;
+    }
+
+    struct SuspendThenPanicHooks {
+        store: Arc<dyn Store>,
+        expires_at: Timestamp,
+    }
+
+    #[async_trait]
+    impl HookRunner for SuspendThenPanicHooks {
+        async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
+            let injections = state.injections.clone().unwrap_or_default();
+            self.store
+                .freeze_injections(&state.run.id, &injections)
+                .await?;
+            self.store.finish_before(&state.run.id).await?;
+            Ok(RunBefore::Proceed(injections))
+        }
+
+        async fn tool_before(
+            &self,
+            run: &Run,
+            call: &ToolCall,
+            _tool: &QualifiedTool,
+            arguments: JsonObject,
+            bound: &JsonObject,
+        ) -> StoreResult<ToolBefore> {
+            let frozen = self
+                .store
+                .freeze_arguments(&call.id, &arguments, bound)
+                .await?;
+            let slot = HookSlot {
+                run_id: run.id.clone(),
+                call_id: Some(call.id.clone()),
+                plugin: "approval".to_owned(),
+                point: HookPoint::ToolBefore,
+                mode: HookMode::Gate,
+            };
+            let record = self.store.open_hook(&slot).await?;
+            match self.store.suspend_hook(&record.id, self.expires_at).await? {
+                SuspendHook::Suspended => {
+                    panic!("panic after the run was durably suspended")
+                }
+                SuspendHook::AlreadyResolved(HookDecision::Continue) => {
+                    Ok(ToolBefore::Proceed(frozen))
+                }
+                SuspendHook::AlreadyResolved(HookDecision::Block { reason }) => {
+                    Ok(ToolBefore::Blocked { reason })
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn panic_after_suspension_keeps_the_run_suspended() {
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let llm = FakeLlm::new();
+            llm.push_reply(ChatReply {
+                calls: vec![ModelToolCall {
+                    id: "p1".to_owned(),
+                    name: "srv__unsafe".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+                ..Default::default()
+            });
+            let hooks = Arc::new(SuspendThenPanicHooks {
+                store: store.clone(),
+                expires_at: Utc::now() + ChronoDuration::minutes(30),
+            });
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                default_settings(),
+                store.clone(),
+                llm,
+                FakeTools::new(FakeTools::default_specs()),
+                hooks,
+                sched.clone(),
+            );
+            let accepted = engine
+                .start_run(new_run_req("panic-1", Some("s-panic"), "go"))
+                .await
+                .unwrap();
+            let run = sched.take_submitted().pop().unwrap();
+            let exit = engine.execute(run, CancellationToken::new()).await;
+
+            let view = engine.get_run("discord", &accepted.run_id).await.unwrap();
+            assert_eq!(view.status, RunStatus::Suspended, "precondition");
+            let events = all_events_for_run(store.as_ref(), "discord", &accepted.run_id).await;
+            assert!(
+                events.iter().all(|event| !matches!(
+                    event.kind,
+                    EventType::RunCompleted | EventType::RunFailed | EventType::RunCancelled
+                )),
+                "precondition: no terminal event was written"
+            );
+            assert_eq!(
+                exit,
+                RunExit::Suspended,
+                "execute returned {exit:?} while the store still says the run is suspended; the scheduler frees the session and forgets the run"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resolved_hook_is_submitted_after_transient_read_errors() {
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let created = store
+                .create_run(new_run_req("lost-1", Some("s-lost"), "go"), 50, &[])
+                .await
+                .unwrap();
+            let run = match created {
+                CreateRun::Created(run) => run,
+                other => panic!("unexpected create_run: {other:?}"),
+            };
+            store.begin_run(&run.id).await.unwrap();
+            store
+                .freeze_injections(&run.id, &Injections::default())
+                .await
+                .unwrap();
+            store.finish_before(&run.id).await.unwrap();
+            let reply = ChatReply {
+                calls: vec![ModelToolCall {
+                    id: "p1".to_owned(),
+                    name: "srv__unsafe".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+                ..Default::default()
+            };
+            let turn = store
+                .record_reply(&run.id, 1, &MessageId::generate(), &reply)
+                .await
+                .unwrap();
+            let call = &turn.calls[0];
+            store
+                .freeze_arguments(&call.id, &JsonObject::new(), &JsonObject::new())
+                .await
+                .unwrap();
+            let slot = HookSlot {
+                run_id: run.id.clone(),
+                call_id: Some(call.id.clone()),
+                plugin: "approval".to_owned(),
+                point: HookPoint::ToolBefore,
+                mode: HookMode::Gate,
+            };
+            let hook = store.open_hook(&slot).await.unwrap();
+            assert!(matches!(
+                store
+                    .suspend_hook(&hook.id, Utc::now() + ChronoDuration::minutes(30))
+                    .await
+                    .unwrap(),
+                SuspendHook::Suspended
+            ));
+
+            let faulty = faulty_store(store.clone());
+            faulty.fail_loads.store(5, Ordering::SeqCst);
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                default_settings(),
+                faulty.clone(),
+                FakeLlm::new(),
+                FakeTools::new(FakeTools::default_specs()),
+                PassThroughHooks::new(store.clone()),
+                sched.clone(),
+            );
+
+            engine
+                .resolve_hook("approval", &hook.id, HookDecision::Continue, None)
+                .await
+                .unwrap();
+            let view = engine.get_run("discord", &run.id).await.unwrap();
+            assert_eq!(view.status, RunStatus::Resuming, "precondition");
+            assert!(store.next_expiry().await.unwrap().is_none());
+            assert_eq!(
+                sched.submitted().len(),
+                1,
+                "the resolved run stays `resuming` in the database and no scheduler entry exists; only a restart can recover it"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cancel_committed_during_load_still_ends_the_run() {
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let created = store
+                .create_run(new_run_req("cancel-1", Some("s-cancel"), "go"), 50, &[])
+                .await
+                .unwrap();
+            let run = match created {
+                CreateRun::Created(run) => run,
+                other => panic!("unexpected create_run: {other:?}"),
+            };
+            store.begin_run(&run.id).await.unwrap();
+            store
+                .freeze_injections(&run.id, &Injections::default())
+                .await
+                .unwrap();
+            store.finish_before(&run.id).await.unwrap();
+
+            let token = CancellationToken::new();
+            let faulty = faulty_store(store.clone());
+            *faulty.cancel_on_running_load.lock().unwrap() = Some(token.clone());
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                default_settings(),
+                faulty.clone(),
+                FakeLlm::new(),
+                FakeTools::new(Vec::new()),
+                PassThroughHooks::new(store.clone()),
+                sched.clone(),
+            );
+            let exit = engine.execute(run.clone(), token).await;
+            assert_eq!(exit, RunExit::Finished);
+
+            let view = engine.get_run("discord", &run.id).await.unwrap();
+            assert_eq!(view.status, RunStatus::Cancelled);
+            let events = all_events_for_run(store.as_ref(), "discord", &run.id).await;
+            assert_eq!(events.last().unwrap().kind, EventType::RunCancelled);
+        })
+        .await;
+    }
+
+    struct StrictNameLlm {
+        requests: Mutex<usize>,
+    }
+
+    fn valid_function_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    #[async_trait]
+    impl LlmClient for StrictNameLlm {
+        async fn chat(
+            &self,
+            request: ChatRequest,
+            on_text: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+            _cancel: &CancellationToken,
+        ) -> Result<ChatReply, LlmError> {
+            for message in &request.messages {
+                if let ChatMessage::Assistant { calls, .. } = message
+                    && let Some(call) = calls.iter().find(|call| {
+                        !valid_function_name(&call.name)
+                            || serde_json::from_str::<JsonObject>(&call.arguments).is_err()
+                    })
+                {
+                    return Err(LlmError::Failed(format!(
+                        "strict endpoint rejected function name {:?}",
+                        call.name
+                    )));
+                }
+            }
+            let mut requests = self.requests.lock().unwrap();
+            *requests += 1;
+            if *requests == 1 {
+                Ok(ChatReply {
+                    calls: vec![ModelToolCall {
+                        id: "provider".to_owned(),
+                        name: String::new(),
+                        arguments: "{\"cut".to_owned(),
+                    }],
+                    ..Default::default()
+                })
+            } else {
+                on_text("done");
+                Ok(ChatReply {
+                    text: Some("done".to_owned()),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_call_does_not_poison_the_history() {
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let llm = Arc::new(StrictNameLlm {
+                requests: Mutex::new(0),
+            });
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                default_settings(),
+                store.clone(),
+                llm,
+                FakeTools::new(Vec::new()),
+                PassThroughHooks::new(store.clone()),
+                sched.clone(),
+            );
+
+            let first = engine
+                .start_run(new_run_req("name-1", Some("s-name"), "one"))
+                .await
+                .unwrap();
+            let first_run = sched.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine.execute(first_run, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let first_view = engine.get_run("discord", &first.run_id).await.unwrap();
+            assert_eq!(first_view.status, RunStatus::Completed);
+
+            let second = engine
+                .start_run(new_run_req("name-2", Some("s-name"), "two"))
+                .await
+                .unwrap();
+            let second_run = sched.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine.execute(second_run, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let second_view = engine.get_run("discord", &second.run_id).await.unwrap();
+            assert_eq!(second_view.status, RunStatus::Completed, "{second_view:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn repeated_request_starts_a_run_that_never_reached_the_scheduler() {
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let request = new_run_req("dup-1", Some("s-dup"), "go");
+            // Committed, but the caller got an error and nothing was submitted.
+            let CreateRun::Created(run) = store.create_run(request.clone(), 50, &[]).await.unwrap()
+            else {
+                panic!("created");
+            };
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                default_settings(),
+                store.clone(),
+                FakeLlm::new(),
+                FakeTools::new(Vec::new()),
+                PassThroughHooks::new(store.clone()),
+                sched.clone(),
+            );
+            let accepted = engine.start_run(request).await.unwrap();
+            assert!(accepted.duplicate);
+            assert_eq!(sched.take_submitted().pop().unwrap().id, run.id);
+        })
+        .await;
+    }
 }

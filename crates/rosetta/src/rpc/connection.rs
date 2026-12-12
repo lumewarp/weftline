@@ -216,7 +216,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
                                 ..
                             })) => {
                                 tracing::warn!(
-                                    method = %method,
+                                    method = ?method,
                                     "incoming rpc request queue full; rejecting request"
                                 );
                                 let err = RpcError::protocol(
@@ -243,7 +243,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
                                 ..
                             })) => {
                                 tracing::warn!(
-                                    method = %method,
+                                    method = ?method,
                                     "incoming rpc queue full; dropping notification"
                                 );
                             }
@@ -304,7 +304,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
                             },
                             Ok(Err(err)) => wire::encode_error(Some(&id), &err),
                             Err(_panic) => {
-                                tracing::error!(method = %method, "rpc request handler panicked");
+                                tracing::error!(method = ?method, "rpc request handler panicked");
                                 wire::encode_error(
                                     Some(&id),
                                     &RpcError::protocol("internal", "internal error"),
@@ -329,7 +329,7 @@ impl<T: Transport, H: Handler> Connection<T, H> {
                         };
                         if outcome.is_err() {
                             tracing::error!(
-                                method = %method,
+                                method = ?method,
                                 "rpc notification handler panicked"
                             );
                         }

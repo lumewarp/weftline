@@ -181,7 +181,7 @@ impl Handler for PluginHandler {
         }
         tracing::debug!(
             plugin = %self.plugin_name,
-            method = %method,
+            method = ?method,
             "ignoring client notification"
         );
     }

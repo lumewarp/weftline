@@ -25,6 +25,7 @@ use crate::settings::{AgentSettings, AgentToolSettings, Bind, ToolServerSettings
 use crate::types::{JsonObject, QualifiedTool, Run, ToolOutcome, ToolResult, ToolSpec};
 
 use self::client::ServerManager;
+pub(crate) use self::schema::is_valid_wire_name;
 use self::schema::{strip_bound_parameters, wire_name_for};
 
 const SYNTH_SESSION_EXPIRED_MSG: &str = "Session expired (HTTP 404)";

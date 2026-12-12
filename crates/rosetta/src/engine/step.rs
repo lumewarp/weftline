@@ -251,6 +251,8 @@ mod tests {
             raw_arguments: "{}".to_owned(),
             status,
             frozen_arguments: None,
+            frozen_bound: None,
+            replay_safe: false,
             result: (status == ToolCallStatus::Done).then(|| ToolResult {
                 outcome: ToolOutcome::Ok,
                 text: "ok".to_owned(),

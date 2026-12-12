@@ -40,6 +40,7 @@ const UNCERTAIN_TOP_LEVEL_KEYWORDS: &[&str] = &[
     "$ref",
     "$dynamicRef",
     "patternProperties",
+    "dependencies",
     "dependentSchemas",
     "if",
     "then",
@@ -58,6 +59,7 @@ const UNCERTAIN_BRANCH_KEYWORDS: &[&str] = &[
     "then",
     "else",
     "patternProperties",
+    "dependencies",
     "dependentSchemas",
 ];
 
@@ -66,7 +68,8 @@ const COMBINATORS: &[&str] = &["allOf", "anyOf", "oneOf"];
 /// Strips every key in `bind` (including `Omit`) from `schema`.
 ///
 /// Removes bound keys from `properties`, `required`, and `dependentRequired` at
-/// the top level and inside each branch of top-level `allOf`/`anyOf`/`oneOf`.
+/// the top level and inside each branch of top-level `allOf`/`anyOf`/`oneOf`,
+/// and drops whole-object `default` and `examples`, which may name them.
 /// Fails if any bound key is not present in `properties` or if the schema uses
 /// constructs (such as top-level `$ref` or nested combinators) that prevent
 /// removing bound keys with certainty.
@@ -126,6 +129,9 @@ fn strip_object_fields(
     bind: &BTreeMap<String, Bind>,
     found: &mut BTreeSet<String>,
 ) -> Result<(), SchemaStripError> {
+    obj.remove("default");
+    obj.remove("examples");
+
     if let Some(props_val) = obj.get_mut("properties") {
         let Some(props) = props_val.as_object_mut() else {
             return Err(SchemaStripError::ExpectedObject("properties"));

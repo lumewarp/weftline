@@ -15,7 +15,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::{DefaultBodyLimit, State, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -136,12 +136,8 @@ async fn plugin_ws(
         })
 }
 
-async fn post_runs(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
-    let Some(plugin_name) = auth::authenticate(&state.settings, &headers) else {
+async fn post_runs(State(state): State<AppState>, request: Request) -> Response {
+    let Some(plugin_name) = auth::authenticate(&state.settings, request.headers()) else {
         return validate::http_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -165,7 +161,8 @@ async fn post_runs(
         );
     }
 
-    let bytes = match body {
+    // Only now read the body: nobody without a token makes core buffer it.
+    let bytes = match Bytes::from_request(request, &()).await {
         Ok(b) => b,
         Err(BytesRejection::FailedToBufferBody(
             axum::extract::rejection::FailedToBufferBody::LengthLimitError(_),

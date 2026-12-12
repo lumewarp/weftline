@@ -1,8 +1,9 @@
 //! Pure prompt construction and tool-result formatting helpers.
 
+use crate::tools::is_valid_wire_name;
 use crate::types::{
-    ChatMessage, Injections, InputPart, ModelToolCall, PastRun, RunState, ToolOutcome, ToolResult,
-    Turn,
+    ChatMessage, Injections, InputPart, JsonObject, ModelToolCall, PastRun, RunState, ToolOutcome,
+    ToolResult, Turn,
 };
 
 const UNKNOWN_WARNING: &str = "Outcome unknown: the tool may already have taken effect. Check the current state before trying again.";
@@ -122,8 +123,18 @@ fn push_turn(messages: &mut Vec<ChatMessage>, turn: &Turn, include_reasoning: bo
         .iter()
         .map(|c| ModelToolCall {
             id: c.id.0.clone(),
-            name: c.wire_name.clone(),
-            arguments: c.raw_arguments.clone(),
+            // Strict endpoints reject the whole history for one malformed call,
+            // and it stays in the history of every later run.
+            name: if is_valid_wire_name(&c.wire_name) {
+                c.wire_name.clone()
+            } else {
+                "invalid_tool_name".to_owned()
+            },
+            arguments: if serde_json::from_str::<JsonObject>(&c.raw_arguments).is_ok() {
+                c.raw_arguments.clone()
+            } else {
+                "{}".to_owned()
+            },
         })
         .collect();
 
@@ -303,6 +314,8 @@ mod tests {
                 raw_arguments: r#"{"q":"jazz"}"#.to_owned(),
                 status: ToolCallStatus::Done,
                 frozen_arguments: None,
+                frozen_bound: None,
+                replay_safe: false,
                 result: Some(ToolResult {
                     outcome: ToolOutcome::Ok,
                     text: "found 3".to_owned(),

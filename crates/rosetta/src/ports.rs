@@ -13,7 +13,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::settings::PerContextLimit;
+use crate::settings::{PerContextLimit, Replay};
 use crate::types::*;
 
 /// Streamed text for connected plugins. Slow readers lose deltas, by design.
@@ -154,16 +154,24 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Turn>;
 
     /// Transaction 4a. `running`, call `Pending`. Keeps the first value if
-    /// called twice and returns the stored one.
+    /// called twice and returns the stored one. `bound` is kept to notice
+    /// that the configuration changed before the call runs.
     async fn freeze_arguments(
         &self,
         call_id: &CallId,
         arguments: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<JsonObject>;
 
     /// Transaction 4b. `running`, call `Pending` with frozen arguments.
-    /// Emits `tool.started`. `tool` is the qualified name for the event.
-    async fn start_tool(&self, call_id: &CallId, tool: &QualifiedTool) -> StoreResult<()>;
+    /// Emits `tool.started`. `tool` is the qualified name for the event;
+    /// `replay` decides what may happen if core dies before the result.
+    async fn start_tool(
+        &self,
+        call_id: &CallId,
+        tool: &QualifiedTool,
+        replay: Replay,
+    ) -> StoreResult<()>;
 
     /// Transaction 5. `running` or `cancelling`, call not `Done`. `tool` is
     /// the qualified name, or what the model wrote if there is no such tool.

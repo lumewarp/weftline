@@ -6,7 +6,7 @@ use rosetta::ports::{
     CancelRun, CreateRun, OpenSubscription, ResetSession, ResolveHook, Store, StoreError,
     SuspendHook,
 };
-use rosetta::settings::PerContextLimit;
+use rosetta::settings::{PerContextLimit, Replay};
 use rosetta::store::SqliteStore;
 use rosetta::types::{
     CallId, ChatReply, Context, ContextKey, ContextValue, Cursor, EventFilter, EventType,
@@ -291,13 +291,17 @@ async fn full_agent_loop_lifecycle_events_and_stale_state() {
     ));
     assert!(matches!(
         store
-            .freeze_arguments(&bogus_call, &JsonObject::new())
+            .freeze_arguments(&bogus_call, &JsonObject::new(), &JsonObject::new())
             .await,
         Err(StoreError::NotFound)
     ));
     assert!(matches!(
         store
-            .start_tool(&bogus_call, &QualifiedTool::parse("music.play").unwrap())
+            .start_tool(
+                &bogus_call,
+                &QualifiedTool::parse("music.play").unwrap(),
+                Replay::Unsafe
+            )
             .await,
         Err(StoreError::NotFound)
     ));
@@ -408,25 +412,40 @@ async fn full_agent_loop_lifecycle_events_and_stale_state() {
     // Cannot start_tool before freeze_arguments.
     let music_play = QualifiedTool::parse("music.play").unwrap();
     assert!(matches!(
-        store.start_tool(call1, &music_play).await,
+        store.start_tool(call1, &music_play, Replay::Unsafe).await,
         Err(StoreError::StaleState(id)) if id == run.id
     ));
 
     // Transaction 4a: freeze_arguments keeps first value if called twice.
     let args1 = json_obj(json!({ "song": "blue" }));
     let args2 = json_obj(json!({ "song": "red" }));
-    assert_eq!(store.freeze_arguments(call1, &args1).await.unwrap(), args1);
-    assert_eq!(store.freeze_arguments(call1, &args2).await.unwrap(), args1);
+    assert_eq!(
+        store
+            .freeze_arguments(call1, &args1, &JsonObject::new())
+            .await
+            .unwrap(),
+        args1
+    );
+    assert_eq!(
+        store
+            .freeze_arguments(call1, &args2, &JsonObject::new())
+            .await
+            .unwrap(),
+        args1
+    );
 
     // Transaction 4b: start_tool.
-    store.start_tool(call1, &music_play).await.unwrap();
+    store
+        .start_tool(call1, &music_play, Replay::Unsafe)
+        .await
+        .unwrap();
     // Second start_tool -> StaleState; freeze_arguments on Started -> StaleState.
     assert!(matches!(
-        store.start_tool(call1, &music_play).await,
+        store.start_tool(call1, &music_play, Replay::Unsafe).await,
         Err(StoreError::StaleState(id)) if id == run.id
     ));
     assert!(matches!(
-        store.freeze_arguments(call1, &args2).await,
+        store.freeze_arguments(call1, &args2, &JsonObject::new()).await,
         Err(StoreError::StaleState(id)) if id == run.id
     ));
 
@@ -934,11 +953,15 @@ async fn cancel_in_every_state_and_every_tool_call_has_result() {
         .await
         .unwrap();
     store
-        .freeze_arguments(&turn.calls[0].id, &JsonObject::new())
+        .freeze_arguments(&turn.calls[0].id, &JsonObject::new(), &JsonObject::new())
         .await
         .unwrap();
     store
-        .start_tool(&turn.calls[0].id, &QualifiedTool::parse("a.one").unwrap())
+        .start_tool(
+            &turn.calls[0].id,
+            &QualifiedTool::parse("a.one").unwrap(),
+            Replay::Unsafe,
+        )
         .await
         .unwrap();
 
@@ -1267,7 +1290,7 @@ async fn reopen_after_drop_without_closing_preserves_everything() {
             .unwrap();
         let cid = t1.calls[0].id.clone();
         store
-            .freeze_arguments(&cid, &json_obj(json!({ "x": 1 })))
+            .freeze_arguments(&cid, &json_obj(json!({ "x": 1 })), &JsonObject::new())
             .await
             .unwrap();
         let hk = store
@@ -1478,11 +1501,15 @@ async fn fail_run_and_finish_tool_while_cancelling_and_null_final_text() {
         .await
         .unwrap();
     store
-        .freeze_arguments(&turn.calls[0].id, &JsonObject::new())
+        .freeze_arguments(&turn.calls[0].id, &JsonObject::new(), &JsonObject::new())
         .await
         .unwrap();
     store
-        .start_tool(&turn.calls[0].id, &QualifiedTool::parse("svc.a").unwrap())
+        .start_tool(
+            &turn.calls[0].id,
+            &QualifiedTool::parse("svc.a").unwrap(),
+            Replay::Unsafe,
+        )
         .await
         .unwrap();
 
@@ -1563,11 +1590,15 @@ async fn fail_run_and_finish_tool_while_cancelling_and_null_final_text() {
         .await
         .unwrap();
     store
-        .freeze_arguments(&t_canc.calls[0].id, &JsonObject::new())
+        .freeze_arguments(&t_canc.calls[0].id, &JsonObject::new(), &JsonObject::new())
         .await
         .unwrap();
     store
-        .start_tool(&t_canc.calls[0].id, &QualifiedTool::parse("svc.a").unwrap())
+        .start_tool(
+            &t_canc.calls[0].id,
+            &QualifiedTool::parse("svc.a").unwrap(),
+            Replay::Unsafe,
+        )
         .await
         .unwrap();
     assert_eq!(

@@ -18,7 +18,7 @@ use crate::ports::{
     CancelRun, CreateRun, OpenSubscription, ResetSession, ResolveHook, Store, StoreError,
     StoreResult, SuspendHook,
 };
-use crate::settings::PerContextLimit;
+use crate::settings::{PerContextLimit, Replay};
 use crate::types::{
     CallId, ChatReply, Context, Cursor, Event, EventBatch, EventFilter, EventType, HookDecision,
     HookId, HookRecord, HookSlot, HookState, Injections, InputPart, JsonObject, MessageId, NewRun,
@@ -251,7 +251,8 @@ async fn load_turns_for_run(conn: &mut SqliteConnection, run_id: &str) -> StoreR
 
     let call_rows = sqlx::query(
         "SELECT id, turn_number, wire_name, raw_arguments, status, \
-                frozen_arguments_json, result_outcome, result_text \
+                frozen_arguments_json, frozen_bound_json, replay_safe, \
+                result_outcome, result_text \
          FROM tool_calls \
          WHERE run_id = ?1 \
          ORDER BY turn_number ASC, position ASC",
@@ -274,6 +275,9 @@ async fn load_turns_for_run(conn: &mut SqliteConnection, run_id: &str) -> StoreR
         let frozen_json: Option<String> = row.try_get("frozen_arguments_json").map_err(db_err)?;
         let frozen_arguments: Option<JsonObject> =
             frozen_json.as_deref().map(from_json).transpose()?;
+        let bound_json: Option<String> = row.try_get("frozen_bound_json").map_err(db_err)?;
+        let frozen_bound: Option<JsonObject> = bound_json.as_deref().map(from_json).transpose()?;
+        let replay_safe: bool = row.try_get("replay_safe").map_err(db_err)?;
         let outcome_str: Option<String> = row.try_get("result_outcome").map_err(db_err)?;
         let result_text: Option<String> = row.try_get("result_text").map_err(db_err)?;
         let result = match (status, outcome_str, result_text) {
@@ -300,6 +304,8 @@ async fn load_turns_for_run(conn: &mut SqliteConnection, run_id: &str) -> StoreR
             raw_arguments,
             status,
             frozen_arguments,
+            frozen_bound,
+            replay_safe,
             result,
         });
     }
@@ -934,6 +940,8 @@ impl Store for SqliteStore {
                 raw_arguments: model_call.arguments.clone(),
                 status: ToolCallStatus::Pending,
                 frozen_arguments: None,
+                frozen_bound: None,
+                replay_safe: false,
                 result: None,
             });
         }
@@ -978,6 +986,7 @@ impl Store for SqliteStore {
         &self,
         call_id: &CallId,
         arguments: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<JsonObject> {
         let mut tx = self.begin_write().await?;
 
@@ -1013,12 +1022,16 @@ impl Store for SqliteStore {
             from_json::<JsonObject>(&existing)?
         } else {
             let args_json = to_json(arguments)?;
-            sqlx::query("UPDATE tool_calls SET frozen_arguments_json = ?1 WHERE id = ?2")
-                .bind(args_json)
-                .bind(call_id.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+            sqlx::query(
+                "UPDATE tool_calls SET frozen_arguments_json = ?1, frozen_bound_json = ?2 \
+                 WHERE id = ?3",
+            )
+            .bind(args_json)
+            .bind(to_json(bound)?)
+            .bind(call_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
             arguments.clone()
         };
 
@@ -1028,7 +1041,12 @@ impl Store for SqliteStore {
         Ok(result)
     }
 
-    async fn start_tool(&self, call_id: &CallId, tool: &QualifiedTool) -> StoreResult<()> {
+    async fn start_tool(
+        &self,
+        call_id: &CallId,
+        tool: &QualifiedTool,
+        replay: Replay,
+    ) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
 
         let row = sqlx::query(
@@ -1069,7 +1087,8 @@ impl Store for SqliteStore {
         let turn = u32::try_from(turn_num_i64)
             .map_err(|_| corrupt_err(format!("invalid turn_number: {turn_num_i64}")))?;
 
-        sqlx::query("UPDATE tool_calls SET status = 'started' WHERE id = ?1")
+        sqlx::query("UPDATE tool_calls SET status = 'started', replay_safe = ?1 WHERE id = ?2")
+            .bind(replay == Replay::Safe)
             .bind(call_id.as_str())
             .execute(&mut *tx)
             .await
@@ -1895,21 +1914,33 @@ impl Store for SqliteStore {
             let data_json: String = row.try_get("data_json").map_err(db_err)?;
             let metadata_json: Option<String> = row.try_get("metadata_json").map_err(db_err)?;
 
+            let kind = parse_event_type(&kind_str)?;
+            let mut data: Value = from_json(&data_json)?;
             let metadata = if origin_plugin == plugin {
                 metadata_json.as_deref().map(from_json).transpose()?
             } else {
+                if kind == EventType::ToolStarted {
+                    // Others see what the model asked for, not what a hook added.
+                    let raw: String =
+                        sqlx::query_scalar("SELECT raw_arguments FROM tool_calls WHERE id = ?1")
+                            .bind(data["call_id"].as_str())
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                    data["arguments"] = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                }
                 None
             };
 
             events.push(Event {
                 cursor,
-                kind: parse_event_type(&kind_str)?,
+                kind,
                 time: parse_timestamp(&time_str)?,
                 agent,
                 session,
                 run_id: RunId(run_id),
                 metadata,
-                data: from_json(&data_json)?,
+                data,
             });
         }
 

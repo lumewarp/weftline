@@ -589,6 +589,7 @@ async fn events_hidden_without_observe_and_redacted_in_raw_frames_with_observe()
     const MARKER_BIND_FIXED: &str = "MARKER_BIND_FIXED_8833";
     const MARKER_INJECT_INSTR: &str = "MARKER_INJECT_INSTR_8844";
     const MARKER_INJECT_BG: &str = "MARKER_INJECT_BG_8855";
+    const MARKER_INJECT_ARG: &str = "MARKER_INJECT_ARG_8866";
 
     let mcp = FakeMcp::start().await;
     mcp.tool(
@@ -650,7 +651,7 @@ plugins:
     agents: [assistant]
   injector:
     token: "{TOK_HOOK1}"
-    allow: ["hook:run.before"]
+    allow: ["hook:run.before", "hook:tool.before"]
     agents: []
 
 tools:
@@ -673,6 +674,11 @@ agents:
         mode: mutate
         timeout: 5s
         on_failure: block
+      - plugin: injector
+        point: tool.before
+        mode: mutate
+        timeout: 5s
+        on_failure: block
 "#,
         llm_url = llm.base_url(),
         mcp_url = mcp.url(),
@@ -682,9 +688,18 @@ agents:
     core.start().await;
 
     let mut injector = PluginClient::connect(&core.ws_url(), TOK_HOOK1).await;
-    injector.initialize(&["run.before"]).await;
+    injector.initialize(&["run.before", "tool.before"]).await;
     let injector_task = tokio::spawn(async move {
         while let Some(hook) = injector.try_next_hook(Duration::from_secs(15)).await {
+            if hook.params["point"] == "tool.before" {
+                hook.reply(json!({
+                    "action": "modify",
+                    "data": {
+                        "arguments": { "service": "payments", "note": MARKER_INJECT_ARG }
+                    }
+                }));
+                continue;
+            }
             hook.reply(json!({
                 "action": "modify",
                 "data": {
@@ -744,7 +759,10 @@ agents:
             .await;
         match ev["type"].as_str() {
             Some("message.delta") => saw_delta = true,
-            Some("tool.started") => saw_tool_started = true,
+            Some("tool.started") => {
+                saw_tool_started = true;
+                assert_eq!(ev["data"]["arguments"], json!({ "service": "payments" }));
+            }
             Some("tool.completed") => saw_tool_completed = true,
             Some("run.completed") => break,
             _ => {}
@@ -756,6 +774,13 @@ agents:
         "observer B should have received tool.started and tool.completed"
     );
 
+    // The tool itself did get what the hook added.
+    let executed = mcp.calls_of("deploy");
+    assert_eq!(
+        executed[0].arguments.get("note"),
+        Some(&json!(MARKER_INJECT_ARG))
+    );
+
     // Search EVERY raw WS frame received by B for all secret markers.
     let raw_frames = b_obs.raw_frames();
     assert!(!raw_frames.is_empty());
@@ -765,6 +790,7 @@ agents:
         ("bind_fixed", MARKER_BIND_FIXED),
         ("inject_instructions", MARKER_INJECT_INSTR),
         ("inject_background", MARKER_INJECT_BG),
+        ("inject_argument", MARKER_INJECT_ARG),
     ];
     for frame in &raw_frames {
         for (label, marker) in &markers {

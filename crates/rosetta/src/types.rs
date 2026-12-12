@@ -274,6 +274,10 @@ pub struct ToolCall {
     /// Set once all `tool.before` mutate hooks have run, before any gate is
     /// asked. Never contains bound parameters.
     pub frozen_arguments: Option<JsonObject>,
+    /// The bound parameters a gate was shown, frozen with the arguments.
+    pub frozen_bound: Option<JsonObject>,
+    /// Whether the call was started as `replay: safe`.
+    pub replay_safe: bool,
     /// Set exactly when `status` is `Done`.
     pub result: Option<ToolResult>,
 }

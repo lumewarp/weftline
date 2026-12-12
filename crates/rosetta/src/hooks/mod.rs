@@ -394,7 +394,9 @@ impl HookRunner for Hooks {
                 }
             }
 
-            self.store.freeze_arguments(&call.id, &current).await?
+            self.store
+                .freeze_arguments(&call.id, &current, bound)
+                .await?
         };
 
         let gate_data = to_value(&ToolBeforeData {

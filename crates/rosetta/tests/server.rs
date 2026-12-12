@@ -1786,6 +1786,28 @@ async fn shutdown_closes_open_connections_with_close_frame() {
 }
 
 #[tokio::test]
+async fn request_without_a_valid_token_is_refused_before_its_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let h = Harness::start().await;
+    let mut socket = tokio::net::TcpStream::connect(h.addr).await.unwrap();
+    socket
+        .write_all(
+            b"POST /v1/runs HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\n\
+              Content-Length: 100\r\n\r\n{",
+        )
+        .await
+        .unwrap();
+    let mut head = [0u8; 12];
+    timeout(Duration::from_secs(5), socket.read_exact(&mut head))
+        .await
+        .expect("core waited for the body")
+        .unwrap();
+    assert_eq!(&head, b"HTTP/1.1 401");
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn half_sent_http_request_does_not_block_shutdown() {
     use tokio::io::AsyncWriteExt;
 

@@ -18,6 +18,7 @@ import contextlib
 import io
 import json
 import os
+import pty
 import signal
 import socket
 import sys
@@ -36,7 +37,7 @@ from websockets.exceptions import ConnectionClosed
 
 from approval import Approval
 import approval as approval_module
-from cli_chat import FILTER, Chat
+from cli_chat import FILTER, Chat, safe_text
 from rosetta_plugin import ConnectionLost, FatalError, RosettaClient, RosettaError
 
 HOOK_PARAMS = {
@@ -948,6 +949,47 @@ class ApprovalTests(unittest.TestCase):
                 os.close(write_fd)
                 await approval.stop()
                 reader.close()
+
+    @async_test()
+    async def test_half_a_line_typed_before_the_prompt_does_not_approve(self) -> None:
+        for terminal in (False, True):
+            with self.subTest(terminal=terminal):
+                await self.half_a_line(*(pty.openpty()[::-1] if terminal else os.pipe()))
+
+    async def half_a_line(self, read_fd: int, write_fd: int) -> None:
+        with tempfile.TemporaryDirectory() as tmp, os.fdopen(read_fd) as stdin:
+            reader = approval_module.LineReader(asyncio.get_running_loop(), stdin)
+            approval = Approval(
+                None,
+                Path(tmp) / "state.json",
+                readline=reader.readline,
+                discard=reader.discard,
+                out=io.StringIO(),
+            )
+            approval.start()
+            try:
+                os.write(write_fd, b"y")
+                await asyncio.sleep(0.1)
+                await approval.on_hook(HOOK_PARAMS)
+                await asyncio.wait_for(approval.prompted.wait(), 5)
+                mode = (Path(tmp) / "state.json").stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600)
+                os.write(write_fd, b"\n")
+                record = approval.records[HOOK_PARAMS["hook_id"]]
+                while record["status"] == "open":
+                    await asyncio.sleep(0.01)
+                self.assertEqual(record["action"], "block")
+            finally:
+                await approval.stop()
+                reader.close()
+                os.close(write_fd)
+
+    def test_invisible_characters_are_shown(self) -> None:
+        for char in "\u061c\u200b\u200f\u202e\u2060\u2066\u206a\ufeff\u2028":
+            shown = f"a\\u{ord(char):04x}b"
+            self.assertEqual(approval_module.safe_line(f"a{char}b"), shown)
+            self.assertEqual(safe_text(f"a{char}b"), shown)
+        self.assertEqual(safe_text("\U0001f469\u200d\U0001f4bb 中文"), "\U0001f469\u200d\U0001f4bb 中文")
 
     @async_test()
     async def test_escape_sequences_cannot_fake_the_prompt(self) -> None:

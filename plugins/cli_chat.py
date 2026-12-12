@@ -22,6 +22,7 @@ import json
 import os
 import signal
 import sys
+import unicodedata
 import uuid
 from typing import TextIO
 
@@ -42,7 +43,8 @@ def safe_text(text: str, keep_newlines: bool = True) -> str:
             out.append("    " if keep_newlines else "\\t")
         elif code < 0x20 or 0x7F <= code <= 0x9F:
             out.append(f"\\x{code:02x}")
-        elif 0x2028 <= code <= 0x202E or 0x2066 <= code <= 0x2069:
+        elif unicodedata.category(ch) in ("Cf", "Zl", "Zp") and ch != "\u200d":
+            # U+200D only joins emoji.
             out.append(f"\\u{code:04x}")
         else:
             out.append(ch)

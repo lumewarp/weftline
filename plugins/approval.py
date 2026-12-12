@@ -22,6 +22,8 @@ import json
 import os
 import signal
 import sys
+import termios
+import unicodedata
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -59,7 +61,8 @@ def safe_line(value: object) -> str:
             out.append("\\t")
         elif code < 0x20 or 0x7F <= code <= 0x9F:
             out.append(f"\\x{code:02x}")
-        elif 0x2028 <= code <= 0x202E or 0x2066 <= code <= 0x2069:
+        elif unicodedata.category(ch) in ("Cf", "Zl", "Zp"):
+            # Invisible or reordering: the prompt must show what is really sent.
             out.append(f"\\u{code:04x}")
         else:
             out.append(ch)
@@ -104,7 +107,10 @@ class LineReader:
         return await self.lines.get()
 
     def discard(self) -> None:
-        """Forget lines typed so far, but not the end of the input."""
+        """Forget everything typed so far, but not the end of the input."""
+        self.buf = ""
+        with contextlib.suppress(termios.error):  # not a terminal
+            termios.tcflush(self.fd, termios.TCIFLUSH)
         while not self.lines.empty():
             if self.lines.get_nowait() is None:
                 self.lines.put_nowait(None)
@@ -358,7 +364,10 @@ class Approval:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_name(self.state_path.name + ".tmp")
         payload = {"version": STATE_VERSION, "requests": self.records}
-        with open(tmp, "w", encoding="utf-8") as handle:
+        tmp.unlink(missing_ok=True)
+        # Tool arguments may be private.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
             handle.flush()
             os.fsync(handle.fileno())

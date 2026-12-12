@@ -545,7 +545,7 @@ async fn tool_before_mixed_order_chaining_and_uses_freeze_arguments_return_value
         let call2 = create_pending_call(&store, &state2.run.id, "k8s__scale", r#"{"n":1}"#).await;
         let pre_frozen = json_obj(json!({"n": 99, "from": "db"}));
         store
-            .freeze_arguments(&call2.id, &pre_frozen)
+            .freeze_arguments(&call2.id, &pre_frozen, &JsonObject::new())
             .await
             .unwrap();
 
@@ -1816,13 +1816,19 @@ impl Store for AbortingStore {
         &self,
         call_id: &CallId,
         arguments: &JsonObject,
+        bound: &JsonObject,
     ) -> StoreResult<JsonObject> {
-        let r = self.inner.freeze_arguments(call_id, arguments).await;
+        let r = self.inner.freeze_arguments(call_id, arguments, bound).await;
         self.tick().await;
         r
     }
-    async fn start_tool(&self, call_id: &CallId, tool: &QualifiedTool) -> StoreResult<()> {
-        let r = self.inner.start_tool(call_id, tool).await;
+    async fn start_tool(
+        &self,
+        call_id: &CallId,
+        tool: &QualifiedTool,
+        replay: Replay,
+    ) -> StoreResult<()> {
+        let r = self.inner.start_tool(call_id, tool, replay).await;
         self.tick().await;
         r
     }

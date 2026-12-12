@@ -19,7 +19,7 @@ use crate::ports::{
     LlmError, ResetSession, ResolveHook, RunBefore, RunExecutor, RunExit, Scheduler, Store,
     StoreError, StoreResult, ToolBefore, ToolInvocation, ToolProvider,
 };
-use crate::settings::{AgentSettings, Replay, Settings};
+use crate::settings::{AgentSettings, AgentToolSettings, Replay, Settings};
 use crate::types::{
     CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, JsonObject, MessageId, NewRun,
     QualifiedTool, Run, RunError, RunId, RunState, RunStatus, RunView, SessionKey, ToolCall,
@@ -240,7 +240,10 @@ impl Engine {
         let tool_cfg = qt.as_ref().and_then(|q| agent.tools.get(q));
 
         match (qt.as_ref(), tool_cfg, call.frozen_arguments.as_ref()) {
-            (Some(tool), Some(cfg), Some(frozen_args)) if cfg.replay == Replay::Safe => {
+            // Both then and now: the first attempt was made under the old rule.
+            (Some(tool), Some(cfg), Some(frozen_args))
+                if call.replay_safe && cfg.replay == Replay::Safe =>
+            {
                 let bound = match self.tools.bound(&state.run.agent, tool, &state.run) {
                     Ok(bound) => bound,
                     Err(missing) => {
@@ -262,6 +265,25 @@ impl Engine {
                             .await;
                     }
                 };
+
+                if settings_changed(call, cfg, &bound) {
+                    let result = prepare_tool_result(
+                        ToolResult {
+                            outcome: ToolOutcome::Unknown,
+                            text: SETTINGS_CHANGED.to_owned(),
+                        },
+                        agent.max_tool_result_bytes,
+                    );
+                    return self
+                        .finish_tool_with_retry(
+                            &state.run.id,
+                            &call.id,
+                            &tool.to_string(),
+                            &result,
+                            db_failures,
+                        )
+                        .await;
+                }
 
                 let permit = tokio::select! {
                     biased;
@@ -341,7 +363,11 @@ impl Engine {
             None => return None,
         };
 
-        let Some(spec) = specs.iter().find(|s| s.wire_name == call.wire_name) else {
+        let offered = specs
+            .iter()
+            .find(|s| s.wire_name == call.wire_name)
+            .and_then(|s| Some((s.tool.clone(), agent.tools.get(&s.tool)?)));
+        let Some((tool, tool_cfg)) = offered else {
             let (tool_name, text) = match find_configured_tool(agent, &call.wire_name) {
                 Some((qt, _)) => (
                     qt.to_string(),
@@ -364,9 +390,7 @@ impl Engine {
                 .await;
         };
 
-        let tool = spec.tool.clone();
-
-        let arguments: JsonObject = if let Some(frozen) = &call.frozen_arguments {
+        let mut arguments: JsonObject = if let Some(frozen) = &call.frozen_arguments {
             frozen.clone()
         } else {
             match serde_json::from_str::<Value>(&call.raw_arguments) {
@@ -432,6 +456,28 @@ impl Engine {
             }
         };
 
+        if settings_changed(call, tool_cfg, &bound) {
+            // Whoever approved the call saw other values.
+            let result = prepare_tool_result(
+                ToolResult {
+                    outcome: ToolOutcome::Error,
+                    text: SETTINGS_CHANGED.to_owned(),
+                },
+                agent.max_tool_result_bytes,
+            );
+            return self
+                .finish_tool_with_retry(
+                    &state.run.id,
+                    &call.id,
+                    &tool.to_string(),
+                    &result,
+                    db_failures,
+                )
+                .await;
+        }
+        // Core's values win anyway. Hooks must not be shown a forged one.
+        arguments.retain(|key, _| !tool_cfg.bind.contains_key(key));
+
         let hook_outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => return None,
@@ -484,7 +530,11 @@ impl Engine {
             return None;
         }
 
-        match self.store.start_tool(&call.id, &tool).await {
+        match self
+            .store
+            .start_tool(&call.id, &tool, tool_cfg.replay)
+            .await
+        {
             Ok(()) => {
                 *db_failures = 0;
             }
@@ -699,14 +749,14 @@ impl RunExecutor for Engine {
         // A bug. The session is about to be freed, so the run must not stay
         // `running` in the store.
         tracing::error!(%run_id, "engine panicked; failing the run");
-        self.end_after_panic(&run_id).await;
-        RunExit::Finished
+        self.end_after_panic(&run_id).await
     }
 }
 
 impl Engine {
     async fn run_loop(&self, run_id: RunId, cancel: CancellationToken) -> RunExit {
         let mut db_failures: u32 = 0;
+        let mut reloaded_after_cancel = false;
 
         loop {
             let state = match self.store.load_run(&run_id).await {
@@ -748,6 +798,12 @@ impl Engine {
                         }
                     },
                     RunStatus::Suspended => return RunExit::Suspended,
+                    // The cancel is stored before the token fires, but maybe
+                    // after this state was read.
+                    _ if !reloaded_after_cancel => {
+                        reloaded_after_cancel = true;
+                        continue;
+                    }
                     other => {
                         tracing::warn!(
                             run_id = %run_id,
@@ -885,26 +941,47 @@ impl Engine {
         }
     }
 
-    async fn end_after_panic(&self, run_id: &RunId) {
+    /// Brings a run whose task panicked to a state the scheduler may act on.
+    async fn end_after_panic(&self, run_id: &RunId) -> RunExit {
         let error = RunError {
             code: FailureCode::Internal,
             message: "internal error".to_owned(),
         };
         let mut attempt = 0;
         loop {
-            let ended = match self.store.fail_run(run_id, &error).await {
-                // Not running any more: the only other unfinished state a panic
-                // can leave behind is `cancelling`.
-                Err(StoreError::StaleState(_)) => self.store.finish_cancel(run_id).await,
-                other => other,
-            };
-            let Err(StoreError::Database(err)) = ended else {
-                return;
-            };
-            attempt += 1;
-            tracing::error!(%run_id, %err, "cannot store the end of a panicked run");
-            tokio::time::sleep(backoff_for(attempt)).await;
+            match self.try_end_after_panic(run_id, &error).await {
+                Ok(Some(exit)) => return exit,
+                Err(StoreError::NotFound) => return RunExit::Finished,
+                // The state changed in between: look again.
+                Ok(None) | Err(StoreError::StaleState(_)) => {}
+                Err(StoreError::Database(err)) => {
+                    attempt += 1;
+                    tracing::error!(%run_id, %err, "cannot store the end of a panicked run");
+                    tokio::time::sleep(backoff_for(attempt)).await;
+                }
+            }
         }
+    }
+
+    async fn try_end_after_panic(
+        &self,
+        run_id: &RunId,
+        error: &RunError,
+    ) -> StoreResult<Option<RunExit>> {
+        match self.store.load_run(run_id).await?.run.status {
+            RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled => {
+                return Ok(Some(RunExit::Finished));
+            }
+            // Already safe in the store; a decision or the deadline resumes it.
+            RunStatus::Suspended => return Ok(Some(RunExit::Suspended)),
+            RunStatus::Cancelling => self.store.finish_cancel(run_id).await?,
+            RunStatus::Running => self.store.fail_run(run_id, error).await?,
+            RunStatus::Queued | RunStatus::Resuming => {
+                self.store.begin_run(run_id).await?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(RunExit::Finished))
     }
 }
 
@@ -928,11 +1005,18 @@ impl CoreApi for Engine {
                     scheduler.submit(run);
                     Ok(accepted)
                 }
-                Ok(CreateRun::Duplicate { run_id, status }) => Ok(Accepted {
-                    run_id,
-                    status,
-                    duplicate: true,
-                }),
+                Ok(CreateRun::Duplicate { run_id, status }) => {
+                    if status == RunStatus::Queued {
+                        // The first request may have failed after its commit. The
+                        // scheduler ignores a run it already has.
+                        submit_run_by_id(&store, &scheduler, &run_id, None).await;
+                    }
+                    Ok(Accepted {
+                        run_id,
+                        status,
+                        duplicate: true,
+                    })
+                }
                 Ok(CreateRun::Conflict) => Err(ApiError::Conflict),
                 Ok(CreateRun::Busy) => Err(ApiError::Busy),
                 Ok(CreateRun::Overloaded) => Err(ApiError::Overloaded),
@@ -1061,13 +1145,16 @@ fn backoff_for(attempt: u32) -> Duration {
         .min(DB_BACKOFF_MAX)
 }
 
+/// Hands a stored run to the scheduler. Does not give up: nothing else would
+/// pick the run up before the next start.
 async fn submit_run_by_id(
     store: &Arc<dyn Store>,
     scheduler: &Arc<dyn Scheduler>,
     run_id: &RunId,
     cancel: Option<&CancellationToken>,
 ) {
-    for attempt in 1..=MAX_CONSECUTIVE_DB_FAILURES {
+    let mut attempt = 0;
+    loop {
         match store.load_run(run_id).await {
             Ok(state) => {
                 if !state.run.status.is_terminal() {
@@ -1077,7 +1164,8 @@ async fn submit_run_by_id(
             }
             Err(StoreError::NotFound) => return,
             Err(err) => {
-                tracing::warn!(%err, run_id = %run_id, attempt, "failed to load resuming run for submission");
+                attempt += 1;
+                tracing::warn!(%err, run_id = %run_id, attempt, "failed to load run for submission");
                 let delay = backoff_for(attempt);
                 if let Some(token) = cancel {
                     tokio::select! {
@@ -1090,4 +1178,14 @@ async fn submit_run_by_id(
             }
         }
     }
+}
+
+const SETTINGS_CHANGED: &str = "the settings of this tool changed while the call was waiting";
+
+/// Whether a frozen call would now send something else than a gate was shown.
+fn settings_changed(call: &ToolCall, tool: &AgentToolSettings, bound: &JsonObject) -> bool {
+    call.frozen_arguments.as_ref().is_some_and(|arguments| {
+        call.frozen_bound.as_ref() != Some(bound)
+            || arguments.keys().any(|key| tool.bind.contains_key(key))
+    })
 }
