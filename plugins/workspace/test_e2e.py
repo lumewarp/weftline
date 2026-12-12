@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -34,18 +36,20 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from rosetta_plugin import ConnectionLost, FatalError, RosettaClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-IMAGE_NAME = "rosetta-workspace"
+IMAGE_NAME = os.environ.get("WORKSPACE_E2E_IMAGE", "rosetta-workspace")
 CLI_TOKEN = "e2e-cli-token-0123456789"
 WS_TOKEN = "e2e-ws-token-0123456789"
+WS_FILES_TOKEN = "e2e-ws-files-token-0123456789"
 ENV_CANARY_KEY = "WORKSPACE_E2E_ENV_CANARY"
 ENV_CANARY_VAL = "env-canary-secret-42"
 FILE_CANARY_PATH = "/tmp/e2e-container-canary.txt"
@@ -156,12 +160,21 @@ async def _wait_until(
     raise AssertionError(f"condition not met within {timeout}s")
 
 
+def _is_image_user_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    return isinstance(content, list) and any(
+        isinstance(p, dict) and p.get("type") == "image_url" for p in content
+    )
+
+
 def _turn_tool_results(req: dict[str, Any]) -> list[str]:
-    """Return tool result texts produced since the latest user message."""
+    """Return tool result texts produced since the latest real user message."""
     messages = req.get("messages", [])
     last_user_idx = -1
     for i, msg in enumerate(messages):
-        if msg.get("role") == "user":
+        if msg.get("role") == "user" and not _is_image_user_msg(msg):
             last_user_idx = i
     out: list[str] = []
     for msg in messages[last_user_idx + 1 :]:
@@ -173,7 +186,7 @@ def _turn_tool_results(req: dict[str, Any]) -> list[str]:
 
 def _last_user_text(req: dict[str, Any]) -> str:
     for msg in reversed(req.get("messages", [])):
-        if msg.get("role") == "user":
+        if msg.get("role") == "user" and not _is_image_user_msg(msg):
             content = msg.get("content")
             if isinstance(content, str):
                 return content
@@ -184,11 +197,55 @@ def _last_user_text(req: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_request_images(req: dict[str, Any]) -> list[tuple[int, str]]:
+    """Return (message_index, data_url) for every image_url in the request."""
+    found: list[tuple[int, str]] = []
+    for i, msg in enumerate(req.get("messages", [])):
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    url = part.get("image_url", {}).get("url", "")
+                    if isinstance(url, str):
+                        found.append((i, url))
+    return found
+
+
+def _upload_file(base_url: str, token: str, name: str, data: bytes) -> dict[str, Any]:
+    q = urllib.parse.urlencode({"name": name})
+    req = urllib.request.Request(
+        f"{base_url}/files?{q}",
+        data=data,
+        method="POST",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=30.0) as resp:
+        assert resp.status == 201, f"unexpected upload status: {resp.status}"
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _download_file(base_url: str, token: str, file_id: str) -> bytes:
+    req = urllib.request.Request(
+        f"{base_url}/files/{file_id}",
+        method="GET",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(req, timeout=30.0) as resp:
+        assert resp.status == 200, f"unexpected download status: {resp.status}"
+        return resp.read()
+
+
 class FakeLlm:
     """Minimal OpenAI-compatible streaming Chat Completions server."""
 
-    def __init__(self, handler: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        handler: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        on_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> None:
         self.handler = handler
+        self.on_request = on_request
         self.requests: list[dict[str, Any]] = []
         self._server: asyncio.Server | None = None
         self.port = 0
@@ -222,6 +279,8 @@ class FakeLlm:
             body = await asyncio.wait_for(reader.readexactly(length), 10.0)
             req = json.loads(body.decode("utf-8"))
             self.requests.append(req)
+            if self.on_request is not None:
+                await self.on_request(req)
 
             reply = self.handler(req)
             model = str(req.get("model", "fake-model"))
@@ -298,12 +357,20 @@ class FakeLlm:
 class WorkspaceContainer:
     """Manages a hardened `rosetta-workspace` container and its `/msb` volume."""
 
-    def __init__(self, kvm_gid: int, *, tag: str) -> None:
+    def __init__(
+        self,
+        kvm_gid: int,
+        *,
+        tag: str,
+        files_token: str | None = WS_FILES_TOKEN,
+    ) -> None:
         self.kvm_gid = kvm_gid
         self.name = f"rosetta-ws-e2e-{tag}"
         self.volume = f"rosetta-ws-e2e-msb-{tag}"
         self.port = _free_port()
-        self.url = f"http://127.0.0.1:{self.port}/mcp"
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.url = f"{self.base_url}/mcp"
+        self.files_token = files_token
 
     def start(self) -> None:
         _TRACKED_VOLUMES.add(self.volume)
@@ -343,8 +410,10 @@ class WorkspaceContainer:
             f"WORKSPACE_TOKEN={WS_TOKEN}",
             "-e",
             f"{ENV_CANARY_KEY}={ENV_CANARY_VAL}",
-            IMAGE_NAME,
         ]
+        if self.files_token:
+            cmd.extend(["-e", f"WORKSPACE_FILES_TOKEN={self.files_token}"])
+        cmd.append(IMAGE_NAME)
         res = subprocess.run(
             cmd, capture_output=True, text=True, timeout=30, check=False
         )
@@ -431,12 +500,35 @@ class CoreProcess:
         *,
         llm_base_url: str,
         workspace_url: str,
+        vision: bool = False,
+        include_file_tools: bool = False,
     ) -> None:
         self.core_bin = core_bin
         self._tmpdir = tempfile.TemporaryDirectory(prefix="rosetta-ws-e2e-")
         self.dir = Path(self._tmpdir.name)
         (self.dir / "prompt.md").write_text("You are a test agent.\n", encoding="utf-8")
         self.config_path = self.dir / "rosetta.yaml"
+        vision_line = "    vision: true\n" if vision else ""
+        extra_tools = (
+            """      workspace.import:
+        replay: safe
+        timeout: 180s
+        bind:
+          session_id: core.session_id
+      workspace.export:
+        replay: safe
+        timeout: 180s
+        bind:
+          session_id: core.session_id
+      workspace.view:
+        replay: safe
+        timeout: 90s
+        bind:
+          session_id: core.session_id
+"""
+            if include_file_tools
+            else ""
+        )
         self.config_path.write_text(
             f"""
 server:
@@ -447,7 +539,7 @@ models:
   main:
     base_url: "{llm_base_url}"
     model: "fake-model"
-
+{vision_line}
 plugins:
   cli:
     token: "{CLI_TOKEN}"
@@ -469,7 +561,7 @@ agents:
         replay: unsafe
         bind:
           session_id: core.session_id
-
+{extra_tools}
 limits:
   llm:
     concurrency: 4
@@ -559,7 +651,7 @@ class EventCollector:
         self, ws_url: str, *, sub_name: str = "e2e", from_: str | None = None
     ) -> None:
         self.events: list[dict[str, Any]] = []
-        self.queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._arrived = asyncio.Event()
         self.sub_name = sub_name
         self.client = RosettaClient(
             ws_url,
@@ -574,7 +666,7 @@ class EventCollector:
 
     async def _on_event(self, ev: dict[str, Any]) -> None:
         self.events.append(ev)
-        self.queue.put_nowait(ev)
+        self._arrived.set()
         cursor = ev.get("cursor")
         if isinstance(cursor, int):
             with contextlib.suppress(ConnectionLost, Exception):
@@ -614,19 +706,24 @@ class EventCollector:
     async def wait_event(
         self, predicate: Callable[[dict[str, Any]], bool], *, timeout: float = 30.0
     ) -> dict[str, Any]:
-        for ev in self.events:
-            if predicate(ev):
-                return ev
+        # Callers may wait for different events at the same time, so nobody may
+        # take an event away from the others.
         deadline = time.monotonic() + timeout
+        seen = 0
         while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
+            for ev in self.events[seen:]:
+                seen += 1
+                if predicate(ev):
+                    return ev
+            self._arrived.clear()
+            try:
+                await asyncio.wait_for(
+                    self._arrived.wait(), timeout=max(0.0, deadline - time.monotonic())
+                )
+            except TimeoutError:
                 raise AssertionError(
                     f"timed out waiting for event; saw {[e.get('type') for e in self.events]}"
-                )
-            ev = await asyncio.wait_for(self.queue.get(), timeout=rem)
-            if predicate(ev):
-                return ev
+                ) from None
 
     async def run_and_wait(
         self, session: str, text: str, *, timeout: float = 30.0
@@ -666,13 +763,18 @@ class WorkspaceE2ETests(unittest.IsolatedAsyncioTestCase):
         handler: Callable[[dict[str, Any]], dict[str, Any]],
         *,
         workspace_url: str | None = None,
+        vision: bool = False,
+        include_file_tools: bool = False,
+        on_request: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     ) -> tuple[FakeLlm, CoreProcess, EventCollector]:
-        llm = FakeLlm(handler)
+        llm = FakeLlm(handler, on_request=on_request)
         await llm.start()
         core = CoreProcess(
             self.core_bin,
             llm_base_url=llm.base_url,
             workspace_url=workspace_url or self.container.url,
+            vision=vision,
+            include_file_tools=include_file_tools,
         )
         await core.start()
         collector = EventCollector(core.ws_url)
@@ -1279,6 +1381,501 @@ asyncio.run(main())
             await col.close()
             await core.cleanup()
             await llm.stop()
+
+    async def test_09_full_csv_analysis_view_and_export_roundtrip(self) -> None:
+        csv_bytes = b"day,val\n1,10\n2,25\n3,40\n"
+        uploaded = _upload_file(
+            self.container.base_url, WS_FILES_TOKEN, "metrics.csv", csv_bytes
+        )
+        in_file_id = uploaded["id"]
+        seen_post_view: dict[str, Any] = {}
+        vm_chart_sha: list[str] = []
+        exported_id: list[str] = []
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            results = _turn_tool_results(req)
+            step = len(results)
+            if step == 0:
+                return {
+                    "type": "tool",
+                    "name": "workspace__import",
+                    "arguments": {"file_id": in_file_id, "path": "metrics.csv"},
+                }
+            if step == 1:
+                script = (
+                    "python3 - <<'PY'\n"
+                    "import hashlib, pandas as pd, matplotlib.pyplot as plt\n"
+                    "df = pd.read_csv('/work/metrics.csv')\n"
+                    "total = int(df['val'].sum())\n"
+                    "fig, ax = plt.subplots(figsize=(6, 4))\n"
+                    "ax.bar(df['day'], df['val'])\n"
+                    "ax.set_title(f'Total={total}')\n"
+                    "fig.savefig('/work/chart.png')\n"
+                    "digest = hashlib.sha256(open('/work/chart.png', 'rb').read()).hexdigest()\n"
+                    "print(f'TOTAL={total}')\n"
+                    "print(f'SHA256={digest}')\n"
+                    "PY"
+                )
+                return {
+                    "type": "tool",
+                    "name": "workspace__run",
+                    "arguments": {"command": script},
+                }
+            if step == 2:
+                for line in results[-1].splitlines():
+                    if line.startswith("SHA256="):
+                        vm_chart_sha.append(line.split("=", 1)[1].strip())
+                return {
+                    "type": "tool",
+                    "name": "workspace__view",
+                    "arguments": {"path": "chart.png"},
+                }
+            if step == 3:
+                seen_post_view["req"] = req
+                return {
+                    "type": "tool",
+                    "name": "workspace__export",
+                    "arguments": {"path": "chart.png"},
+                }
+            for line in results[-1].splitlines():
+                if line.startswith("file_id: "):
+                    exported_id.append(line.split(": ", 1)[1].strip())
+            return {
+                "type": "text",
+                "text": f"done total=75 exported={exported_id[-1] if exported_id else ''}",
+            }
+
+        llm, core, col = await self._setup_core(
+            handler, vision=True, include_file_tools=True
+        )
+        try:
+            sess = f"full-{uuid.uuid4().hex[:6]}"
+            _, ev = await col.run_and_wait(
+                sess,
+                f"Attached file: {in_file_id} (metrics.csv, 24 B)\nAnalyze and plot it.",
+                timeout=60.0,
+            )
+            self.assertEqual(ev["type"], "run.completed")
+            self.assertIn("total=75", ev["data"]["text"])
+            self.assertTrue(vm_chart_sha, "VM did not report chart SHA-256")
+            self.assertTrue(exported_id, "export did not return a file_id")
+
+            # Verify post-view LLM request has image after all tool messages as a data: URL.
+            post_req = seen_post_view["req"]
+            messages = post_req["messages"]
+            tool_indices = [
+                i for i, m in enumerate(messages) if m.get("role") == "tool"
+            ]
+            imgs = _extract_request_images(post_req)
+            self.assertEqual(len(imgs), 1, f"expected 1 image in request, got {imgs}")
+            img_msg_idx, data_url = imgs[0]
+            self.assertGreater(img_msg_idx, max(tool_indices))
+            self.assertEqual(messages[img_msg_idx]["role"], "user")
+            self.assertTrue(
+                data_url.startswith(
+                    ("data:image/png;base64,", "data:image/jpeg;base64,")
+                )
+            )
+            b64_part = data_url.split(",", 1)[1]
+            decoded = base64.b64decode(b64_part)
+            self.assertGreater(len(decoded), 1000)
+            self.assertLessEqual(len(decoded), 5 * 1024 * 1024)
+            if data_url.startswith("data:image/png;"):
+                self.assertTrue(decoded.startswith(b"\x89PNG\r\n\x1a\n"))
+            else:
+                self.assertTrue(decoded.startswith(b"\xff\xd8\xff"))
+
+            # Verify downloaded bytes match the VM's /work/chart.png byte-for-byte.
+            downloaded = _download_file(
+                self.container.base_url, WS_FILES_TOKEN, exported_id[0]
+            )
+            self.assertEqual(hashlib.sha256(downloaded).hexdigest(), vm_chart_sha[0])
+
+            # Verify no base64 image content leaked into events or core stderr logs.
+            needle = b64_part[:64]
+            self.assertNotIn(needle, json.dumps(col.events))
+            self.assertNotIn(needle, core.stderr())
+            self.assertNotIn("data:image/", json.dumps(col.events))
+            self.assertNotIn("data:image/", core.stderr())
+        finally:
+            await col.close()
+            await core.cleanup()
+            await llm.stop()
+
+    async def test_10_kill9_core_after_view_replays_same_image_request(self) -> None:
+        post_view_seen = asyncio.Event()
+        release_first = asyncio.Event()
+        captured_messages: list[list[dict[str, Any]]] = []
+
+        async def on_request(req: dict[str, Any]) -> None:
+            if _extract_request_images(req):
+                captured_messages.append(req["messages"])
+                if len(captured_messages) == 1:
+                    post_view_seen.set()
+                    # Hold the first post-view LLM call open until core is SIGKILLed.
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await release_first.wait()
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            results = _turn_tool_results(req)
+            if not results:
+                return {
+                    "type": "tool",
+                    "name": "workspace__run",
+                    "arguments": {
+                        "command": (
+                            "python3 -c 'from PIL import Image; "
+                            'Image.new("RGB", (120, 80), (20, 140, 220)).save("/work/k9.png")\''
+                        )
+                    },
+                }
+            if len(results) == 1:
+                return {
+                    "type": "tool",
+                    "name": "workspace__view",
+                    "arguments": {"path": "k9.png"},
+                }
+            return {"type": "text", "text": "saw-image-after-restart"}
+
+        llm, core, col = await self._setup_core(
+            handler, vision=True, include_file_tools=True, on_request=on_request
+        )
+        col2: EventCollector | None = None
+        try:
+            sess = f"k9view-{uuid.uuid4().hex[:6]}"
+            run_id = await col.start_run(sess, "make and view image")
+            await asyncio.wait_for(post_view_seen.wait(), timeout=30.0)
+
+            await core.kill9()
+            release_first.set()
+            await col.close()
+
+            await core.start()
+            col2 = EventCollector(core.ws_url, sub_name="e2e-k9view", from_="earliest")
+            await col2.start()
+
+            ev = await col2.wait_event(
+                lambda e: e.get("run_id") == run_id
+                and e.get("type") == "run.completed",
+                timeout=30.0,
+            )
+            self.assertEqual(ev["data"]["text"], "saw-image-after-restart")
+            self.assertEqual(len(captured_messages), 2)
+            self.assertEqual(captured_messages[0], captured_messages[1])
+        finally:
+            release_first.set()
+            if col2 is not None:
+                await col2.close()
+            await col.close()
+            await core.cleanup()
+            await llm.stop()
+
+    async def test_11_kill9_core_during_replay_safe_import_export_view(self) -> None:
+        # Prepare a 16 MiB payload so import/export stay in flight briefly, and test
+        # killing core right after `tool.started` for each of import, export, and view.
+        payload = os.urandom(16 * 1024 * 1024)
+        payload_sha = hashlib.sha256(payload).hexdigest()
+        up = _upload_file(
+            self.container.base_url, WS_FILES_TOKEN, "replay.bin", payload
+        )
+        in_id = up["id"]
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            results = _turn_tool_results(req)
+            user = _last_user_text(req)
+            if user == "do-import":
+                if not results:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__import",
+                        "arguments": {"file_id": in_id, "path": "replay.bin"},
+                    }
+                return {"type": "text", "text": results[-1]}
+            if user == "do-export":
+                if not results:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__export",
+                        "arguments": {"path": "replay.bin"},
+                    }
+                return {"type": "text", "text": results[-1]}
+            if user == "make-img":
+                if not results:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__run",
+                        "arguments": {
+                            "command": (
+                                "python3 -c 'import os; from PIL import Image; "
+                                'Image.frombytes("RGB", (2000, 1500), os.urandom(2000*1500*3))'
+                                '.save("/work/replay.png")\''
+                            )
+                        },
+                    }
+                return {"type": "text", "text": "made"}
+            if user == "do-view":
+                if not results:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__view",
+                        "arguments": {"path": "replay.png"},
+                    }
+                imgs = _extract_request_images(req)
+                return {"type": "text", "text": f"images={len(imgs)}|{results[-1]}"}
+            return {"type": "text", "text": "unexpected"}
+
+        llm, core, col = await self._setup_core(
+            handler, vision=True, include_file_tools=True
+        )
+        active_col: EventCollector = col
+        try:
+            sess = f"replay-{uuid.uuid4().hex[:6]}"
+
+            async def run_with_mid_tool_kill(
+                prompt: str, expected_tool: str, sub_suffix: str
+            ) -> tuple[str, dict[str, Any], str]:
+                nonlocal active_col
+                run_id = await active_col.start_run(sess, prompt)
+                started = await active_col.wait_event(
+                    lambda e: e.get("run_id") == run_id
+                    and e.get("type") == "tool.started"
+                    and e["data"].get("tool") == expected_tool,
+                    timeout=20.0,
+                )
+                call_id = str(started["data"]["call_id"])
+                await core.kill9()
+                await active_col.close()
+
+                await core.start()
+                active_col = EventCollector(
+                    core.ws_url, sub_name=f"e2e-rep-{sub_suffix}", from_="earliest"
+                )
+                await active_col.start()
+
+                completed_tool = await active_col.wait_event(
+                    lambda e: e.get("run_id") == run_id
+                    and e.get("type") == "tool.completed"
+                    and e["data"].get("call_id") == call_id,
+                    timeout=30.0,
+                )
+                self.assertEqual(
+                    completed_tool["data"]["outcome"],
+                    "ok",
+                    f"{expected_tool} did not replay cleanly: {completed_tool}",
+                )
+                ev_done = await active_col.wait_event(
+                    lambda e: e.get("run_id") == run_id
+                    and e.get("type") == "run.completed",
+                    timeout=30.0,
+                )
+                return run_id, ev_done, call_id
+
+            # 1. Kill core mid-import
+            _, ev_imp, _ = await run_with_mid_tool_kill(
+                "do-import", "workspace.import", "imp"
+            )
+            self.assertIn("Imported /work/replay.bin", ev_imp["data"]["text"])
+
+            # 2. Kill core mid-export
+            _, ev_exp, _ = await run_with_mid_tool_kill(
+                "do-export", "workspace.export", "exp"
+            )
+            exp_text = ev_exp["data"]["text"]
+            exp_id = next(
+                ln.split(": ", 1)[1].strip()
+                for ln in exp_text.splitlines()
+                if ln.startswith("file_id: ")
+            )
+            dl = _download_file(self.container.base_url, WS_FILES_TOKEN, exp_id)
+            self.assertEqual(hashlib.sha256(dl).hexdigest(), payload_sha)
+
+            # 3. Create image, then kill core mid-view
+            _, ev_mk = await active_col.run_and_wait(sess, "make-img", timeout=30.0)
+            self.assertEqual(ev_mk["type"], "run.completed")
+            _, ev_view, _ = await run_with_mid_tool_kill(
+                "do-view", "workspace.view", "view"
+            )
+            self.assertIn("images=1|", ev_view["data"]["text"])
+        finally:
+            await active_col.close()
+            await core.cleanup()
+            await llm.stop()
+
+    async def test_12_vision_false_sends_only_text_marker(self) -> None:
+        post_view_req: list[dict[str, Any]] = []
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            results = _turn_tool_results(req)
+            if not results:
+                return {
+                    "type": "tool",
+                    "name": "workspace__run",
+                    "arguments": {
+                        "command": (
+                            "python3 -c 'from PIL import Image; "
+                            'Image.new("RGB", (64, 64), (10, 20, 30)).save("/work/nv.png")\''
+                        )
+                    },
+                }
+            if len(results) == 1:
+                return {
+                    "type": "tool",
+                    "name": "workspace__view",
+                    "arguments": {"path": "nv.png"},
+                }
+            post_view_req.append(req)
+            return {"type": "text", "text": results[-1]}
+
+        llm, core, col = await self._setup_core(
+            handler, vision=False, include_file_tools=True
+        )
+        try:
+            sess = f"novis-{uuid.uuid4().hex[:6]}"
+            _, ev = await col.run_and_wait(sess, "view without vision", timeout=30.0)
+            self.assertEqual(ev["type"], "run.completed")
+            self.assertIn("[image image/png omitted]", ev["data"]["text"])
+            self.assertEqual(len(post_view_req), 1)
+            self.assertEqual(_extract_request_images(post_view_req[0]), [])
+        finally:
+            await col.close()
+            await core.cleanup()
+            await llm.stop()
+
+    async def test_13_two_sessions_concurrent_file_isolation(self) -> None:
+        up_a = _upload_file(
+            self.container.base_url, WS_FILES_TOKEN, "a.txt", b"alpha-secret"
+        )
+        up_b = _upload_file(
+            self.container.base_url, WS_FILES_TOKEN, "b.txt", b"beta-secret"
+        )
+
+        def handler(req: dict[str, Any]) -> dict[str, Any]:
+            results = _turn_tool_results(req)
+            user = _last_user_text(req)
+            if user == "sess-a":
+                if not results:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__import",
+                        "arguments": {"file_id": up_a["id"], "path": "only_a.txt"},
+                    }
+                if len(results) == 1:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__run",
+                        "arguments": {
+                            "command": (
+                                "cat /work/only_a.txt; echo ''; "
+                                "test -f /work/only_b.txt && echo LEAK_B || echo NO_B"
+                            )
+                        },
+                    }
+                return {"type": "text", "text": results[-1]}
+            if user == "sess-b":
+                if not results:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__import",
+                        "arguments": {"file_id": up_b["id"], "path": "only_b.txt"},
+                    }
+                if len(results) == 1:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__run",
+                        "arguments": {
+                            "command": (
+                                "cat /work/only_b.txt; echo ''; "
+                                "test -f /work/only_a.txt && echo LEAK_A || echo NO_A"
+                            )
+                        },
+                    }
+                return {"type": "text", "text": results[-1]}
+            return {"type": "text", "text": "unexpected"}
+
+        llm, core, col = await self._setup_core(
+            handler, vision=False, include_file_tools=True
+        )
+        try:
+            sa = f"par-a-{uuid.uuid4().hex[:6]}"
+            sb = f"par-b-{uuid.uuid4().hex[:6]}"
+            (_, ev_a), (_, ev_b) = await asyncio.gather(
+                col.run_and_wait(sa, "sess-a", timeout=45.0),
+                col.run_and_wait(sb, "sess-b", timeout=45.0),
+            )
+            self.assertEqual(ev_a["type"], "run.completed")
+            self.assertEqual(ev_b["type"], "run.completed")
+            self.assertIn("alpha-secret", ev_a["data"]["text"])
+            self.assertIn("NO_B", ev_a["data"]["text"])
+            self.assertNotIn("beta-secret", ev_a["data"]["text"])
+            self.assertIn("beta-secret", ev_b["data"]["text"])
+            self.assertIn("NO_A", ev_b["data"]["text"])
+            self.assertNotIn("alpha-secret", ev_b["data"]["text"])
+        finally:
+            await col.close()
+            await core.cleanup()
+            await llm.stop()
+
+    async def test_14_server_without_files_token_still_allows_run_and_view(
+        self,
+    ) -> None:
+        nofiles = WorkspaceContainer(
+            self.kvm_gid, tag=f"nofiles-{uuid.uuid4().hex[:6]}", files_token=None
+        )
+        nofiles.start()
+        offered_tool_names: list[list[str]] = []
+        try:
+
+            def handler(req: dict[str, Any]) -> dict[str, Any]:
+                names = [
+                    t["function"]["name"]
+                    for t in req.get("tools", [])
+                    if isinstance(t, dict) and "function" in t
+                ]
+                offered_tool_names.append(names)
+                results = _turn_tool_results(req)
+                if not results:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__run",
+                        "arguments": {
+                            "command": (
+                                "python3 -c 'from PIL import Image; "
+                                'Image.new("RGB", (60, 40), (9, 8, 7)).save("/work/ok.png")\''
+                            )
+                        },
+                    }
+                if len(results) == 1:
+                    return {
+                        "type": "tool",
+                        "name": "workspace__view",
+                        "arguments": {"path": "ok.png"},
+                    }
+                imgs = _extract_request_images(req)
+                return {"type": "text", "text": f"ok images={len(imgs)}"}
+
+            llm, core, col = await self._setup_core(
+                handler,
+                workspace_url=nofiles.url,
+                vision=True,
+                include_file_tools=True,
+            )
+            try:
+                sess = f"nofiles-{uuid.uuid4().hex[:6]}"
+                _, ev = await col.run_and_wait(sess, "run and view", timeout=30.0)
+                self.assertEqual(ev["type"], "run.completed")
+                self.assertEqual(ev["data"]["text"], "ok images=1")
+                # Core only exposes tools actually offered by the MCP server.
+                self.assertTrue(offered_tool_names)
+                self.assertIn("workspace__run", offered_tool_names[0])
+                self.assertIn("workspace__view", offered_tool_names[0])
+                self.assertNotIn("workspace__import", offered_tool_names[0])
+                self.assertNotIn("workspace__export", offered_tool_names[0])
+            finally:
+                await col.close()
+                await core.cleanup()
+                await llm.stop()
+        finally:
+            nofiles.remove_all()
 
 
 if __name__ == "__main__":

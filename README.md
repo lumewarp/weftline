@@ -24,16 +24,16 @@ Core 只有一個資料庫（SQLite），事件先寫入資料庫才對外回覆
 - Streaming LLM 回覆、tool calls、approval 暫停與恢復。
 - 全域 LLM 並行數、排隊上限與 per-context 限制。
 - `--check` 設定檢查、Docker image，以及 `cli`、`approval`、`demo tools` 與 `workspace` 四個範例 plugin。
-- Workspace plugin：每個 session 一台 KVM microVM，可以跑 shell、Python 與 git。
+- Workspace plugin：每個 session 一台 KVM microVM，可以跑 shell、Python 與 git，並支援檔案進出與看圖。
 
 不在這一版（協定第 13 節）：
 
 - 即時語音、影像串流。
 - 用 plugin 取代 agent loop、LLM provider 或資料庫。這些在 core 內以 Rust trait 擴充。
 - 同時執行多個 core 寫同一個資料庫。v1 只有一個 core，k8s 上是 replica 1。
-- 協定標示「保留」的功能：`steer`、`model.before`、圖片與檔案。
-- 清除舊事件。v1 全部保留。
-- Workspace VM 的網路、檔案上傳與圖片顯示（見 [docs/sandbox.md](docs/sandbox.md)）。
+- 協定標示「保留」的功能：`steer`、`model.before`、使用者訊息直接夾帶圖片與 `/v1/blobs`。
+- 清除舊事件與舊圖片。v1 全部保留。
+- Workspace VM 的網路（見 [docs/sandbox.md](docs/sandbox.md)）。
 
 ## 3. 從零開始跑
 
@@ -301,9 +301,9 @@ Chat 和 approval 會自己重連；approval 可能保留原本的提示，也�
 
 ## 5. Workspace：每個 session 一個 microVM
 
-`plugins/workspace` 是一個 MCP tool server，提供 `workspace.run`。Agent 用它在隔離的 Linux microVM 裡執行 shell 指令。每個 session 一台 VM，`/work` 在呼叫之間保留；VM 沒有網路，也讀不到 server 的環境變數和檔案，或別的 VM 的檔案。
+`plugins/workspace` 是一個 MCP tool server，提供 `workspace.run` 與 `workspace.view`；開啟檔案功能後另外提供 `workspace.import` 與 `workspace.export`。Agent 用它在隔離的 Linux microVM 裡執行 shell 指令、存取檔案與檢視圖片。每個 session 一台 VM，`/work` 在呼叫之間保留；VM 沒有網路，也讀不到 server 的環境變數和檔案，或別的 VM 的檔案。
 
-範例設定已經把 `workspace.run` 給 `assistant`，`session_id` 由 core 填入，模型不能改。沒有啟動 workspace 時，core 仍會啟動，只是這個工具不能用；其他功能照常。
+範例設定已經把這四個工具給 `assistant`，`session_id` 由 core 填入，模型不能改。沒有啟動 workspace 時，core 仍會啟動，只是這些工具不能用；其他功能照常。若模型支援看圖，把 `examples/config/rosetta.yaml` 裡 `models.main` 的 `vision: true` 取消註解即可。
 
 ### 5.1 需要什麼
 
@@ -348,18 +348,49 @@ docker logs rosetta-workspace
 
 預期有 `workspace server: http://0.0.0.0:8001/mcp`。`/dev/kvm` 不可用時會顯示 `workspace startup error: ...` 並結束。
 
-### 5.4 選用的 token
+### 5.4 Token 與開啟檔案功能
 
 Server 信任每個請求裡的 `session_id`：誰能連到這個 port，就能用任何 session 的 VM。範例只綁 `127.0.0.1`，不要直接對外開放。
 
-要跨主機使用時，設定同一個 `WORKSPACE_TOKEN`。Server 從環境變數讀；core 從 `tools.workspace.token` 讀。範例設定是 `${WORKSPACE_TOKEN:-}`，所以兩邊共用同一個環境變數：
+要保護 MCP 端點（例如跨主機使用）時，設定 `WORKSPACE_TOKEN`。Server 從環境變數讀；core 從 `tools.workspace.token` 讀。範例設定是 `${WORKSPACE_TOKEN:-}`，所以兩邊共用同一個環境變數：
 
 ```bash
 echo "WORKSPACE_TOKEN=$(openssl rand -hex 24)" >> .env
 set -a; source .env; set +a
 ```
 
-在 5.3 的 `docker run` 指令加上 `-e WORKSPACE_TOKEN`，再重啟 container 和 core。Token 只是一個 bearer header，沒有 TLS；跨主機時要放在 TLS proxy 後面。
+要開啟檔案上傳、下載與 `workspace.import` / `workspace.export`，另外設定第二把不同的密鑰 `WORKSPACE_FILES_TOKEN`：
+
+```bash
+echo "WORKSPACE_FILES_TOKEN=$(openssl rand -hex 24)" >> .env
+set -a; source .env; set +a
+```
+
+兩把 token 不能相同，否則 server 會拒絕啟動。`WORKSPACE_FILES_TOKEN` 只能用來存取 `/files`，不能跑指令；`WORKSPACE_TOKEN` 也不能存取 `/files`。沒有設定 `WORKSPACE_FILES_TOKEN` 時，`/files` 與 `import` / `export` 都不會開啟，但 `run` 與 `view` 照常可用。
+
+在 5.3 的 `docker run` 指令加上 `-e WORKSPACE_TOKEN -e WORKSPACE_FILES_TOKEN`，再重啟 container 和 core。Token 只是一個 bearer header，沒有 TLS；跨主機時要放在 TLS proxy 後面。
+
+#### 用 CLI 上傳與下載檔案
+
+CLI 會讀取 `WORKSPACE_FILES_TOKEN` 與 `WORKSPACE_URL`（預設 `http://127.0.0.1:8001`）。載入 `.env` 後啟動 chat，就能用兩個指令：
+
+- `/upload <檔案>`：把本機檔案上傳到暫存區，並附在下一則訊息送給模型（模型會看到 `Attached file: file_… (名稱, 大小)`，再自行呼叫 `workspace.import`）。
+- `/download <ID> [存檔位置]`：下載檔案；省略存檔位置時存到目前資料夾，不會覆蓋既有檔案。當模型呼叫 `workspace.export` 時，CLI 也會直接印出對應的 `/download` 指令。
+
+#### 用 `curl` 存取暫存區
+
+其他程式可以直接呼叫同一個 server 的 HTTP 介面：
+
+```bash
+# 上傳（回傳 JSON：{ "id", "name", "size", "expires_at" }）
+curl --fail-with-body "http://127.0.0.1:8001/files?name=cpu.csv" \
+  -H "Authorization: Bearer $WORKSPACE_FILES_TOKEN" \
+  --data-binary @cpu.csv
+
+# 下載
+curl --fail -o cpu.csv "http://127.0.0.1:8001/files/<FILE_ID>" \
+  -H "Authorization: Bearer $WORKSPACE_FILES_TOKEN"
+```
 
 ### 5.5 VM 的生命週期
 
@@ -386,6 +417,13 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 | VM 磁碟 | 2 GiB | 寫入失敗 |
 | stdout / stderr | 32 KiB / 8 KiB | 截斷，指令繼續 |
 | 輸出總量 | 50 MiB | 超過就停止 VM |
+| 單檔上限 | 100 MiB | `WORKSPACE_FILES_MAX_BYTES`；超過回 413 |
+| 暫存區總量 | 5 GiB | `WORKSPACE_FILES_TOTAL_BYTES`；滿了回 507，不提早刪舊檔 |
+| 暫存檔案保留 | 7 天 | `WORKSPACE_FILES_EXPIRE_SECONDS`（604800 秒） |
+| 上傳停頓逾時 | 30 秒 | `WORKSPACE_FILES_STALL_SECONDS`；無資料就中止（408） |
+| `import` / `export` 期限 | 120 秒 | `WORKSPACE_FILE_TIMEOUT_SECONDS`；範例 core timeout 是 180 秒 |
+| `view` 期限 | 30 秒 | `WORKSPACE_VIEW_TIMEOUT_SECONDS`；範例 core timeout 是 90 秒 |
+| `view` 圖片上限 | 長邊 1568 px / 5 MiB | 超過 1 MiB PNG 時自動改用 JPEG |
 | Container | 5 GiB 記憶體、4 CPU | 保護主機 |
 
 VM 的數字可以用 `WORKSPACE_*` 環境變數調整；container 的記憶體和 CPU 是 docker 參數。
@@ -559,6 +597,7 @@ plugins.cli.token: must be at least 16 characters
 | `api_key` | 無 | 有設定就送 `Authorization: Bearer` |
 | `model` | 必填 | 送給 endpoint 的模型名稱 |
 | `echo_reasoning` | `false` | 同一個 run 的下一輪是否帶回 `reasoning_content` |
+| `vision` | `false` | 是否把工具回傳的圖片交給模型；模型不支援看圖時維持 `false` |
 | `idle_timeout` | `120s` | 兩個 stream chunk 之間的最長等待 |
 | `total_timeout` | `15m` | 一次 LLM 呼叫的總期限，含重試 |
 | `max_retries` | `3` | 第一次之外的嘗試次數；`0` 表示不重試 |

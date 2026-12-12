@@ -4,7 +4,7 @@
 
 ## 結論
 
-每個 session 一台 KVM microVM，使用 microsandbox 0.8.4（libkrun）。全部 VM 跑在同一個 sandbox container 裡；core 透過 MCP 呼叫 `workspace.run`，不需要認識 microVM。
+每個 session 一台 KVM microVM，使用 microsandbox 0.8.4（libkrun）。全部 VM 跑在同一個 sandbox container 裡；core 透過 MCP 呼叫 `workspace.run`、`workspace.import`、`workspace.export` 與 `workspace.view`，不需要認識 microVM。
 
 - Agent loop、LLM 金鑰、權限、核准和事件紀錄都在 core。VM 只執行模型給的指令。
 - 一個 session 一台 VM。`/work` 在呼叫之間、VM 閒置關閉後、container 重啟後都還在。
@@ -30,8 +30,9 @@ core ── MCP/HTTP ──> server.py ──> session A 的 microVM  (/work)
 
 | 檔案（在 `plugins/workspace/`） | 內容 |
 |---|---|
-| `server.py` | FastMCP server，只有 `run(session_id, command, timeout_seconds=60)` |
-| `sandbox.py` | VM 的建立、執行、停止、閒置關閉、過期刪除；唯一使用 microsandbox SDK 的地方 |
+| `server.py` | FastMCP server 與 `/files` HTTP 暫存區，提供 `run`、`view`、`import`、`export` |
+| `sandbox.py` | VM 的建立、執行、檔案傳輸、看圖與生命週期；唯一使用 microsandbox SDK 的地方 |
+| `files.py` | `$MSB_HOME/files` 暫存區、配額預留、原子寫入、檔名清理與過期清除 |
 | `guest/Dockerfile`、`guest/ws-run` | VM 裡的系統與指令包裝 |
 | `Dockerfile`、`build.sh` | server image，裡面帶著 guest image 檔 |
 | `test_workspace.py` | 用真的 microVM 跑的測試 |
@@ -78,6 +79,12 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 | stdout | 32 KiB | 截斷，指令繼續 |
 | stderr | 8 KiB | 截斷，指令繼續 |
 | 輸出總量 | 50 MiB | 停止 VM |
+| 單檔上限 | 100 MiB | 拒絕（HTTP 413 / 工具錯誤） |
+| 暫存區總量 | 5 GiB | 拒絕新檔案（HTTP 507），不提早刪除舊檔 |
+| 暫存檔案保留 | 7 天 | 過期即拒絕讀取（404），背景定時刪除 |
+| `import` / `export` 期限 | 120 秒 | 停止 VM，回報逾時 |
+| `view` 期限 | 30 秒 | 停止 VM，回報逾時 |
+| `view` 圖片 | 長邊 1568 px / 5 MiB | 在 VM 內縮圖並重編為 PNG 或 JPEG；server 只驗檔頭與長度 |
 | Container | 5 GiB 記憶體、4 CPU | 保護主機 |
 
 這些數字都可以用 `WORKSPACE_*` 環境變數調整；container 的記憶體和 CPU 則是 docker 參數。
@@ -92,8 +99,10 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 
 ## 已知限制
 
-- **檔案還進不去，也拿不出來。** 目前沒有上傳或下載。資料只能由模型寫在指令裡；大量 metrics 或現成檔案要等下一步。
-- **圖片送不到使用者手上。** Core 會把工具回傳的圖片換成 `[image ... omitted]`。在 VM 裡畫圖看不到，請用文字或表格回答。
+- **檔案進出與看圖走非 root 指令，不用 SDK 的 `sb.fs`。** 實測 microsandbox 0.8.4 的 `sb.fs` 在 VM 裡是 root（讀得到 `/etc/shadow`、跟著 symlink 寫出 `/work`），而且讀到沒有 writer 的 FIFO 會卡死整台 VM。改用 `agent` 帳號跑 `exec_stream` 與隔離的 Python helper（`python3 -I`）搬檔案與縮圖；實測 100 MB 進出各約 2–3 秒，FIFO、裝置與超大稀疏檔都會立刻回報錯誤，不影響 VM。
+- **知道檔案 ID 與 `WORKSPACE_FILES_TOKEN` 就能讀取。** 暫存區不綁 session；同一個 server 上，如果模型從對話裡拿到別的 session 的檔案 ID，也能 `import`。不要把檔案 ID 貼到公開的地方。
+- **只有同一個 run 看得到該 run 的圖。** 之前的 run 只留文字標記，下一則訊息要再看必須重新 `view`。同一個 run 裡圖片每一輪都會重送，依模型不同每張約幾百到兩千多個 token；單次請求上限 10 張、合計 12 MiB。
+- **Core 資料庫會保留圖片。** 工具回傳的圖片存在 SQLite（單張最多 5 MiB），v1 不會自動清除舊資料。
 - **microsandbox 是 beta。** 版本鎖在 0.8.4；升級時要重跑全部測試，特別是 `ws-run` 和取消時的狀態轉換。已經避開的一個問題：SDK 的呼叫若中途被打斷，約 3–5% 會留下一個鎖，30 分鐘內所有 session 都不能用，重啟也沒用。所以 `sandbox.py` 從不打斷 SDK 呼叫，啟動時也會清掉被強制終止的 server 留下的鎖。
 - **一個 `/msb` volume 只能給一個 server 用。** 啟動時清鎖、收拾殘留的 VM，都假設沒有別的 server 在用。
 - **不要從 server 的行程直接打開 `/msb/db/msb.db`。** SDK 內建自己的 SQLite，同一個行程裡再用 Python 的 `sqlite3` 開同一個檔案會弄壞它。
@@ -124,8 +133,6 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 
 ## 還沒做
 
-- 把檔案送進或送出 VM。
-- 把 VM 裡的圖片送回使用者。
 - 開放網路；需要的話要另外的 proxy，網域允許清單擋不住有心人。
 - k8s 上的 `/dev/kvm` device plugin。
 - 升級 microsandbox 到 0.9 之後的版本；到時要重新評估額外的隔離和目前的 container 設定。

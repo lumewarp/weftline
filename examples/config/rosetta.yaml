@@ -11,6 +11,8 @@ models:
     base_url: ${LLM_BASE_URL}
     api_key: ${LLM_API_KEY}
     model: ${LLM_DEFAULT_MODEL}
+    # Uncomment only if the model accepts OpenAI-format image_url inputs.
+    # vision: true
 
 plugins:
   cli:
@@ -43,6 +45,21 @@ agents:
       workspace.run:
         replay: unsafe
         timeout: 330s
+        bind:
+          session_id: core.session_id
+      workspace.import:
+        replay: safe
+        timeout: 180s
+        bind:
+          session_id: core.session_id
+      workspace.export:
+        replay: safe
+        timeout: 180s
+        bind:
+          session_id: core.session_id
+      workspace.view:
+        replay: safe
+        timeout: 90s
         bind:
           session_id: core.session_id
     hooks:
