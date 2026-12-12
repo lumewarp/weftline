@@ -280,7 +280,7 @@ pub trait LlmClient: Send + Sync {
     async fn chat(
         &self,
         request: ChatRequest,
-        on_text: &(dyn Fn(&str) + Send + Sync),
+        on_text: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<ChatReply, LlmError>;
 }
