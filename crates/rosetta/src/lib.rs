@@ -9,6 +9,7 @@ pub mod ports;
 pub mod settings;
 pub mod types;
 
+pub mod app;
 pub mod config;
 pub mod engine;
 pub mod hooks;
