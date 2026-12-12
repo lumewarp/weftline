@@ -1,0 +1,557 @@
+# Rosetta
+
+## 1. 這是什麼
+
+Rosetta 是一個通用的 agent runtime。它負責 agent loop、狀態、權限與事件紀錄，不認識 Discord、音樂或 Grafana。任務由獨立 process 的 plugin 組合而成；工具走 MCP，模型由 OpenAI 相容的 API 提供。
+
+```text
+plugin ── WebSocket/JSON-RPC ──> core ── OpenAI 相容 API ──> LLM
+                                   │
+                                   └── MCP/HTTP ──> tool server
+```
+
+Core 只有一個資料庫（SQLite），事件先寫入資料庫才對外回覆。Plugin 可以用任何語言寫；只提供工具的 plugin 就是一般的 MCP server。協定細節見 [docs/protocol.md](docs/protocol.md)。
+
+## 2. 狀態
+
+這是第一版，協定版本 1。
+
+可以用：
+
+- 一個 core 搭配一個 SQLite 資料庫，重啟後接續未完成的 run。
+- Plugin 協定的 trigger、subscribe 與 hook；hook 支援 `run.before` 和 `tool.before`。
+- MCP 工具，包含工具白名單、`bind`、`replay` 與 timeout。
+- Streaming LLM 回覆、tool calls、approval 暫停與恢復。
+- 全域 LLM 並行數、排隊上限與 per-context 限制。
+- `--check` 設定檢查、Docker image，以及 `cli`、`approval`、`demo tools` 三個範例 plugin。
+
+不在這一版（協定第 13 節）：
+
+- 即時語音、影像串流。
+- 用 plugin 取代 agent loop、LLM provider 或資料庫。這些在 core 內以 Rust trait 擴充。
+- 同時執行多個 core 寫同一個資料庫。v1 只有一個 core，k8s 上是 replica 1。
+- 協定標示「保留」的功能：`steer`、`model.before`、圖片與檔案。
+- 清除舊事件。v1 全部保留。
+- [docs/sandbox.md](docs/sandbox.md) 描述的沙盒。那是設計評估，還沒有實作。
+
+## 3. 從零開始跑
+
+需要：
+
+- Rust 1.99 以上。
+- `uv`。範例 plugin 用 PEP 723 宣告 Python 相依套件，不需要先建 virtualenv。
+- 一個 OpenAI 相容的 endpoint，支援 streaming 與 tool calls。
+
+這一節在四個 terminal 跑：demo tools、core、approval、chat。建置、token 與環境變數先在同一個 terminal 做完。
+
+### 3.1 建置
+
+```bash
+cargo build --release
+```
+
+完成後 binary 在 `target/release/rosetta`。
+
+### 3.2 產生 token
+
+```bash
+openssl rand -hex 24
+```
+
+下面 `.env` 會直接呼叫兩次，分別給 CLI 與 approval。Token 至少 16 個字元；plugin 的名稱由 token 決定，不是由 plugin 自稱。兩個 plugin 的 token 不能相同。
+
+### 3.3 環境變數
+
+在 repo 根目錄建立 `.env`：
+
+```bash
+cat > .env <<EOF
+LLM_BASE_URL=https://your-endpoint/v1
+LLM_API_KEY=sk-your-key
+LLM_DEFAULT_MODEL=your-model
+CLI_PLUGIN_TOKEN=$(openssl rand -hex 24)
+APPROVAL_PLUGIN_TOKEN=$(openssl rand -hex 24)
+EOF
+set -a; source .env; set +a
+```
+
+`LLM_BASE_URL` 要包含版本前綴，core 會在後面接 `/chat/completions`。如果 endpoint 不需要金鑰，`LLM_API_KEY` 仍要給一個非空字串，因為範例設定會展開這個變數；缺少變數時 core 會拒絕啟動。
+
+所有 terminal 都要載入同一份 `.env`：
+
+```bash
+cd /path/to/rosetta-rs
+set -a; source .env; set +a
+```
+
+如果 token 不一致，WebSocket 升級會回 `401`。`.env` 已在 `.gitignore` 裡，不要 commit。
+
+### 3.4 Terminal 1：demo tools
+
+```bash
+uv run plugins/demo_tools.py
+```
+
+預期看到：
+
+```text
+demo tools: http://127.0.0.1:8000/mcp
+```
+
+`lookup` 只讀記憶體裡的假資料；`deploy` 會改資料，而且每執行一次就在這個 terminal 印一行。
+
+### 3.5 Terminal 2：core
+
+先檢查設定；成功時沒有輸出，exit code 是 0：
+
+```bash
+./target/release/rosetta --check --config examples/config/rosetta.yaml
+```
+
+再啟動：
+
+```bash
+./target/release/rosetta --config examples/config/rosetta.yaml
+```
+
+預期看到：
+
+```text
+listening on http://127.0.0.1:8787
+INFO rosetta::tools::client: connected to MCP tool server server=demo
+```
+
+Core 會建立 `examples/config/rosetta.sqlite`。`database` 和 `prompt` 的相對路徑都以設定檔所在目錄為準。
+
+### 3.6 Terminal 3：approval
+
+```bash
+uv run plugins/approval.py
+```
+
+這個 terminal 平常沒有輸出，等到 `demo.deploy` 需要核准時才會顯示內容。它會把未完成的核准寫入目前目錄的 `.rosetta-approval.json`，重啟後還在。這個檔案已在 `.gitignore` 裡。
+
+### 3.7 Terminal 4：chat
+
+```bash
+uv run plugins/cli_chat.py --agent assistant --session default
+```
+
+預期看到 `>`。直接輸入文字就會開始一個 run。
+
+Plugin 會自動重連，所以 approval 和 chat 比 core 晚啟動也可以。停止時在 chat 輸入 `/quit`，其他 terminal 按 Ctrl-C。Core 收到第一次 Ctrl-C 會開始關閉，並等執行中的 run 最多 10 秒；第二次 Ctrl-C 立刻離開。
+
+## 4. 用真實 endpoint 手動測試
+
+以下每一步都要用實際的 endpoint。若 endpoint 或 proxy 會 buffer，streaming 和 timeout 的表現會不一樣。
+
+### 4.1 答案逐字出現
+
+在 chat 輸入：
+
+```text
+你好，請用三句話介紹自己。
+```
+
+預期文字一段一段出現，最後 `>` 回來。
+
+如果一次全部出現，先確認 endpoint 支援 SSE，且 proxy 沒有開啟 buffering。Core 收到 chunk 就送出 `message.delta`，chat 收到就印出來；不是等完整回覆才印。如果完全沒有回覆，先看 core 的 stderr，確認 `LLM_BASE_URL`、`LLM_DEFAULT_MODEL` 與金鑰。
+
+### 4.2 一次 tool call：lookup
+
+在 chat 輸入：
+
+```text
+lookup billing 的狀態
+```
+
+預期看到類似：
+
+```text
+[tool] demo.lookup {"service": "billing"}
+[tool] demo.lookup ok: {"health": "slow", "replicas": 1, "service": "billing", "state": "degraded", "version": "v3.2.0"}
+工具回報：{"health": "slow", "replicas": 1, "service": "billing", "state": "degraded", "version": "v3.2.0"}
+```
+
+demo tools 的 terminal 不會多出任何一行，因為 `lookup` 不印東西。
+
+如果模型直接回答、沒有呼叫工具，可能是 endpoint 或模型不支援 tool calls，或模型選擇不用工具。看 core stderr 有沒有工具相關錯誤。如果工具不存在或連不上，core 會把錯誤交給模型；先確認 Terminal 1 還在跑，且 `tools.demo.url` 是 `http://127.0.0.1:8000/mcp`。
+
+### 4.3 deploy：核准
+
+在 chat 輸入：
+
+```text
+deploy web v9
+```
+
+預期 chat 顯示：
+
+```text
+[waiting for approval]
+```
+
+approval 的 terminal 顯示：
+
+```text
+===== approval needed =====
+hook:      hook_...
+agent:     assistant
+tool:      demo.deploy
+arguments: {"service": "web", "version": "v9"}
+bound:     {}
+expires:   ...
+Approve? type y and Enter; anything else blocks.
+```
+
+輸入 `y` 再按 Enter。預期 chat 依序出現 `[resumed]`、`demo.deploy` 的 started 與 completed，最後是模型的回覆；demo tools 的 terminal 印出：
+
+```text
+deploy #1: service=web version=v9
+```
+
+如果 approval 一直沒有顯示，先確認 Terminal 3 有連上 core，且設定的 `allow` 包含 `hook:tool.before`。如果 deploy 在核准前就執行，檢查 hook 的 `mode` 是不是 `gate`，以及 `match` 是否包含 `demo.deploy`。
+
+### 4.4 deploy：拒絕
+
+再輸入一次：
+
+```text
+deploy web v9
+```
+
+等到 approval 顯示同一個問題，輸入 `n too risky` 再按 Enter。任何不是 `y` 的輸入都會擋下；`n` 後面的文字會當成理由。
+
+預期 chat 顯示：
+
+```text
+[tool] demo.deploy blocked: too risky
+```
+
+demo tools 的 terminal 不會多出行，模型的最後回覆會說沒有執行。如果 deploy 仍然執行，表示這個 hook 沒有真的擋下工具；檢查 `mode: gate` 與 `match`。
+
+### 4.5 在回答中途 kill -9 core
+
+先送一個會產生長回覆的請求，例如：
+
+```text
+請分段寫出大約 200 字的說明。
+```
+
+在文字還在出現時，找 core 的 PID：
+
+```bash
+pgrep -af 'target/release/rosetta --config examples/config/rosetta.yaml'
+```
+
+然後：
+
+```bash
+kill -9 <PID>
+```
+
+Core 的 terminal 會結束。重新在 Terminal 2 啟動 core；chat 和 approval 會自己重連，不需要重啟。預期 chat 的 run 繼續，答案會以新的 message 重新開始；畫面上舊的半截內容不會消失，這是正常的，因為 `message.delta` 不寫入資料庫。
+
+如果沒有繼續，先確認重啟的是同一個資料庫，而且只有一個 core。Core 啟動時會處理未完成的 run；看 core stderr 有沒有 recovery 相關錯誤。
+
+### 4.6 在等待核准時 kill -9 core
+
+送出 deploy，等到 approval 顯示核准問題，但先不要回答。用上面的 `pgrep` 找 PID，然後 `kill -9 <PID>`，再重新啟動 core。
+
+Chat 和 approval 會自己重連；approval 可能保留原本的提示，也可能再顯示一次，回答一次就好。輸入 `y` 之後，預期 deploy 只執行一次：demo tools 只多一行，回覆裡的 `runs` 只增加 1。
+
+如果執行兩次，先確認沒有兩個 core 指向同一個資料庫，並看 approval 是否對同一個 `hook_id` 送出兩次決定。Core 會至少送達一次 `hook.call`，approval 必須用 `hook_id` 去重。
+
+### 4.7 回報問題
+
+請附上：
+
+- Core 的 stderr。
+- Chat 與 approval 的 stderr。
+- Demo tools 的 stdout 與 stderr。
+- 你的 endpoint 或 proxy 的錯誤回應。
+- `./target/release/rosetta --version` 的輸出。
+
+送出前移除敏感資料：`.env` 內容、`Authorization` header、plugin token、API key、endpoint 網址、`.rosetta-approval.json` 裡面的工具參數，以及任何你不想公開的 prompt。Core 的設定錯誤訊息會把引號中的值換成 `***`，但不要只依賴這個行為。
+
+## 5. 寫自己的 plugin
+
+Plugin 協定在 [docs/protocol.md](docs/protocol.md)。Python 的 client 在 [plugins/rosetta_plugin.py](plugins/rosetta_plugin.py)，它處理 WebSocket、JSON-RPC id、重連、事件與 hook 呼叫。把這個檔案放在你自己的 plugin 旁邊。
+
+先在設定的 `plugins` 加上：
+
+```yaml
+plugins:
+  # 加在既有的 cli、approval 旁邊，縮排對齊
+  hello:
+    token: ${HELLO_PLUGIN_TOKEN}
+    allow: [trigger, subscribe]
+    agents: [assistant]
+```
+
+在 `.env` 加上 `HELLO_PLUGIN_TOKEN=$(openssl rand -hex 24)`，重新載入並重啟 core。
+
+建立 `hello.py`：
+
+```python
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["websockets>=15,<18"]
+# ///
+import asyncio, os
+from rosetta_plugin import RosettaClient
+
+seen = -1
+REQUEST_ID = os.urandom(8).hex()  # 重連時重送同一個 ID，core 不會再跑一次
+
+async def main():
+    async def on_event(e):
+        global seen
+        if e["cursor"] <= seen: return
+        seen = e["cursor"]
+        if e["type"] == "message.completed": print(e["data"]["text"])
+        await client.ack("hello", seen)
+        if e["type"] == "run.completed": await client.close()
+
+    async def on_ready():
+        await client.request("run.start", {"agent": "assistant", "session": "hello",
+            "request_id": REQUEST_ID, "input": [{"type": "text", "text": "你好"}]})
+
+    client = RosettaClient(os.environ["ROSETTA_URL"], os.environ["HELLO_PLUGIN_TOKEN"],
+        "hello/0.1.0", on_event=on_event, on_ready=on_ready)
+    await client.subscribe("hello", {"origin": "self",
+        "types": ["message.completed", "run.completed"]})
+    await client.run()
+
+asyncio.run(main())
+```
+
+執行：
+
+```bash
+set -a; source .env; set +a
+cd plugins
+ROSETTA_URL=ws://127.0.0.1:8787/plugin/v1 uv run hello.py
+```
+
+預期印出模型對「你好」的回覆，然後程式結束。這個 plugin 會自己觸發一個 run、訂閱自己的事件、處理完再 ack。
+
+規則：
+
+- **用 `cursor` 去重。** 已寫入資料庫的事件是至少送達一次，重連後可能重複。處理完再送 `events.ack`，代表這個位置以前都處理完了。
+- **用 `hook_id` 去重。** `hook.call` 也是至少送達一次；同一個 `hook_id` 可能重送。保留已經做過的決定，重送時回覆同樣的結果。`hook.resolve` 的第一個決定有效，之後會回 `already_resolved`。
+- `message.delta` 沒有 `cursor`，也不寫入資料庫，斷線不補送。需要完整內容時用 `message.completed`。
+- 訂閱名稱一旦建立，`filter` 就固定了；要改 filter 必須先 `events.unsubscribe`，否則會回 `conflict`。
+
+## 6. 設定
+
+設定檔路徑的順序是：`--config`、`$ROSETTA_CONFIG`、目前目錄的 `rosetta.yaml`。
+
+`database` 與 `prompt` 的相對路徑以設定檔所在目錄為準。`${NAME}` 與 `${NAME:-default}` 只會在字串值裡展開；缺少變數時拒絕啟動。不認識的欄位也會被拒絕，不會默默忽略。
+
+檢查設定：
+
+```bash
+./target/release/rosetta --check --config examples/config/rosetta.yaml
+echo $?
+```
+
+成功時沒有輸出，exit code 是 `0`。失敗時逐條印出 `路徑: 訊息`，exit code 是 `2`，例如：
+
+```text
+models.main.base_url: environment variable LLM_BASE_URL is not set
+plugins.cli.token: must be at least 16 characters
+```
+
+所有名稱（model、plugin、tool server、agent）只能用小寫英數、`_` 和 `-`。Plugin 的名稱 `core` 是保留字。Plugin token 至少 16 個字元，且每個 plugin 都不同。
+
+### server
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `server.listen` | `127.0.0.1:8787` | `host:port`；port 0 會選一個空閒的 port |
+| `server.database` | `rosetta.sqlite` | SQLite 路徑；相對於設定檔目錄 |
+| `server.cancel_grace` | `10s` | 取消時等工具結束的寬限時間 |
+| `server.max_suspend` | `24h` | `expires_at` 的上限 |
+| `server.max_message_bytes` | `1048576` | 單一 plugin 訊息的上限（1 MiB） |
+
+### models.\<name\>
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `base_url` | 必填 | 例如 `https://host/v1`；core 會接 `/chat/completions` |
+| `api_key` | 無 | 有設定就送 `Authorization: Bearer` |
+| `model` | 必填 | 送給 endpoint 的模型名稱 |
+| `echo_reasoning` | `false` | 同一個 run 的下一輪是否帶回 `reasoning_content` |
+| `idle_timeout` | `120s` | 兩個 stream chunk 之間的最長等待 |
+| `total_timeout` | `15m` | 一次 LLM 呼叫的總期限，含重試 |
+| `max_retries` | `3` | 第一次之外的嘗試次數；`0` 表示不重試 |
+
+### plugins.\<name\>
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `token` | 必填 | 至少 16 個字元，且在 plugin 之間唯一 |
+| `allow` | `[]` | `trigger`、`subscribe`、`hook:run.before`、`hook:tool.before` |
+| `agents` | `[]` | 這個 plugin 可以觸發的 agent |
+| `observe` | `[]` | 這個 plugin 可以用 `origin: any` 讀取哪些 agent 的 run |
+| `context` | `[]` | 這個 plugin 的 hook 可以看哪些其他命名空間的 context key |
+
+### tools.\<name\>
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `url` | 必填 | MCP endpoint，http 或 https |
+| `token` | 無 | 送給 MCP server 的 bearer token |
+| `timeout` | `60s` | 每次工具呼叫的預設 timeout |
+
+### agents.\<name\>
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `model` | 必填 | 必須是 `models` 裡的名字 |
+| `prompt` | 必填 | prompt 檔路徑；相對於設定檔目錄 |
+| `max_turns` | `20` | 一個 run 最多呼叫幾次 LLM |
+| `history_runs` | `20` | 送給模型的歷史 run 數；`0` 表示不帶歷史 |
+| `max_tool_result_bytes` | `65536` | 單一工具結果給模型的長度上限（64 KiB） |
+| `tools` | `{}` | 這個 agent 可以用的工具；格式見下表 |
+| `hooks` | `[]` | 這個 agent 的 hook；格式見下表 |
+
+### agents.\<name\>.tools.\<server.tool\>
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `replay` | `unsafe` | `safe`：中斷後可重跑；`unsafe`：標成 `unknown`，不重跑 |
+| `bind` | `{}` | 由 core 填入的參數；三種寫法見下 |
+| `timeout` | 無 | 覆蓋 `tools.<server>.timeout` |
+
+`bind` 的寫法：
+
+```yaml
+bind:
+  user_id: discord.user_id          # 從 context 取值；沒有值時呼叫失敗
+  region: { value: tw }             # 固定值
+  workspace_id: { omit: true }      # 不填，也不讓模型看到
+```
+
+有 `bind` 的參數會從模型看到的 schema 移除。敏感參數一定要列在 `bind`，即使這個 agent 目前用不到。`core.session_id` 和 `core.run_id` 是 core 提供的唯二 `core` 命名空間值。
+
+### agents.\<name\>.hooks[]
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `plugin` | 必填 | 必須是設定的 plugin |
+| `point` | 必填 | `run.before` 或 `tool.before` |
+| `mode` | 必填 | `mutate` 或 `gate` |
+| `match` | 無 | 只套用哪些工具；只有 `tool.before` 可以用，省略表示全部 |
+| `timeout` | `5s` | 單次 hook 回應的期限 |
+| `on_failure` | gate → `block`；mutate → `continue` | Hook 失敗或超時時怎麼辦 |
+| `max_added_bytes` | `32768` | `run.before` 最多可以補入多少文字（32 KiB） |
+
+### limits
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `llm.concurrency` | `8` | 同時進行的 LLM 呼叫數 |
+| `llm.reserve` | `{}` | 每個 agent 保留的名額；總和不能超過 `llm.concurrency`，等於時每個 agent 都要有 reserve |
+| `queue.max` | `200` | 所有 session 的排隊 run 上限 |
+| `per_context` | `[]` | 依 context key 限制同時執行與排隊數 |
+| `tools.\<server\>.concurrency` | 無 | 每個 MCP server 的同時呼叫上限；未設定表示不限制 |
+
+`per_context` 的每一項需要 `key`、`running`、`queued`，三個都必填。`key` 必須是某個 plugin 的 context key。
+
+## 7. Docker
+
+建置 image：
+
+```bash
+docker build -t rosetta .
+```
+
+Container 內的 `listen` 和 `database` 要改。先複製一份：
+
+```bash
+cp -r examples/config container-config
+```
+
+再把 `container-config/rosetta.yaml` 的 server 區段改成：
+
+```yaml
+server:
+  listen: 0.0.0.0:8787
+  database: /data/rosetta.sqlite
+```
+
+`127.0.0.1` 在 container 裡只聽得到 container 自己，所以要用 `0.0.0.0`。`/data` 是 image 宣告的 volume，也是 uid 10001 可以寫入的位置；`/etc/rosetta` 是唯讀的設定掛載。保留 `prompts/` 的相對路徑，所以掛載整個 `container-config` 目錄。
+
+執行：
+
+```bash
+docker run --rm -it \
+  -p 127.0.0.1:8787:8787 \
+  -v rosetta-data:/data \
+  -v "$PWD/container-config:/etc/rosetta:ro" \
+  --env-file .env \
+  rosetta
+```
+
+Image 內的 `ROSETTA_CONFIG` 已設為 `/etc/rosetta/rosetta.yaml`。如果 endpoint 或 MCP server 在 host 的 loopback，Linux 上可以用 `--network host` 讓 container 直接連到 host；驗證這個 image 時就是用這個方式，因為測試用的 endpoint 和 demo tools 只聽 `127.0.0.1`。
+
+檢查：
+
+```bash
+curl http://127.0.0.1:8787/healthz
+# {"status":"ok"}
+```
+
+注意：
+
+- **不要在沒有 TLS 的情況下直接對外開 port。** Plugin token 放在 `Authorization` header，LLM 金鑰在環境變數裡；core 本身沒有 TLS。把 8787 放在有 TLS 的 reverse proxy 後面。
+- **一個資料庫只能有一個 core。** SQLite 只有一個 writer；k8s 上用 `replicas: 1`，更新策略用 `Recreate`，不要用 `RollingUpdate`，避免新舊 core 同時寫入。
+- Named volume 會沿用 image 裡 `/data` 的擁有者（uid 10001）。如果改用 host 的 bind mount，目錄要讓 uid 10001 可寫。
+- Container 內的使用者是 uid 10001，不是 root。
+
+## 8. Crash 後保留什麼
+
+| 情況 | 重啟後 |
+|---|---|
+| `run.start` 已被接受 | Run 存在資料庫；依原本順序接續。回覆前就已寫入，所以不會因為回覆遺失而重跑。 |
+| LLM 回覆到一半中斷 | 重新詢問模型，使用新的 `message_id`；只收到 delta 的舊訊息不會完成。 |
+| 工具已寫 `tool.started`，但沒有結果，`replay: unsafe` | 不重跑，結果標成 `unknown`；模型會被告知可能已經生效。 |
+| 工具已寫 `tool.started`，但沒有結果，`replay: safe` | 用同一個 `call_id` 重跑；工具要用 `call_id` 去重。 |
+| Hook 暫停中 | 決定存在資料庫；core 重啟不影響。超過 `expires_at` 就視為 `block`。 |
+| 事件訂閱 | 從最後一次 ack 的下一筆繼續；至少送達一次，可能重複。 |
+| `cancelling` 的 run | 完成取消。 |
+
+`unsafe` 的工具呼叫最多執行一次：core 在送出 MCP 請求前先寫入紀錄，重啟後不會再送一次；如果 core 在工具執行前就掛掉，這次可能是零次。`safe` 則可能執行多次，所以工具本身必須用 `call_id` 去重。
+
+`hook.call` 與事件都是至少送達一次（at-least-once），不是 exactly once。Plugin 要用 `hook_id` 和 `cursor` 去重；處理完再 ack。
+
+不會保留的：
+
+- `message.delta`。它不寫入資料庫，斷線不補送。
+- Plugin 自己的記憶體狀態。範例 approval 用 `.rosetta-approval.json`，其他 plugin 要自己處理。
+- MCP server 的記憶體狀態。Tool server 重啟後，它自己的資料要自己保存。
+
+SIGKILL 測過；停電沒有測，不要把它當成保證。
+
+## 9. 開發
+
+測試指令：
+
+```bash
+cargo test --workspace --all-features
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+uv run plugins/tests/test_plugins.py
+```
+
+`crates/rosetta/Cargo.toml` 有 `test-hooks` feature，會加入 `libc` 和 `ROSETTA_TEST_CRASH_AT` 的 crash point。`tests/crash.rs` 用它在每個資料庫交易的前後中斷真正的 binary；沒有 `--all-features` 就不會跑這些測試。它只給開發與測試用；release build 不要開，Dockerfile 也用預設 features。正式版本不應該包含這個 feature。
+
+## 文件
+
+- [docs/protocol.md](docs/protocol.md)：plugin 協定 v1，包含 trigger、subscribe、hook、錯誤碼與中斷處理。
+- [docs/sandbox.md](docs/sandbox.md)：沙盒設計評估，尚未實作。
+- [examples/config](examples/config)：本文件使用的範例設定。
+- [plugins](plugins)：Python client 與三個範例 plugin。
