@@ -1,0 +1,8 @@
+/target/
+.omh/
+.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+__pycache__/
+.venv/
