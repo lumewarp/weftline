@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Run `bash -c <command>` without waiting for background children holding stdio."""
+
+from __future__ import annotations
+
+import os
+import select
+import signal
+import subprocess
+import sys
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        sys.stderr.write("usage: ws-run <command>\n")
+        return 2
+
+    sig_r, sig_w = os.pipe()
+    os.set_blocking(sig_r, False)
+    os.set_blocking(sig_w, False)
+    signal.signal(signal.SIGCHLD, lambda *_: None)
+    signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
+
+    try:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", sys.argv[1]],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+        )
+    except OSError as exc:
+        # sandbox.py looks for this code and prefix.
+        sys.stderr.write(f"ws-run: cannot start: {exc.strerror}\n")
+        return 125
+    assert proc.stdout is not None and proc.stderr is not None
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    os.set_blocking(out_fd, False)
+    os.set_blocking(err_fd, False)
+    fds = {out_fd: 1, err_fd: 2}
+
+    while proc.poll() is None:
+        ready, _, _ = select.select([*fds, sig_r], [], [], 0.1)
+        for fd in ready:
+            if fd == sig_r:
+                try:
+                    os.read(sig_r, 1024)
+                except BlockingIOError:
+                    pass
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                chunk = b""
+            if not chunk:
+                fds.pop(fd, None)
+            else:
+                _write_all(fds[fd], chunk)
+
+    # Drain any bytes already buffered before exiting; do not wait on background holders.
+    # One of them may write for ever, so stop after what a pipe can hold.
+    left = 1024 * 1024
+    while fds and left > 0:
+        ready, _, _ = select.select(list(fds), [], [], 0.0)
+        if not ready:
+            break
+        for fd in ready:
+            try:
+                chunk = os.read(fd, 65536)
+            except (BlockingIOError, OSError):
+                chunk = b""
+            if not chunk:
+                fds.pop(fd, None)
+            else:
+                left -= len(chunk)
+                _write_all(fds[fd], chunk)
+
+    return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
