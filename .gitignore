@@ -6,3 +6,4 @@
 *.sqlite-shm
 __pycache__/
 .venv/
+.rosetta-approval.json
