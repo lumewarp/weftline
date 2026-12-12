@@ -1529,11 +1529,17 @@ async fn fail_run_and_finish_tool_while_cancelling_and_null_final_text() {
             EventType::RunQueued,
             EventType::RunStarted,
             EventType::ToolStarted,
+            EventType::ToolCompleted,
             EventType::RunFailed,
         ]
     );
+    let completed = &evs.events[3].data;
+    assert_eq!(completed["call_id"], evs.events[2].data["call_id"]);
+    assert_eq!(completed["turn"], json!(1));
+    assert_eq!(completed["tool"], json!("svc.a"));
+    assert_eq!(completed["outcome"], json!("unknown"));
     assert_eq!(
-        evs.events[3].data,
+        evs.events[4].data,
         json!({ "code": "llm_error", "message": "upstream 500" })
     );
 

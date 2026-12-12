@@ -213,7 +213,7 @@ Core 以通知送出事件：
 | `tool.started` | 已寫入紀錄，即將執行 |
 | `tool.completed` | `outcome` 為 `ok`、`error`、`blocked`、`cancelled` 或 `unknown` |
 
-`unknown` 表示不知道有沒有成功（見第 7 節）。
+`unknown` 表示不知道有沒有成功（見第 7 節）。每個 `tool.started` 都會有一個 `tool.completed`，而且一定在終點事件之前：run 被取消或失敗時，還沒有結果的工具會以 `unknown` 結束。
 
 各事件的 `data`：
 

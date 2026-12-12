@@ -163,10 +163,18 @@ async fn close_open_hooks(
     Ok(())
 }
 
+/// Gives every open call a result when its run ends early. A call that had
+/// started also gets its event: subscribers must learn that it may have taken
+/// effect.
 async fn finalize_unfinished_calls(
     tx: &mut Transaction<'_, Sqlite>,
+    agent: &str,
+    plugin: &str,
+    session_name: &str,
     run_id: &RunId,
 ) -> StoreResult<()> {
+    const INTERRUPTED: &str = "tool execution interrupted; outcome unknown";
+
     sqlx::query(
         "UPDATE tool_calls \
          SET status = 'done', result_outcome = 'cancelled', result_text = 'cancelled' \
@@ -177,16 +185,50 @@ async fn finalize_unfinished_calls(
     .await
     .map_err(db_err)?;
 
-    sqlx::query(
-        "UPDATE tool_calls \
-         SET status = 'done', result_outcome = 'unknown', \
-             result_text = 'tool execution interrupted; outcome unknown' \
-         WHERE run_id = ?1 AND status = 'started'",
+    let started = sqlx::query(
+        "SELECT c.id, c.turn_number, json_extract(e.data_json, '$.tool') AS tool \
+         FROM tool_calls c \
+         JOIN events e ON e.run_id = c.run_id AND e.kind = 'tool.started' \
+              AND json_extract(e.data_json, '$.call_id') = c.id \
+         WHERE c.run_id = ?1 AND c.status = 'started' \
+         ORDER BY c.turn_number, c.position",
     )
     .bind(run_id.as_str())
-    .execute(&mut **tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(db_err)?;
+
+    for row in started {
+        let call_id: String = row.try_get("id").map_err(db_err)?;
+        let turn: i64 = row.try_get("turn_number").map_err(db_err)?;
+        let tool: String = row.try_get("tool").map_err(db_err)?;
+        sqlx::query(
+            "UPDATE tool_calls \
+             SET status = 'done', result_outcome = 'unknown', result_text = ?1 \
+             WHERE id = ?2",
+        )
+        .bind(INTERRUPTED)
+        .bind(&call_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        append_event(
+            tx,
+            EventType::ToolCompleted,
+            agent,
+            plugin,
+            session_name,
+            run_id,
+            &json!({
+                "call_id": call_id,
+                "turn": turn,
+                "tool": tool,
+                "outcome": crate::types::ToolOutcome::Unknown,
+                "text": INTERRUPTED,
+            }),
+        )
+        .await?;
+    }
 
     Ok(())
 }
@@ -502,7 +544,7 @@ impl Store for SqliteStore {
             }
             RunStatus::Queued | RunStatus::Suspended | RunStatus::Resuming => {
                 close_open_hooks(&mut tx, run_id, "run cancelled").await?;
-                finalize_unfinished_calls(&mut tx, run_id).await?;
+                finalize_unfinished_calls(&mut tx, &agent, &owner, &session_name, run_id).await?;
                 sqlx::query("UPDATE runs SET status = 'cancelled' WHERE id = ?1")
                     .bind(run_id.as_str())
                     .execute(&mut *tx)
@@ -1225,7 +1267,7 @@ impl Store for SqliteStore {
         let session_name: String = row.try_get("session_name").map_err(db_err)?;
 
         close_open_hooks(&mut tx, run_id, "run failed").await?;
-        finalize_unfinished_calls(&mut tx, run_id).await?;
+        finalize_unfinished_calls(&mut tx, &agent, &plugin, &session_name, run_id).await?;
 
         let error_json = to_json(error)?;
         sqlx::query("UPDATE runs SET status = 'failed', error_json = ?1 WHERE id = ?2")
@@ -1277,7 +1319,7 @@ impl Store for SqliteStore {
         let session_name: String = row.try_get("session_name").map_err(db_err)?;
 
         close_open_hooks(&mut tx, run_id, "run cancelled").await?;
-        finalize_unfinished_calls(&mut tx, run_id).await?;
+        finalize_unfinished_calls(&mut tx, &agent, &plugin, &session_name, run_id).await?;
 
         sqlx::query("UPDATE runs SET status = 'cancelled' WHERE id = ?1")
             .bind(run_id.as_str())
