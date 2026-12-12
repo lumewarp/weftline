@@ -31,17 +31,17 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from rosetta_plugin import ConnectionLost, FatalError, RosettaClient, RosettaError
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
 PLUGINS = Path(__file__).resolve().parents[1]
 WORKTREE = PLUGINS.parent
 sys.path[:0] = [str(PLUGINS / "approval"), str(PLUGINS / "cli")]
 
-from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosed
-
-from approval import Approval
-import approval as approval_module
-from cli_chat import FILTER, Chat, safe_text
-from rosetta_plugin import ConnectionLost, FatalError, RosettaClient, RosettaError
+import approval as approval_module  # noqa: E402
+from approval import Approval  # noqa: E402
+from cli_chat import FILTER, Chat, safe_text  # noqa: E402
 
 HOOK_PARAMS = {
     "hook_id": "hook_77",
@@ -145,6 +145,7 @@ class FakeCore:
         self.init_gate: asyncio.Event | None = None
         self.reject_initialize: str | None = None
         self.drop_run_start_reply = False
+        self.run_start_error: str | None = None
         self.resolve_error: str | None = None
         self.reset_error: str | None = None
         self.auto_cancel_event = True
@@ -301,6 +302,11 @@ class FakeCore:
         request_id = params.get("request_id")
         self.run_starts.append(params)
         self.run_start_queue.put_nowait(params)
+        if self.run_start_error is not None:
+            code = self.run_start_error
+            self.run_start_error = None
+            await self._error(ws, message["id"], code, "test error")
+            return
         if request_id in self.runs:
             existing = self.runs[request_id]
             if existing["params"] != params:
@@ -957,7 +963,9 @@ class ApprovalTests(unittest.TestCase):
     async def test_half_a_line_typed_before_the_prompt_does_not_approve(self) -> None:
         for terminal in (False, True):
             with self.subTest(terminal=terminal):
-                await self.half_a_line(*(pty.openpty()[::-1] if terminal else os.pipe()))
+                await self.half_a_line(
+                    *(pty.openpty()[::-1] if terminal else os.pipe())
+                )
 
     async def half_a_line(self, read_fd: int, write_fd: int) -> None:
         with tempfile.TemporaryDirectory() as tmp, os.fdopen(read_fd) as stdin:
@@ -992,7 +1000,10 @@ class ApprovalTests(unittest.TestCase):
             shown = f"a\\u{ord(char):04x}b"
             self.assertEqual(approval_module.safe_line(f"a{char}b"), shown)
             self.assertEqual(safe_text(f"a{char}b"), shown)
-        self.assertEqual(safe_text("\U0001f469\u200d\U0001f4bb 中文"), "\U0001f469\u200d\U0001f4bb 中文")
+        self.assertEqual(
+            safe_text("\U0001f469\u200d\U0001f4bb 中文"),
+            "\U0001f469\u200d\U0001f4bb 中文",
+        )
 
     @async_test()
     async def test_escape_sequences_cannot_fake_the_prompt(self) -> None:
@@ -1252,4 +1263,7 @@ class ProcessTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(PLUGINS / "tests"))
+    from test_cli_files import CliFilesTests, FileClientTests  # noqa: F401
+
     unittest.main(verbosity=2)

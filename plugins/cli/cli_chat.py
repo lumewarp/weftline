@@ -10,8 +10,10 @@
 
     CLI_PLUGIN_TOKEN=... uv run plugins/cli/cli_chat.py --agent assistant --session default
 
-ROSETTA_URL defaults to ws://127.0.0.1:8787/plugin/v1. Ctrl-C cancels the
-active run, or quits when there is none. /reset clears the session history,
+ROSETTA_URL defaults to ws://127.0.0.1:8787/plugin/v1. Set WORKSPACE_FILES_TOKEN
+(and optionally WORKSPACE_URL, default http://127.0.0.1:8001) to enable /upload
+and /download. Ctrl-C cancels an active file transfer, or cancels the active
+run, or quits when neither is running. /reset clears the session history,
 /quit exits.
 
 Input and output take separate paths: `repl` sends each line as a `run.start`,
@@ -29,6 +31,14 @@ import sys
 import uuid
 from typing import TextIO
 
+from cli_files import (
+    file_client_from_env,
+    format_attachments,
+    format_export_hint,
+    handle_download,
+    handle_upload,
+)
+from rosetta_files import FileClient, UploadedFile
 from rosetta_plugin import ConnectionLost, FatalError, RosettaClient, RosettaError
 from terminal import LineReader, Screen, json_line, one_line, safe_text
 
@@ -43,8 +53,10 @@ class Chat:
         agent: str,
         session: str,
         out: TextIO = sys.stdout,
+        file_client: FileClient | None = None,
     ) -> None:
         self.client = client
+        self.file_client = file_client
         self.agent, self.session = agent, session
         self.screen = Screen(out)
         self.quit = asyncio.Event()
@@ -54,6 +66,9 @@ class Chat:
 
         # Requests that core has not answered yet, by request id.
         self.pending: dict[str, dict] = {}
+        self.pending_attachments: dict[str, list[UploadedFile]] = {}
+        self.attachments: list[UploadedFile] = []
+        self.active_transfer: asyncio.Task | None = None
         self.sending: set[str] = set()
         self.cancel_requested: set[str] = set()
         self.tasks: set[asyncio.Task] = set()
@@ -97,11 +112,21 @@ class Chat:
                 self._prompt()
                 continue
             if command.startswith("/"):
-                name, _, _rest = command.partition(" ")
+                name, _, rest = command.partition(" ")
                 if name == "/quit":
                     break
                 if name == "/reset":
                     await self.reset()
+                elif name == "/upload":
+                    await self._run_transfer(
+                        handle_upload(
+                            self.file_client, rest, self.attachments, self.screen
+                        )
+                    )
+                elif name == "/download":
+                    await self._run_transfer(
+                        handle_download(self.file_client, rest, self.screen)
+                    )
                 else:
                     self.screen.line(f"[unknown command] {one_line(name)}")
                 self._prompt()
@@ -109,19 +134,37 @@ class Chat:
             self.submit(line)
         self.quit.set()
 
+    async def _run_transfer(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self.active_transfer = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            if self.quit.is_set():
+                raise
+            self.screen.line("[file] transfer cancelled")
+        finally:
+            if self.active_transfer is task:
+                self.active_transfer = None
+
     def submit(self, text: str) -> asyncio.Task | None:
         """Start a run; return the background task, if this is a new request."""
         if self.client is None:
             return None
         request_id = f"cli-{uuid.uuid4().hex}"
+        attached = list(self.attachments)
+        self.attachments.clear()
+        full_text = format_attachments(text, attached)
         params = {
             "agent": self.agent,
             "session": self.session,
             "request_id": request_id,
-            "input": [{"type": "text", "text": text}],
+            "input": [{"type": "text", "text": full_text}],
             "when_busy": "queue",
         }
         self.pending[request_id] = params
+        if attached:
+            self.pending_attachments[request_id] = attached
         task = asyncio.create_task(self._send_pending(request_id))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -142,7 +185,10 @@ class Chat:
             self.screen.line("[session reset]")
 
     async def interrupt(self) -> None:
-        """Ctrl-C: cancel a run if one is active, otherwise quit."""
+        """Ctrl-C: cancel an active transfer, or a run if active, otherwise quit."""
+        if self.active_transfer is not None and not self.active_transfer.done():
+            self.active_transfer.cancel()
+            return
         if self.open_runs:
             await self._cancel(self.open_runs[-1])
         elif self.pending and self.client is not None and self.client.connected:
@@ -152,7 +198,12 @@ class Chat:
             self.quit.set()
 
     def _prompt(self) -> None:
-        if not self.open_runs and not self.pending and not self.quit.is_set():
+        if (
+            self.active_transfer is None
+            and not self.open_runs
+            and not self.pending
+            and not self.quit.is_set()
+        ):
             self.screen.line("> ", end="")
 
     # --- What core sends back ---
@@ -251,6 +302,11 @@ class Chat:
             f"[tool] {one_line(data.get('tool', '?'))} "
             f"{one_line(data.get('outcome', '?'))}{suffix}"
         )
+        hint = format_export_hint(
+            data.get("tool"), data.get("outcome"), data.get("text")
+        )
+        if hint is not None:
+            self.screen.line(hint)
 
     def _add_run(self, run_id: str) -> None:
         if run_id and run_id not in self.finished_runs and run_id not in self.open_runs:
@@ -287,10 +343,15 @@ class Chat:
                     continue
                 except RosettaError as exc:
                     self.pending.pop(request_id, None)
+                    restored = self.pending_attachments.pop(request_id, [])
+                    if restored:
+                        # Core never accepted the message; keep the attachments.
+                        self.attachments = restored + self.attachments
                     self.screen.line(f"[cannot start] {exc.code}: {exc.message}")
                     self._prompt()
                     return
                 self.pending.pop(request_id, None)
+                self.pending_attachments.pop(request_id, None)
                 result = result if isinstance(result, dict) else {}
                 run_id = result.get("run_id")
                 run_id = run_id if isinstance(run_id, str) else ""
@@ -333,6 +394,10 @@ class Chat:
 
     async def stop(self) -> None:
         self.quit.set()
+        if self.active_transfer is not None and not self.active_transfer.done():
+            self.active_transfer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.active_transfer
         for task in list(self.tasks):
             task.cancel()
         if self.tasks:
@@ -344,8 +409,13 @@ async def amain(args: argparse.Namespace) -> int:
     if not token:
         print("error: CLI_PLUGIN_TOKEN is not set", file=sys.stderr)
         return 2
+    try:
+        file_client = file_client_from_env()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     url = os.environ.get("ROSETTA_URL", DEFAULT_URL)
-    chat = Chat(None, args.agent, args.session)
+    chat = Chat(None, args.agent, args.session, file_client=file_client)
     client = RosettaClient(
         url, token, "cli/0.1.0", on_event=chat.on_event, request_timeout=30
     )
