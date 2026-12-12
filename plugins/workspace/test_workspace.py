@@ -14,9 +14,13 @@ Run inside the built container (after `./plugins/workspace/build.sh`):
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import errno
+import hashlib
 import os
 import random
+import shutil
 import signal
 import socket
 import subprocess
@@ -44,9 +48,15 @@ from mcp.types import (
 )
 from microsandbox import Sandbox, SandboxNotFoundError, SandboxStatus
 
+from files import (
+    FileStore,
+    FileStoreConfig,
+    StorageFullError,
+)
 from sandbox import (
     ACTIVE_STATUSES,
     ExecTimeoutError,
+    HelperError,
     NoFreeSlotError,
     OutputLimitError,
     SandboxConfig,
@@ -119,6 +129,13 @@ def _container_ipv4() -> str:
             except OSError:
                 pass
     return ip
+
+
+def _raises(exc: Exception) -> Any:
+    def call(*_: Any, **__: Any) -> None:
+        raise exc
+
+    return call
 
 
 class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
@@ -735,10 +752,16 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
 
                 # Schema & description check
                 tools = (await c1.list_tools()).tools
-                self.assertEqual([t.name for t in tools], ["run"])
+                self.assertEqual([t.name for t in tools], ["run", "view"])
                 tool = tools[0]
+                view_tool = tools[1]
+                self.assertTrue(
+                    view_tool.annotations and view_tool.annotations.readOnlyHint
+                )
                 desc = tool.description or ""
                 self.assertNotIn("session_id", desc)
+                self.assertIn("view", desc)
+                self.assertNotIn("export", desc)
                 for expected in (
                     "Linux",
                     "Python 3.12",
@@ -1445,6 +1468,927 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await mgr.close()
         with self.assertRaisesRegex(WorkspaceError, "shutting down"):
             await mgr.run(self._sid("closed"), "echo no")
+
+    @staticmethod
+    def _rss_mib() -> float:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024.0
+        return 0.0
+
+    def _make_files_dir(self) -> Path:
+        root = Path(self.base_cfg.msb_home) / f"test-files-{uuid.uuid4().hex[:8]}"
+        root.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        return root
+
+    @contextlib.asynccontextmanager
+    async def _run_app(
+        self,
+        *,
+        cfg: SandboxConfig | None = None,
+        token: str = "mcp-secret",
+        files_token: str = "files-secret",
+        file_store_config: FileStoreConfig | None = None,
+        on_phase: Any = None,
+    ) -> Any:
+        port = _free_port()
+        use_cfg = cfg if cfg is not None else self.base_cfg
+        mgr = SandboxManager(use_cfg, on_phase=on_phase)
+        fcfg = (
+            file_store_config
+            if file_store_config is not None
+            else FileStoreConfig(root_dir=self._make_files_dir())
+        )
+        store = FileStore(fcfg) if files_token else None
+        app, _ = create_app(
+            use_cfg,
+            host="127.0.0.1",
+            port=port,
+            token=token,
+            files_token=files_token,
+            manager=mgr,
+            file_store_config=fcfg,
+            file_store=store,
+        )
+        server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        )
+        srv_task = asyncio.create_task(server.serve())
+        await _wait_until(lambda: server.started, timeout=10.0)
+        try:
+            yield port, mgr, store
+        finally:
+            server.should_exit = True
+            await srv_task
+
+    async def test_24_file_roundtrip_0b_1b_100mb_and_import_paths(self) -> None:
+        sid = self._sid("roundtrip")
+        mcp_tok = "mcp-tok-24"
+        files_tok = "files-tok-24"
+        fcfg = FileStoreConfig(
+            root_dir=self._make_files_dir(),
+            max_bytes=100 * 1024 * 1024,
+            total_bytes=300 * 1024 * 1024,
+        )
+        async with self._run_app(
+            token=mcp_tok, files_token=files_tok, file_store_config=fcfg
+        ) as (port, _mgr, _store):
+            base = f"http://127.0.0.1:{port}"
+            mcp_h = {"Authorization": f"Bearer {mcp_tok}"}
+            files_h = {"Authorization": f"Bearer {files_tok}"}
+
+            async with (
+                httpx.AsyncClient(headers=mcp_h, timeout=180.0) as hc_mcp,
+                httpx.AsyncClient(headers=files_h, timeout=180.0) as hc_files,
+                streamable_http_client(f"{base}/mcp", http_client=hc_mcp) as (r, w, _),
+                ClientSession(r, w) as client,
+            ):
+                await client.initialize()
+                tools = (await client.list_tools()).tools
+                self.assertEqual(
+                    [t.name for t in tools], ["run", "view", "import", "export"]
+                )
+                run_desc = tools[0].description or ""
+                self.assertIn("view", run_desc)
+                self.assertIn("export", run_desc)
+
+                # 0-byte and 1-byte round trips
+                for label, payload in (("empty.bin", b""), ("one.bin", b"Z")):
+                    up = await hc_files.post(
+                        f"{base}/files", params={"name": label}, content=payload
+                    )
+                    self.assertEqual(up.status_code, 201, up.text)
+                    meta = up.json()
+                    self.assertEqual(meta["name"], label)
+                    self.assertEqual(meta["size"], len(payload))
+                    self.assertTrue(meta["id"].startswith("file_"))
+                    self.assertTrue(meta["expires_at"].endswith("Z"))
+
+                    imp = await client.call_tool(
+                        "import",
+                        {
+                            "session_id": sid,
+                            "file_id": meta["id"],
+                            "path": f"sub/{label}",
+                        },
+                    )
+                    self.assertFalse(imp.isError, imp.content[0].text)
+                    self.assertIn(f"/work/sub/{label}", imp.content[0].text)
+
+                    exp = await client.call_tool(
+                        "export",
+                        {"session_id": sid, "path": f"sub/{label}"},
+                    )
+                    self.assertFalse(exp.isError, exp.content[0].text)
+                    lines = exp.content[0].text.splitlines()
+                    self.assertEqual(len(lines), 4)
+                    self.assertEqual(lines[0], f"Exported /work/sub/{label}")
+                    self.assertTrue(lines[1].startswith("file_id: file_"))
+                    self.assertEqual(lines[2], f"name: {label}")
+                    self.assertEqual(lines[3], f"size: {len(payload)} bytes")
+                    exp_id = lines[1].split(": ", 1)[1]
+
+                    dl = await hc_files.get(f"{base}/files/{exp_id}")
+                    self.assertEqual(dl.status_code, 200)
+                    self.assertEqual(dl.content, payload)
+                    self.assertEqual(
+                        dl.headers["content-type"], "application/octet-stream"
+                    )
+                    self.assertEqual(dl.headers["x-content-type-options"], "nosniff")
+                    self.assertEqual(dl.headers["content-length"], str(len(payload)))
+                    self.assertIn("attachment;", dl.headers["content-disposition"])
+
+                # Path ending in '/', existing directory, replacing regular file, replay safety
+                up_r = await hc_files.post(
+                    f"{base}/files", params={"name": "data.txt"}, content=b"v1"
+                )
+                fid1 = up_r.json()["id"]
+                imp_dir = await client.call_tool(
+                    "import", {"session_id": sid, "file_id": fid1, "path": "dir1/"}
+                )
+                self.assertFalse(imp_dir.isError, imp_dir.content[0].text)
+                self.assertIn("/work/dir1/data.txt", imp_dir.content[0].text)
+                self.assertNotIn("replaced", imp_dir.content[0].text)
+
+                # Import into existing directory without trailing slash -> replaces file
+                up_r2 = await hc_files.post(
+                    f"{base}/files", params={"name": "data.txt"}, content=b"v22"
+                )
+                fid2 = up_r2.json()["id"]
+                imp_rep = await client.call_tool(
+                    "import", {"session_id": sid, "file_id": fid2, "path": "dir1"}
+                )
+                self.assertFalse(imp_rep.isError, imp_rep.content[0].text)
+                self.assertIn("replaced", imp_rep.content[0].text)
+
+                # Replay with same rosetta/call_id succeeds for import/export
+                for _ in range(2):
+                    req = CallToolRequest(
+                        method="tools/call",
+                        params=CallToolRequestParams(
+                            name="export",
+                            arguments={"session_id": sid, "path": "dir1/data.txt"},
+                            _meta={"rosetta/call_id": "replay-safe-id"},
+                        ),
+                    )
+                    rep_res = await client.send_request(req, CallToolResult)
+                    self.assertFalse(rep_res.isError, rep_res.content[0].text)
+
+                # 100 MiB round trip with flat server Python RSS
+                size_100m = 100 * 1024 * 1024
+                block = os.urandom(1024 * 1024)
+                expected_sha = hashlib.sha256()
+                for i in range(100):
+                    # Vary each 1 MiB block slightly so it's non-trivial data.
+                    b_i = bytes([i]) + block[1:]
+                    expected_sha.update(b_i)
+                want_digest = expected_sha.hexdigest()
+
+                async def gen_100m() -> Any:
+                    for i in range(100):
+                        yield bytes([i]) + block[1:]
+
+                rss_before = self._rss_mib()
+                up100 = await hc_files.post(
+                    f"{base}/files",
+                    params={"name": "big.bin"},
+                    content=gen_100m(),
+                    headers={"Content-Length": str(size_100m)},
+                )
+                self.assertEqual(up100.status_code, 201, up100.text)
+                fid100 = up100.json()["id"]
+                self.assertEqual(up100.json()["size"], size_100m)
+
+                imp100 = await client.call_tool(
+                    "import", {"session_id": sid, "file_id": fid100, "path": "big.bin"}
+                )
+                self.assertFalse(imp100.isError, imp100.content[0].text)
+
+                exp100 = await client.call_tool(
+                    "export", {"session_id": sid, "path": "big.bin"}
+                )
+                self.assertFalse(exp100.isError, exp100.content[0].text)
+                exp100_id = exp100.content[0].text.splitlines()[1].split(": ", 1)[1]
+
+                got_sha = hashlib.sha256()
+                got_len = 0
+                async with hc_files.stream("GET", f"{base}/files/{exp100_id}") as resp:
+                    self.assertEqual(resp.status_code, 200)
+                    async for chunk in resp.aiter_bytes(256 * 1024):
+                        got_sha.update(chunk)
+                        got_len += len(chunk)
+                rss_after = self._rss_mib()
+                self.assertEqual(got_len, size_100m)
+                self.assertEqual(got_sha.hexdigest(), want_digest)
+                # Server Python RSS should stay well below the 100 MiB file size.
+                self.assertLess(rss_after - rss_before, 45.0)
+
+    async def test_25_hostile_vm_files_do_not_break_vm(self) -> None:
+        sid = self._sid("hostile")
+        fcfg = FileStoreConfig(
+            root_dir=self._make_files_dir(),
+            max_bytes=512 * 1024,
+            total_bytes=4 * 1024 * 1024,
+        )
+        store = FileStore(fcfg)
+        mgr = SandboxManager(self.base_cfg)
+        await mgr.start()
+        await store.start()
+        try:
+            # Prepare hostile files inside the VM
+            setup_cmd = (
+                "mkfifo /work/myfifo && "
+                "mkdir -p /work/mydir && "
+                "truncate -s 10G /work/sparse10g && "
+                "ln -s /etc/shadow /work/shadow_link && "
+                "echo ok > /work/marker"
+            )
+            r0 = await mgr.run(sid, setup_cmd)
+            self.assertEqual(r0.exit_code, 0, r0.stderr)
+            vm_pids_before = _find_vm_pids(vm_name(sid))
+            self.assertTrue(vm_pids_before)
+
+            cases = [
+                ("/work/myfifo", "FIFO"),
+                ("/dev/zero", "device"),
+                ("/work/mydir", "directory"),
+                ("/work/sparse10g", "too large"),
+                ("/work/shadow_link", "Cannot open"),
+                ("/work/does-not-exist", "Cannot open"),
+            ]
+            for path, expected_substr in cases:
+                with self.assertRaises(HelperError) as cm:
+                    await mgr.export_file(sid, path, store, timeout_seconds=10)
+                self.assertIn(expected_substr, str(cm.exception))
+
+            # Growing file past limit
+            r_grow = await mgr.run(
+                sid,
+                "python3 -c 'import subprocess; "
+                'subprocess.Popen(["sh", "-c", '
+                '"while true; do head -c 65536 /dev/zero >> /work/grow; sleep 0.005; done"], '
+                "stdout=-3, stderr=-3)' && sleep 0.05",
+            )
+            self.assertEqual(r_grow.exit_code, 0)
+            # Wait briefly until it's growing or small, then export with small limit
+            with self.assertRaises(HelperError):
+                await mgr.export_file(
+                    sid, "/work/grow", store, max_bytes=32 * 1024, timeout_seconds=10
+                )
+
+            # Unwritable target on import
+            async with store.open_writer("test.txt") as w:
+                await w.write(b"hello")
+                meta = await w.commit()
+            fh, _ = await store.open_read(meta.id)
+            try:
+                with self.assertRaises(HelperError):
+                    await mgr.import_file(sid, fh, meta.name, meta.size, "/etc/nope")
+            finally:
+                fh.close()
+
+            # Same VM process is still alive and usable!
+            self.assertEqual(_find_vm_pids(vm_name(sid)), vm_pids_before)
+            r_after = await mgr.run(sid, "cat /work/marker")
+            self.assertEqual(r_after.exit_code, 0)
+            self.assertEqual(r_after.stdout.strip(), "ok")
+        finally:
+            await store.close()
+            await mgr.close()
+
+    async def test_26_cancel_timeout_disk_full_aborted_sigkill_and_quota(self) -> None:
+        # 1. Cancel and timeout during import, export, view
+        running_ev = asyncio.Event()
+
+        async def on_phase(phase: str) -> None:
+            if phase == "running_exec":
+                running_ev.set()
+
+        cfg = replace(self.base_cfg, disk_mib=256)
+        fcfg = FileStoreConfig(
+            root_dir=self._make_files_dir(),
+            max_bytes=50 * 1024 * 1024,
+            total_bytes=100 * 1024 * 1024,
+        )
+        store = FileStore(fcfg)
+        mgr = SandboxManager(cfg, on_phase=on_phase)
+        await mgr.start()
+        await store.start()
+        try:
+            sid = self._sid("cancel-ops")
+            # Prepare a 40 MiB file for export cancel & a file for import cancel
+            r_mk = await mgr.run(
+                sid, "dd if=/dev/zero of=/work/big40 bs=1M count=40 2>/dev/null"
+            )
+            self.assertEqual(r_mk.exit_code, 0)
+
+            # Cancel during export
+            running_ev.clear()
+            t_exp = asyncio.create_task(mgr.export_file(sid, "/work/big40", store))
+            await asyncio.wait_for(running_ev.wait(), timeout=15.0)
+            t_exp.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_exp
+            self.assertEqual(len(mgr._slot_holders), 0)
+            self.assertEqual(store._reserved_bytes, 0)
+            self.assertEqual(store._used_bytes, 0)
+
+            # Cancel during import
+            async with store.open_writer("in.bin") as w:
+                await w.write(b"x" * (10 * 1024 * 1024))
+                meta_in = await w.commit()
+            fh, _ = await store.open_read(meta_in.id)
+            try:
+                running_ev.clear()
+                t_imp = asyncio.create_task(
+                    mgr.import_file(sid, fh, meta_in.name, meta_in.size, "dest.bin")
+                )
+                await asyncio.wait_for(running_ev.wait(), timeout=15.0)
+                t_imp.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await t_imp
+            finally:
+                fh.close()
+            self.assertEqual(len(mgr._slot_holders), 0)
+
+            # Timeout during import (helper stops reading stdin), export, and view
+            with mock.patch("sandbox._GUEST_HELPER", "import time; time.sleep(30)"):
+                fh_hang, _ = await store.open_read(meta_in.id)
+                try:
+                    with self.assertRaises(ExecTimeoutError):
+                        await mgr.import_file(
+                            sid,
+                            fh_hang,
+                            meta_in.name,
+                            meta_in.size,
+                            "hang.bin",
+                            timeout_seconds=1,
+                        )
+                finally:
+                    fh_hang.close()
+                self.assertEqual(len(mgr._slot_holders), 0)
+
+                with self.assertRaises(ExecTimeoutError):
+                    await mgr.export_file(sid, "/work/big40", store, timeout_seconds=1)
+                self.assertEqual(len(mgr._slot_holders), 0)
+                self.assertEqual(store._reserved_bytes, 0)
+
+                with self.assertRaises(ExecTimeoutError):
+                    await mgr.view_image(sid, "/work/big40", timeout_seconds=1)
+                self.assertEqual(len(mgr._slot_holders), 0)
+
+            # Cancel during view (large enough PNG or right at running_exec)
+            r_img = await mgr.run(
+                sid,
+                "python3 -c 'from PIL import Image; "
+                'Image.new("RGB", (2000, 2000), (1, 2, 3)).save("/work/big.png")\'',
+            )
+            self.assertEqual(r_img.exit_code, 0, r_img.stderr)
+            running_ev.clear()
+            t_view = asyncio.create_task(mgr.view_image(sid, "/work/big.png"))
+            await asyncio.wait_for(running_ev.wait(), timeout=15.0)
+            t_view.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t_view
+            self.assertEqual(len(mgr._slot_holders), 0)
+
+            # Full VM disk during import leaves no partial target and no temp file
+            r_fill = await mgr.run(
+                sid,
+                "rm -f /work/big40 /work/dest.bin /work/big.png; "
+                "dd if=/dev/zero of=/work/filler bs=1M count=250 2>/dev/null; true",
+                timeout_seconds=20,
+            )
+            self.assertEqual(r_fill.exit_code, 0)
+            fh2, _ = await store.open_read(meta_in.id)
+            try:
+                with self.assertRaises(HelperError):
+                    await mgr.import_file(
+                        sid, fh2, meta_in.name, meta_in.size, "nospace.bin"
+                    )
+            finally:
+                fh2.close()
+            r_ls = await mgr.run(sid, "ls -la /work")
+            self.assertNotIn("nospace.bin", r_ls.stdout)
+            self.assertNotIn(".ws-import-", r_ls.stdout)
+            await mgr.run(sid, "rm -f /work/filler")
+        finally:
+            await store.close()
+            await mgr.close()
+
+        # 2. Aborted upload, stalled upload, parallel uploads over total, 413, 507
+        q_dir = self._make_files_dir()
+        q_cfg = FileStoreConfig(
+            root_dir=q_dir,
+            max_bytes=800,
+            total_bytes=1024,
+            stall_timeout_seconds=0.4,
+        )
+        async with self._run_app(
+            token="mcp-26", files_token="files-26", file_store_config=q_cfg
+        ) as (port, _mgr, q_store):
+            base = f"http://127.0.0.1:{port}"
+            fhdr = {"Authorization": "Bearer files-26"}
+            assert q_store is not None
+
+            async with httpx.AsyncClient(headers=fhdr, timeout=10.0) as hc:
+                # Too large -> 413
+                r413 = await hc.post(f"{base}/files?name=big", content=b"x" * 900)
+                self.assertEqual(r413.status_code, 413)
+                self.assertIn("error", r413.json())
+
+                # Stalled upload -> 408 and nothing left
+                async def stalling_body() -> Any:
+                    yield b"part1"
+                    await asyncio.sleep(1.0)
+                    yield b"part2"
+
+                r408 = await hc.post(
+                    f"{base}/files?name=stall", content=stalling_body()
+                )
+                self.assertEqual(r408.status_code, 408)
+                self.assertEqual(q_store._reserved_bytes, 0)
+                self.assertEqual(q_store._used_bytes, 0)
+                self.assertEqual(list((q_dir / ".tmp").iterdir()), [])
+
+                # Aborted upload (raw socket closes halfway)
+                sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                sock.sendall(
+                    b"POST /files?name=abort HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Authorization: Bearer files-26\r\n"
+                    b"Content-Length: 500\r\n\r\n"
+                    b"partial-data"
+                )
+                await asyncio.sleep(0.1)
+                sock.close()
+                await _wait_until(
+                    lambda: q_store._reserved_bytes == 0
+                    and len(list((q_dir / ".tmp").iterdir())) == 0,
+                    timeout=5.0,
+                )
+                self.assertEqual(q_store._used_bytes, 0)
+
+                # Parallel uploads with Content-Length over total_bytes (700 + 700 > 1024):
+                # upfront reservation guarantees exactly one 201 and one 507.
+                gate = asyncio.Event()
+
+                async def slow_700() -> Any:
+                    yield b"a" * 400
+                    await gate.wait()
+                    yield b"b" * 300
+
+                cl_hdr = {"Content-Length": "700"}
+                t1 = asyncio.create_task(
+                    hc.post(f"{base}/files?name=p1", content=slow_700(), headers=cl_hdr)
+                )
+                t2 = asyncio.create_task(
+                    hc.post(f"{base}/files?name=p2", content=slow_700(), headers=cl_hdr)
+                )
+                await asyncio.sleep(0.15)
+                gate.set()
+                res1, res2 = await asyncio.gather(t1, t2)
+                statuses = sorted([res1.status_code, res2.status_code])
+                self.assertEqual(statuses, [201, 507])
+                self.assertEqual(q_store._reserved_bytes, 0)
+                self.assertEqual(q_store._used_bytes, 700)
+
+                # Parallel chunked uploads (no Content-Length) also cannot exceed total_bytes.
+                c1 = asyncio.create_task(
+                    hc.post(f"{base}/files?name=c1", content=slow_700())
+                )
+                c2 = asyncio.create_task(
+                    hc.post(f"{base}/files?name=c2", content=slow_700())
+                )
+                cr1, cr2 = await asyncio.gather(c1, c2)
+                self.assertEqual(sorted([cr1.status_code, cr2.status_code]), [507, 507])
+                self.assertEqual(q_store._reserved_bytes, 0)
+                self.assertEqual(q_store._used_bytes, 700)
+
+                # Another 400-byte upload gets 507 and does NOT delete the earlier file!
+                r_full = await hc.post(f"{base}/files?name=p3", content=b"c" * 400)
+                self.assertEqual(r_full.status_code, 507)
+                winner = (
+                    res1.json()["id"] if res1.status_code == 201 else res2.json()["id"]
+                )
+                dl_w = await hc.get(f"{base}/files/{winner}")
+                self.assertEqual(dl_w.status_code, 200)
+                self.assertEqual(len(dl_w.content), 700)
+
+        # 3. Server SIGKILL during upload leaves no partial file after restart
+        kill_port = _free_port()
+        # Run server in a subprocess using its own MSB_HOME so it doesn't touch ours
+        sub_home = Path(self.base_cfg.msb_home) / f"sigkill-sub-{uuid.uuid4().hex[:8]}"
+        sub_home.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(sub_home, ignore_errors=True))
+        script = (
+            "import asyncio, uvicorn\n"
+            "from pathlib import Path\n"
+            "from files import FileStore, FileStoreConfig\n"
+            "from server import create_app\n"
+            "from sandbox import SandboxConfig\n"
+            f"cfg = SandboxConfig.from_env()\n"
+            f"fcfg = FileStoreConfig(root_dir=Path({str(sub_home / 'files')!r}))\n"
+            "app, _ = create_app(cfg, host='127.0.0.1', port="
+            f"{kill_port}, files_token='kill-tok', file_store_config=fcfg)\n"
+            f"uvicorn.run(app, host='127.0.0.1', port={kill_port}, log_level='error')\n"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", script, stderr=asyncio.subprocess.DEVNULL
+        )
+        try:
+            await _wait_until(
+                lambda: socket.socket().connect_ex(("127.0.0.1", kill_port)) == 0,
+                timeout=20.0,
+            )
+            sock = socket.create_connection(("127.0.0.1", kill_port), timeout=5.0)
+            sock.sendall(
+                b"POST /files?name=killed.bin HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer kill-tok\r\n"
+                b"Content-Length: 1048576\r\n\r\n" + b"X" * 65536
+            )
+            await _wait_until(
+                lambda: (sub_home / "files" / ".tmp").exists()
+                and len(list((sub_home / "files" / ".tmp").iterdir())) > 0,
+                timeout=5.0,
+            )
+            os.kill(proc.pid, signal.SIGKILL)
+            await proc.wait()
+            sock.close()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
+        recovered = FileStore(FileStoreConfig(root_dir=sub_home / "files"))
+        await recovered.start()
+        try:
+            self.assertEqual(len(recovered._files), 0)
+            self.assertEqual(recovered._used_bytes, 0)
+            self.assertEqual(list((sub_home / "files" / ".tmp").iterdir()), [])
+        finally:
+            await recovered.close()
+
+    async def test_27_imported_file_survives_immediate_vm_sigkill(self) -> None:
+        sid = self._sid("durable")
+        name = vm_name(sid)
+        store = FileStore(FileStoreConfig(root_dir=self._make_files_dir()))
+        mgr = SandboxManager(self.base_cfg)
+        await mgr.start()
+        await store.start()
+        try:
+            payload = os.urandom(2 * 1024 * 1024)
+            want_sha = hashlib.sha256(payload).hexdigest()
+            async with store.open_writer("durable.bin") as w:
+                await w.write(payload)
+                meta = await w.commit()
+
+            fh, _ = await store.open_read(meta.id)
+            try:
+                res = await mgr.import_file(
+                    sid, fh, meta.name, meta.size, "durable.bin"
+                )
+                self.assertEqual(res.size, len(payload))
+            finally:
+                fh.close()
+
+            # Immediately SIGKILL the VM with no sleep and no graceful stop!
+            pids = _find_vm_pids(name)
+            self.assertTrue(pids)
+            for pid in pids:
+                os.kill(pid, signal.SIGKILL)
+
+            async def vm_dead() -> bool:
+                sb = await Sandbox.get(name)
+                return await sb.status() != SandboxStatus.RUNNING
+
+            await _wait_until(vm_dead, timeout=5.0)
+
+            r = await mgr.run(sid, "sha256sum /work/durable.bin")
+            self.assertEqual(r.exit_code, 0, r.stderr)
+            self.assertEqual(r.stdout.split()[0], want_sha)
+        finally:
+            await store.close()
+            await mgr.close()
+
+    async def test_28_tokens_404_expiry_and_hostile_names(self) -> None:
+        # Equal tokens refused at startup
+        bad_env = {
+            **os.environ,
+            "WORKSPACE_TOKEN": "same-secret",
+            "WORKSPACE_FILES_TOKEN": "same-secret",
+        }
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "/app/server.py",
+            env=bad_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("WORKSPACE_FILES_TOKEN", err.decode(errors="replace"))
+
+        # Token separation, 404 consistency, expiry, and hostile names
+        exp_dir = self._make_files_dir()
+        fcfg = FileStoreConfig(
+            root_dir=exp_dir,
+            expire_seconds=0.4,
+            reap_interval_seconds=0.1,
+        )
+        async with self._run_app(
+            token="mcp-only-tok",
+            files_token="files-only-tok",
+            file_store_config=fcfg,
+        ) as (port, _mgr, store):
+            base = f"http://127.0.0.1:{port}"
+            assert store is not None
+            async with httpx.AsyncClient(timeout=10.0) as hc:
+                # Wrong token on /files and /mcp
+                self.assertEqual(
+                    (
+                        await hc.post(
+                            f"{base}/files?name=a",
+                            headers={"Authorization": "Bearer mcp-only-tok"},
+                            content=b"hi",
+                        )
+                    ).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    (
+                        await hc.post(
+                            f"{base}/mcp",
+                            headers={"Authorization": "Bearer files-only-tok"},
+                            json={},
+                        )
+                    ).status_code,
+                    401,
+                )
+
+                fhdr = {"Authorization": "Bearer files-only-tok"}
+                # Upload and let it expire
+                up = await hc.post(
+                    f"{base}/files?name=temp.txt", headers=fhdr, content=b"bye"
+                )
+                self.assertEqual(up.status_code, 201)
+                exp_id = up.json()["id"]
+                await asyncio.sleep(0.55)
+
+                # Guessed, malformed, and expired IDs all produce the exact same 404 JSON
+                guessed = await hc.get(f"{base}/files/file_" + "a" * 26, headers=fhdr)
+                malformed1 = await hc.get(f"{base}/files/not-an-id", headers=fhdr)
+                malformed2 = await hc.get(f"{base}/files/file_UPPERCASE", headers=fhdr)
+                expired = await hc.get(f"{base}/files/{exp_id}", headers=fhdr)
+                for resp in (guessed, malformed1, malformed2, expired):
+                    self.assertEqual(resp.status_code, 404)
+                    self.assertEqual(resp.json(), {"error": "File not found."})
+
+                # Periodic reaper deletes the expired file from disk
+                await _wait_until(
+                    lambda: not (exp_dir / f"{exp_id}.bin").exists()
+                    and not (exp_dir / f"{exp_id}.json").exists(),
+                    timeout=5.0,
+                )
+
+                # Hostile names
+                hostile_names = [
+                    "../../x",
+                    "foo\r\nX-Injected: 1\nbar",
+                    'a"b\\c.txt',
+                    "報表.csv",
+                    "a" * 5000 + ".txt",
+                    "",
+                    "..",
+                ]
+                for raw_name in hostile_names:
+                    up_h = await hc.post(
+                        f"{base}/files",
+                        params={"name": raw_name},
+                        headers=fhdr,
+                        content=b"ok",
+                    )
+                    self.assertEqual(up_h.status_code, 201, raw_name)
+                    m = up_h.json()
+                    self.assertNotIn("\n", m["name"])
+                    self.assertNotIn("\r", m["name"])
+                    self.assertNotIn("/", m["name"])
+                    self.assertLessEqual(len(m["name"].encode("utf-8")), 200)
+                    dl_h = await hc.get(f"{base}/files/{m['id']}", headers=fhdr)
+                    self.assertEqual(dl_h.status_code, 200)
+                    cd = dl_h.headers["content-disposition"]
+                    self.assertTrue(cd.startswith("attachment;"))
+                    self.assertNotIn("\n", cd)
+                    self.assertNotIn("\r", cd)
+                    self.assertNotIn("x-injected", {k.lower() for k in dl_h.headers})
+                    if raw_name == "報表.csv":
+                        self.assertIn("filename*=UTF-8''%E5%A0%B1%E8%A1%A8.csv", cd)
+
+    async def test_29_view_images_and_bad_inputs(self) -> None:
+        sid = self._sid("view-img")
+        async with self._run_app(token="mcp-29", files_token="") as (
+            port,
+            _mgr,
+            _store,
+        ):
+            base = f"http://127.0.0.1:{port}"
+            headers = {"Authorization": "Bearer mcp-29"}
+            async with (
+                httpx.AsyncClient(headers=headers, timeout=60.0) as hc,
+                streamable_http_client(f"{base}/mcp", http_client=hc) as (r, w, _),
+                ClientSession(r, w) as client,
+            ):
+                await client.initialize()
+                # Generate all test images inside the VM with Pillow
+                gen_cmd = r"""python3 - <<'PY'
+import os
+from PIL import Image
+
+# 1. Large noisy PNG (2400x1800 -> resized to 1568x1176, PNG > 1 MiB -> JPEG)
+raw = os.urandom(2400 * 1800 * 3)
+Image.frombytes("RGB", (2400, 1800), raw).save("/work/large.png")
+
+# 2. Small transparent RGBA PNG -> stays PNG
+rgba = Image.new("RGBA", (120, 80), (255, 0, 0, 128))
+rgba.save("/work/trans.png")
+
+# 3. JPEG with EXIF Orientation=6 (90 CW): 200x100 raw -> 100x200 after transpose
+im_exif = Image.new("RGB", (200, 100), (10, 20, 30))
+exif = im_exif.getexif()
+exif[274] = 6
+im_exif.save("/work/exif.jpg", format="JPEG", exif=exif)
+
+# 4. WebP
+Image.new("RGB", (150, 90), (0, 255, 0)).save("/work/pic.webp", format="WEBP")
+
+# 5. Animated GIF (2 frames: frame 0 red, frame 1 blue)
+f0 = Image.new("RGB", (60, 60), (255, 0, 0))
+f1 = Image.new("RGB", (60, 60), (0, 0, 255))
+f0.save("/work/anim.gif", save_all=True, append_images=[f1], duration=100, loop=0)
+
+# 6. Text file renamed to .png
+open("/work/fake.png", "w").write("not really a png")
+
+# 7. Decompression bomb (10000x10000 = 100M pixels, compresses tiny as solid color)
+Image.MAX_IMAGE_PIXELS = None
+Image.new("1", (10000, 10000), 0).save("/work/bomb.png")
+
+# 8. Truncated PNG
+data = open("/work/large.png", "rb").read()
+open("/work/trunc.png", "wb").write(data[:2000])
+PY"""
+                r_gen = await client.call_tool(
+                    "run", {"session_id": sid, "command": gen_cmd}
+                )
+                self.assertFalse(r_gen.isError, r_gen.content[0].text)
+                self.assertIn("exit_code: 0", r_gen.content[0].text)
+                vm_pids_before = _find_vm_pids(vm_name(sid))
+
+                # 1. Large PNG -> resized to 1568x1176, JPEG
+                v_large = await client.call_tool(
+                    "view", {"session_id": sid, "path": "large.png"}
+                )
+                self.assertFalse(v_large.isError, v_large.content[0].text)
+                self.assertEqual(len(v_large.content), 2)
+                self.assertIn("original 2400x1800", v_large.content[0].text)
+                self.assertIn("sent 1568x1176", v_large.content[0].text)
+                self.assertEqual(v_large.content[1].mimeType, "image/jpeg")
+                raw_large = base64.b64decode(v_large.content[1].data)
+                self.assertTrue(raw_large.startswith(b"\xff\xd8\xff"))
+                self.assertLessEqual(len(raw_large), 5 * 1024 * 1024)
+
+                # 2. Transparent PNG -> PNG
+                v_trans = await client.call_tool(
+                    "view", {"session_id": sid, "path": "trans.png"}
+                )
+                self.assertFalse(v_trans.isError, v_trans.content[0].text)
+                self.assertEqual(v_trans.content[1].mimeType, "image/png")
+                self.assertTrue(
+                    base64.b64decode(v_trans.content[1].data).startswith(
+                        b"\x89PNG\r\n\x1a\n"
+                    )
+                )
+
+                # 3. EXIF rotated JPEG -> 100x200
+                v_exif = await client.call_tool(
+                    "view", {"session_id": sid, "path": "exif.jpg"}
+                )
+                self.assertFalse(v_exif.isError, v_exif.content[0].text)
+                self.assertIn("original 100x200", v_exif.content[0].text)
+
+                # 4. WebP -> re-encoded PNG
+                v_webp = await client.call_tool(
+                    "view", {"session_id": sid, "path": "pic.webp"}
+                )
+                self.assertFalse(v_webp.isError, v_webp.content[0].text)
+                self.assertEqual(v_webp.content[1].mimeType, "image/png")
+
+                # 5. Animated GIF -> first frame only (PNG)
+                v_gif = await client.call_tool(
+                    "view", {"session_id": sid, "path": "anim.gif"}
+                )
+                self.assertFalse(v_gif.isError, v_gif.content[0].text)
+                self.assertIn("original 60x60", v_gif.content[0].text)
+                self.assertEqual(v_gif.content[1].mimeType, "image/png")
+
+                # 6, 7, 8: text file, decompression bomb, truncated file -> readable errors
+                for bad in ("fake.png", "bomb.png", "trunc.png"):
+                    v_bad = await client.call_tool(
+                        "view", {"session_id": sid, "path": bad}
+                    )
+                    self.assertTrue(v_bad.isError, f"{bad} should have failed")
+                    self.assertEqual(len(v_bad.content), 1)
+
+                # VM stayed running throughout all errors
+                self.assertEqual(_find_vm_pids(vm_name(sid)), vm_pids_before)
+                r_ok = await client.call_tool(
+                    "run", {"session_id": sid, "command": "echo still-alive"}
+                )
+                self.assertFalse(r_ok.isError)
+                self.assertIn("still-alive", r_ok.content[0].text)
+
+    async def test_30_export_of_a_helper_killed_halfway_is_not_complete(self) -> None:
+        store = FileStore(FileStoreConfig(root_dir=self._make_files_dir()))
+        mgr = SandboxManager(self.base_cfg)
+        await mgr.start()
+        await store.start()
+        try:
+            sid = self._sid("export-killed")
+            # Waits for the helper, lets it send a part, then ends it.
+            killer = (
+                "import os, signal, time\n"
+                "while True:\n"
+                "    for pid in filter(str.isdigit, os.listdir('/proc')):\n"
+                "        try:\n"
+                "            cmd = open(f'/proc/{pid}/cmdline', 'rb').read()\n"
+                "        except OSError:\n"
+                "            continue\n"
+                "        if b'\\0export\\0' in cmd:\n"
+                "            time.sleep(0.15)\n"
+                "            os.kill(int(pid), signal.SIGKILL)\n"
+                "            raise SystemExit\n"
+                "    time.sleep(0.005)\n"
+            )
+            await mgr.run(sid, f"cat > k.py <<'E'\n{killer}E\ntruncate -s 90M big")
+            await mgr.run(sid, "nohup python3 k.py >/dev/null 2>&1 &")
+            with self.assertRaises(HelperError):
+                await mgr.export_file(sid, "big", store)
+            self.assertEqual((store._files, store._reserved_bytes), ({}, 0))
+            again = await mgr.export_file(sid, "big", store)
+            self.assertEqual(again.size, 90 * 1024 * 1024)
+            self.assertFalse(again.vm_is_new)
+        finally:
+            await mgr.close()
+            await store.close()
+
+    async def test_31_full_server_disk_and_cancelled_commit(self) -> None:
+        store = FileStore(FileStoreConfig(root_dir=self._make_files_dir()))
+        await store.start()
+        full = OSError(errno.ENOSPC, "No space left on device")
+
+        def left() -> Any:
+            names = [p.name for p in store._root.rglob("*") if p.is_file()]
+            return store._files, store._used_bytes, store._reserved_bytes, names
+
+        try:
+            # The disk is full while writing, or only at the end.
+            with self.assertRaises(StorageFullError):
+                async with store.open_writer("a") as w:
+                    with mock.patch.object(w, "_fh", mock.Mock(write=_raises(full))):
+                        await w.write(b"x" * 10)
+            with mock.patch("files.os.fsync", _raises(full)):
+                with self.assertRaises(StorageFullError):
+                    async with store.open_writer("b") as w:
+                        await w.write(b"x" * 10)
+                        await w.commit()
+            self.assertEqual(left(), ({}, 0, 0, []))
+
+            # Cancelled during the commit, which then works or fails.
+            finalize = store._finalize_sync
+            for fails in (False, True):
+
+                def slow(*args: Any) -> None:
+                    time.sleep(0.3)
+                    if fails:
+                        raise full
+                    finalize(*args)
+
+                async def upload() -> None:
+                    async with store.open_writer("c") as w:
+                        await w.write(b"x" * 10)
+                        await w.commit()
+
+                with mock.patch.object(store, "_finalize_sync", slow):
+                    task = asyncio.create_task(upload())
+                    await asyncio.sleep(0.15)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertEqual(left(), ({}, 0, 0, []), f"commit fails: {fails}")
+        finally:
+            await store.close()
 
 
 if __name__ == "__main__":

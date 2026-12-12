@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import math
 import os
+import posixpath
 import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, TypeVar
 
 from microsandbox import (
     ExecEventType,
@@ -25,13 +27,31 @@ from microsandbox import (
     SandboxNotFoundError,
     SandboxStatus,
     SecurityProfile,
+    Stdin,
 )
+
+from files import (
+    CHUNK_SIZE,
+    FileStore,
+    FileTooLargeError,
+    StorageFullError,
+    _parse_float,
+    _parse_int,
+    _run_uninterruptible,
+    sanitize_filename,
+)
+
+T = TypeVar("T")
 
 VM_PREFIX = "ws-"
 # How long a cancelled call lets a VM finish booting before it is stopped.
 BOOT_GRACE_SECONDS = 3.0
 # Linux allows 128 KiB for one argument.
 MAX_COMMAND_BYTES = 100_000
+MAX_PATH_BYTES = 4096
+MAX_VIEW_IMAGE_BYTES = 5 * 1024 * 1024
+_HELPER_STDERR_CAP = 16 * 1024
+_HELPER_STDOUT_META_CAP = 16 * 1024
 ACTIVE_STATUSES = frozenset(
     {
         SandboxStatus.STARTING,
@@ -91,42 +111,12 @@ class StillStoppingError(WorkspaceError):
     """Raised when the session's earlier VM could not be stopped yet."""
 
 
+class HelperError(WorkspaceError):
+    """Raised when the in-VM file/image helper reports a normal error (VM stays up)."""
+
+
 class _Deadline(Exception):
     """The command itself ran out of time (not an SDK call)."""
-
-
-def _parse_int(name: str, default: int, *, minimum: int = 1) -> int:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
-    if value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {value}")
-    return value
-
-
-def _parse_float(
-    name: str,
-    default: float,
-    *,
-    minimum: float = 0.0,
-    maximum: float | None = None,
-) -> float:
-    raw = os.environ.get(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
-    if not math.isfinite(value) or value <= minimum:
-        raise ValueError(f"{name} must be > {minimum}, got {value}")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{name} must be <= {maximum}, got {value}")
-    return value
 
 
 @dataclass(frozen=True)
@@ -143,6 +133,8 @@ class SandboxConfig:
     expire_seconds: float = 604800.0
     default_timeout_seconds: int = 60
     max_timeout_seconds: int = 300
+    file_timeout_seconds: int = 120
+    view_timeout_seconds: int = 30
     stdout_cap_bytes: int = 32 * 1024
     stderr_cap_bytes: int = 8 * 1024
     total_output_cap_bytes: int = 50 * 1024 * 1024
@@ -174,6 +166,8 @@ class SandboxConfig:
                 f"WORKSPACE_MAX_TIMEOUT_SECONDS ({max_to}) must be >= "
                 f"WORKSPACE_DEFAULT_TIMEOUT_SECONDS ({default_to})"
             )
+        file_to = _parse_int("WORKSPACE_FILE_TIMEOUT_SECONDS", 120, minimum=1)
+        view_to = _parse_int("WORKSPACE_VIEW_TIMEOUT_SECONDS", 30, minimum=1)
         stdout_cap = _parse_int("WORKSPACE_STDOUT_CAP_BYTES", 32 * 1024, minimum=1)
         stderr_cap = _parse_int("WORKSPACE_STDERR_CAP_BYTES", 8 * 1024, minimum=1)
         total_cap = _parse_int(
@@ -201,6 +195,8 @@ class SandboxConfig:
             expire_seconds=expire_s,
             default_timeout_seconds=default_to,
             max_timeout_seconds=max_to,
+            file_timeout_seconds=file_to,
+            view_timeout_seconds=view_to,
             stdout_cap_bytes=stdout_cap,
             stderr_cap_bytes=stderr_cap,
             total_output_cap_bytes=total_cap,
@@ -222,9 +218,38 @@ class RunResult:
     duration_seconds: float
 
 
+@dataclass(frozen=True)
+class ImportResult:
+    path: str
+    size: int
+    replaced: bool
+    vm_is_new: bool
+
+
+@dataclass(frozen=True)
+class ExportResult:
+    path: str
+    file_id: str
+    name: str
+    size: int
+    vm_is_new: bool
+
+
+@dataclass(frozen=True)
+class ViewResult:
+    path: str
+    orig_width: int
+    orig_height: int
+    width: int
+    height: int
+    mime_type: str
+    data: bytes
+    vm_is_new: bool
+
+
 @dataclass
 class _Call:
-    task: asyncio.Task[RunResult] = field(init=False)
+    task: asyncio.Task[Any] = field(init=False)
     preempted: bool = False
 
 
@@ -241,6 +266,275 @@ class _SessionState:
     # The last stop failed: the VM may still run, so it keeps its slot until the
     # reaper or the next call has stopped it.
     dirty: bool = False
+
+
+def _validate_guest_path(path: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(path, str):
+        raise ValueError("path must be a string")
+    if not path and not allow_empty:
+        raise ValueError("path must not be empty")
+    if any(ch in path for ch in ("\x00", "\r", "\n")):
+        raise ValueError("path must not contain null or newline characters")
+    if len(path.encode("utf-8")) > MAX_PATH_BYTES:
+        raise ValueError(f"path is longer than {MAX_PATH_BYTES} bytes")
+    return path
+
+
+def _resolve_guest_path(path: str) -> str:
+    raw = path if posixpath.isabs(path) else posixpath.join("/work", path)
+    return posixpath.normpath(raw)
+
+
+def _check_image_signature(mime_type: str, data: bytes) -> bool:
+    if mime_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    return False
+
+
+# Runs inside the guest VM as `python3 -I -c <_GUEST_HELPER> <cmd> ...` under user `agent`.
+# Keeping it on the server lets existing VMs built from the old guest image work unchanged.
+_GUEST_HELPER = r"""
+import io, json, os, stat, sys, tempfile, warnings
+
+def fail(msg):
+    sys.stderr.write(str(msg).rstrip("\n") + "\n")
+    sys.stderr.flush()
+    sys.exit(2)
+
+def resolve(p):
+    return os.path.normpath(p if os.path.isabs(p) else os.path.join("/work", p))
+
+def open_regular(path, max_bytes):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        fail(f"Cannot open {path}: {exc.strerror or exc}")
+    try:
+        st = os.fstat(fd)
+        mode = st.st_mode
+        if stat.S_ISDIR(mode):
+            fail(f"Path is a directory, not a regular file: {path}")
+        if stat.S_ISFIFO(mode):
+            fail(f"Path is a FIFO (named pipe), not a regular file: {path}")
+        if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+            fail(f"Path is a device, not a regular file: {path}")
+        if stat.S_ISSOCK(mode):
+            fail(f"Path is a socket, not a regular file: {path}")
+        if not stat.S_ISREG(mode):
+            fail(f"Path is not a regular file: {path}")
+        if st.st_size > max_bytes:
+            fail(f"File is too large ({st.st_size} bytes; limit is {max_bytes} bytes): {path}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+def cmd_import(dest_path, file_name, expected_size):
+    is_dir_hint = (dest_path == "") or dest_path.endswith("/")
+    base = "/work" if dest_path == "" else (
+        dest_path if os.path.isabs(dest_path) else os.path.join("/work", dest_path)
+    )
+    if is_dir_hint:
+        if os.path.lexists(base) and not os.path.isdir(base):
+            fail(f"Path is not a directory: {base}")
+        target = os.path.normpath(os.path.join(base, file_name))
+    elif os.path.isdir(base):
+        target = os.path.normpath(os.path.join(base, file_name))
+    else:
+        target = os.path.normpath(base)
+
+    replaced = False
+    try:
+        st = os.lstat(target)
+        if stat.S_ISDIR(st.st_mode):
+            fail(f"Target path is a directory: {target}")
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"Target exists and is not a regular file: {target}")
+        replaced = True
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        fail(f"Cannot inspect target {target}: {exc.strerror or exc}")
+
+    parent = os.path.dirname(target) or "/"
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        fail(f"Cannot create parent directory {parent}: {exc.strerror or exc}")
+
+    fd = None
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".ws-import-", dir=parent)
+        os.fchmod(fd, 0o644)
+        total = 0
+        stdin = sys.stdin.buffer
+        while True:
+            chunk = stdin.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > expected_size:
+                fail(f"Transfer exceeded expected size of {expected_size} bytes")
+            view = memoryview(chunk)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+        if total != expected_size:
+            fail(f"Incomplete transfer: expected {expected_size} bytes, got {total}")
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(tmp, target)
+        tmp = None
+        try:
+            dfd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+        os.sync()
+    except SystemExit:
+        if fd is not None:
+            try: os.close(fd)
+            except OSError: pass
+        if tmp is not None:
+            try: os.unlink(tmp)
+            except OSError: pass
+        raise
+    except OSError as exc:
+        if fd is not None:
+            try: os.close(fd)
+            except OSError: pass
+        if tmp is not None:
+            try: os.unlink(tmp)
+            except OSError: pass
+        fail(f"Cannot write {target}: {exc.strerror or exc}")
+
+    sys.stdout.write(json.dumps({"path": target, "size": total, "replaced": replaced}) + "\n")
+    sys.stdout.flush()
+
+def cmd_export(src_path, max_bytes):
+    path = resolve(src_path)
+    fd = open_regular(path, max_bytes)
+    total = 0
+    out = sys.stdout.buffer
+    try:
+        while True:
+            want = min(65536, max_bytes - total + 1)
+            chunk = os.read(fd, want)
+            if not chunk:
+                break
+            if total + len(chunk) > max_bytes:
+                fail(f"File grew past the {max_bytes}-byte limit while reading: {path}")
+            out.write(chunk)
+            total += len(chunk)
+        out.flush()
+        sys.stderr.write(f"sent {total}\n")
+    except OSError as exc:
+        fail(f"Cannot read {path}: {exc.strerror or exc}")
+    finally:
+        os.close(fd)
+
+def cmd_view(src_path, max_input_bytes, max_output_bytes):
+    path = resolve(src_path)
+    fd = open_regular(path, max_input_bytes)
+    raw = bytearray()
+    try:
+        while True:
+            want = min(65536, max_input_bytes - len(raw) + 1)
+            chunk = os.read(fd, want)
+            if not chunk:
+                break
+            if len(raw) + len(chunk) > max_input_bytes:
+                fail(f"File grew past the {max_input_bytes}-byte limit while reading: {path}")
+            raw.extend(chunk)
+    except OSError as exc:
+        fail(f"Cannot read {path}: {exc.strerror or exc}")
+    finally:
+        os.close(fd)
+
+    if not raw:
+        fail(f"File is empty, not an image: {path}")
+
+    from PIL import Image, ImageOps, UnidentifiedImageError
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    warnings.simplefilter("error", Image.DecompressionBombWarning)
+
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            if getattr(im, "n_frames", 1) > 1:
+                im.seek(0)
+            im = ImageOps.exif_transpose(im)
+            im.load()
+            orig_w, orig_h = im.size
+            if max(orig_w, orig_h) > 1568:
+                im.thumbnail((1568, 1568), Image.Resampling.LANCZOS)
+            sent_w, sent_h = im.size
+
+            png_im = im if im.mode in ("1", "L", "LA", "RGB", "RGBA", "P") else im.convert("RGB")
+            buf = io.BytesIO()
+            png_im.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+
+            if len(png_bytes) <= 1024 * 1024:
+                out_bytes = png_bytes
+                mime = "image/png"
+            else:
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    rgba = im.convert("RGBA")
+                    rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+                    rgb.paste(rgba, mask=rgba.split()[3])
+                elif im.mode != "RGB":
+                    rgb = im.convert("RGB")
+                else:
+                    rgb = im
+                out_bytes = b""
+                for q in (85, 70, 50, 30):
+                    jbuf = io.BytesIO()
+                    rgb.save(jbuf, format="JPEG", quality=q, optimize=True)
+                    out_bytes = jbuf.getvalue()
+                    if len(out_bytes) <= max_output_bytes:
+                        break
+                mime = "image/jpeg"
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        fail(f"Image is too large in pixel dimensions (decompression bomb limit): {path}")
+    except UnidentifiedImageError:
+        fail(f"File is not a supported image: {path}")
+    except (OSError, ValueError, SyntaxError) as exc:
+        fail(f"Image could not be decoded ({exc}): {path}")
+
+    if len(out_bytes) > max_output_bytes:
+        fail(f"Re-encoded image ({len(out_bytes)} bytes) exceeds {max_output_bytes}-byte limit")
+
+    header = json.dumps({
+        "path": path,
+        "orig_width": orig_w,
+        "orig_height": orig_h,
+        "width": sent_w,
+        "height": sent_h,
+        "mime": mime,
+        "size": len(out_bytes),
+    }) + "\n"
+    out = sys.stdout.buffer
+    out.write(header.encode("utf-8"))
+    out.write(out_bytes)
+    out.flush()
+
+cmd = sys.argv[1]
+if cmd == "import":
+    cmd_import(sys.argv[2], sys.argv[3], int(sys.argv[4]))
+elif cmd == "export":
+    cmd_export(sys.argv[2], int(sys.argv[3]))
+elif cmd == "view":
+    cmd_view(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+else:
+    fail(f"Unknown helper command: {cmd}")
+"""
 
 
 def check_kvm() -> None:
@@ -283,20 +577,6 @@ def _log(event: str, **fields: Any) -> None:
     print(" ".join(parts), file=sys.stderr, flush=True)
 
 
-async def _run_uninterruptible(coro: Awaitable[Any]) -> Any:
-    """Run cleanup to completion even if further cancellations arrive."""
-    task = asyncio.create_task(coro)
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
-    return task.result()
-
-
 _sdk_calls: set[asyncio.Future[Any]] = set()
 
 
@@ -327,6 +607,29 @@ def _change(state: _SessionState, call: Awaitable[Any], timeout: float) -> Any:
     state.pending.add(task)
     task.add_done_callback(state.pending.discard)
     return _sdk(task, timeout)
+
+
+async def _next_event(handle: Any, deadline: float) -> Any:
+    """The next output or exit event of a program in the VM."""
+    try:
+        event = await asyncio.wait_for(
+            handle.recv(), timeout=max(0.0, deadline - time.monotonic())
+        )
+    except asyncio.TimeoutError:
+        raise _Deadline from None
+    if event is None:
+        raise VmDiedError("Workspace VM stopped unexpectedly during execution.")
+    if event.event_type is ExecEventType.FAILED:
+        detail = (event.data or b"").decode("utf-8", errors="replace")
+        raise VmCrashedError(f"Workspace exec failed: {detail}")
+    return event
+
+
+def _add_capped(buf: bytearray, data: bytes, cap: int) -> bool:
+    """Keep only the first `cap` bytes. Returns whether something was dropped."""
+    room = max(0, cap - len(buf))
+    buf.extend(data[:room])
+    return len(data) > room
 
 
 async def _settle(state: _SessionState, deadline: float) -> bool:
@@ -753,32 +1056,17 @@ class SandboxManager:
             _log("vm_created", vm=name)
             return state.sandbox, True
 
-    async def run(
+    async def _submit_call(
         self,
         session_id: str,
-        command: str,
-        timeout_seconds: int | None = None,
-    ) -> RunResult:
+        timeout: int,
+        exec_fn: Callable[
+            [str, Sandbox, bool, int, Callable[[Any], None]], Awaitable[T]
+        ],
+    ) -> T:
         if self._closed:
             raise WorkspaceError("The workspace server is shutting down.")
         name = vm_name(session_id)
-        timeout = (
-            self.config.default_timeout_seconds
-            if timeout_seconds is None
-            else timeout_seconds
-        )
-        if not isinstance(timeout, int) or isinstance(timeout, bool):
-            raise ValueError("timeout_seconds must be an integer")
-        if timeout < 1 or timeout > self.config.max_timeout_seconds:
-            raise ValueError(
-                f"timeout_seconds must be between 1 and {self.config.max_timeout_seconds}"
-            )
-
-        if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
-            raise ValueError(
-                f"command is longer than {MAX_COMMAND_BYTES} bytes; write large "
-                "content to files under /work in several smaller calls"
-            )
 
         state = self._get_session(name)
         state.refcount += 1
@@ -790,7 +1078,7 @@ class SandboxManager:
             older.preempted = True
             older.task.cancel()
         call.task = asyncio.create_task(
-            self._run_in_session(name, state, call, command, timeout)
+            self._run_in_session(name, state, call, timeout, exec_fn)
         )
         try:
             return await asyncio.shield(call.task)
@@ -814,18 +1102,23 @@ class SandboxManager:
                 self._slot_cond.notify_all()
 
     async def _run_in_session(
-        self, name: str, state: _SessionState, call: _Call, command: str, timeout: int
-    ) -> RunResult:
+        self,
+        name: str,
+        state: _SessionState,
+        call: _Call,
+        timeout: int,
+        exec_fn: Callable[
+            [str, Sandbox, bool, int, Callable[[Any], None]], Awaitable[T]
+        ],
+    ) -> T:
         await self._phase("waiting_lock")
         async with state.lock:
             handle: Any | None = None
-            vm_is_new = False
-            stdout_buf = bytearray()
-            stderr_buf = bytearray()
-            stdout_truncated = False
-            stderr_truncated = False
-            total_bytes = 0
-            started_at = time.monotonic()
+
+            def set_handle(h: Any) -> None:
+                nonlocal handle
+                handle = h
+
             try:
                 if state.dirty or state.pending:
                     outcome = await self._stop_and_release(
@@ -844,92 +1137,10 @@ class SandboxManager:
                 state.last_used = time.monotonic()
                 self._touch_activity(name)
 
-                await self._phase("starting_exec")
-                handle = await _sdk(
-                    sb.exec_stream(
-                        "/usr/local/bin/ws-run",
-                        [command],
-                        cwd="/work",
-                        user="agent",
-                    ),
-                    timeout=self.config.sdk_timeout_seconds,
-                )
-
-                await self._phase("running_exec")
-                exit_code: int | None = None
-                deadline = time.monotonic() + timeout
-                while exit_code is None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise _Deadline
-                    try:
-                        event = await asyncio.wait_for(handle.recv(), timeout=remaining)
-                    except asyncio.TimeoutError:
-                        raise _Deadline from None
-                    if event is None:
-                        raise VmDiedError(
-                            "Workspace VM stopped unexpectedly during execution."
-                        )
-                    if event.event_type is ExecEventType.STDOUT and event.data:
-                        total_bytes += len(event.data)
-                        room = self.config.stdout_cap_bytes - len(stdout_buf)
-                        if room > 0:
-                            stdout_buf.extend(event.data[:room])
-                        if len(event.data) > max(room, 0):
-                            stdout_truncated = True
-                    elif event.event_type is ExecEventType.STDERR and event.data:
-                        total_bytes += len(event.data)
-                        room = self.config.stderr_cap_bytes - len(stderr_buf)
-                        if room > 0:
-                            stderr_buf.extend(event.data[:room])
-                        if len(event.data) > max(room, 0):
-                            stderr_truncated = True
-                    elif event.event_type is ExecEventType.EXITED:
-                        exit_code = int(event.code or 0)
-                        break
-                    elif event.event_type is ExecEventType.FAILED:
-                        detail = (event.data or b"").decode("utf-8", errors="replace")
-                        raise VmCrashedError(f"Workspace exec failed: {detail}")
-
-                    if total_bytes > self.config.total_output_cap_bytes:
-                        raise OutputLimitError(
-                            f"Output exceeded {self.config.total_output_cap_bytes} "
-                            "bytes.",
-                            stdout=decode_utf8_safe(
-                                stdout_buf, truncated=stdout_truncated
-                            ),
-                            stderr=decode_utf8_safe(
-                                stderr_buf, truncated=stderr_truncated
-                            ),
-                            stdout_truncated=stdout_truncated,
-                            stderr_truncated=stderr_truncated,
-                            vm_is_new=vm_is_new,
-                        )
-
-                if exit_code == 125 and stderr_buf.startswith(b"ws-run: cannot start"):
-                    raise VmCrashedError(
-                        "The command did not start: earlier background processes "
-                        "fill the workspace VM. Run the command again."
-                    )
-
-                duration = time.monotonic() - started_at
+                result = await exec_fn(name, sb, vm_is_new, timeout, set_handle)
                 state.last_used = time.monotonic()
                 self._touch_activity(name)
-                _log(
-                    "command_finished",
-                    vm=name,
-                    exit_code=exit_code,
-                    duration_s=f"{duration:.3f}",
-                )
-                return RunResult(
-                    exit_code=exit_code,
-                    stdout=decode_utf8_safe(stdout_buf, truncated=stdout_truncated),
-                    stderr=decode_utf8_safe(stderr_buf, truncated=stderr_truncated),
-                    stdout_truncated=stdout_truncated,
-                    stderr_truncated=stderr_truncated,
-                    vm_is_new=vm_is_new,
-                    duration_seconds=duration,
-                )
+                return result
             except asyncio.CancelledError:
                 reason = "preempted" if call.preempted else "cancelled"
                 await _run_uninterruptible(
@@ -937,6 +1148,11 @@ class SandboxManager:
                 )
                 raise
             except (NoFreeSlotError, StillStoppingError):
+                raise
+            except HelperError:
+                # Normal file/image helper error: VM stays running and usable.
+                state.last_used = time.monotonic()
+                self._touch_activity(name)
                 raise
             except Exception as exc:
                 reason = {
@@ -962,6 +1178,421 @@ class SandboxManager:
                     f"Workspace VM failed ({type(exc).__name__}). {note} Retry to "
                     "boot it again."
                 ) from exc
+
+    async def run(
+        self,
+        session_id: str,
+        command: str,
+        timeout_seconds: int | None = None,
+    ) -> RunResult:
+        timeout = (
+            self.config.default_timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        if not isinstance(timeout, int) or isinstance(timeout, bool):
+            raise ValueError("timeout_seconds must be an integer")
+        if timeout < 1 or timeout > self.config.max_timeout_seconds:
+            raise ValueError(
+                f"timeout_seconds must be between 1 and {self.config.max_timeout_seconds}"
+            )
+        if len(command.encode("utf-8")) > MAX_COMMAND_BYTES:
+            raise ValueError(
+                f"command is longer than {MAX_COMMAND_BYTES} bytes; write large "
+                "content to files under /work in several smaller calls"
+            )
+
+        async def _exec(
+            name: str,
+            sb: Sandbox,
+            vm_is_new: bool,
+            to: int,
+            set_handle: Callable[[Any], None],
+        ) -> RunResult:
+            stdout_buf = bytearray()
+            stderr_buf = bytearray()
+            stdout_truncated = False
+            stderr_truncated = False
+            total_bytes = 0
+            started_at = time.monotonic()
+
+            await self._phase("starting_exec")
+            handle = await _sdk(
+                sb.exec_stream(
+                    "/usr/local/bin/ws-run",
+                    [command],
+                    cwd="/work",
+                    user="agent",
+                ),
+                timeout=self.config.sdk_timeout_seconds,
+            )
+            set_handle(handle)
+
+            await self._phase("running_exec")
+            exit_code: int | None = None
+            deadline = time.monotonic() + to
+            while exit_code is None:
+                event = await _next_event(handle, deadline)
+                if event.event_type is ExecEventType.STDOUT and event.data:
+                    total_bytes += len(event.data)
+                    if _add_capped(
+                        stdout_buf, event.data, self.config.stdout_cap_bytes
+                    ):
+                        stdout_truncated = True
+                elif event.event_type is ExecEventType.STDERR and event.data:
+                    total_bytes += len(event.data)
+                    if _add_capped(
+                        stderr_buf, event.data, self.config.stderr_cap_bytes
+                    ):
+                        stderr_truncated = True
+                elif event.event_type is ExecEventType.EXITED:
+                    exit_code = int(event.code or 0)
+                    break
+
+                if total_bytes > self.config.total_output_cap_bytes:
+                    raise OutputLimitError(
+                        f"Output exceeded {self.config.total_output_cap_bytes} bytes.",
+                        stdout=decode_utf8_safe(stdout_buf, truncated=stdout_truncated),
+                        stderr=decode_utf8_safe(stderr_buf, truncated=stderr_truncated),
+                        stdout_truncated=stdout_truncated,
+                        stderr_truncated=stderr_truncated,
+                        vm_is_new=vm_is_new,
+                    )
+
+            if exit_code == 125 and stderr_buf.startswith(b"ws-run: cannot start"):
+                raise VmCrashedError(
+                    "The command did not start: earlier background processes "
+                    "fill the workspace VM. Run the command again."
+                )
+
+            duration = time.monotonic() - started_at
+            _log(
+                "command_finished",
+                vm=name,
+                exit_code=exit_code,
+                duration_s=f"{duration:.3f}",
+            )
+            return RunResult(
+                exit_code=exit_code,
+                stdout=decode_utf8_safe(stdout_buf, truncated=stdout_truncated),
+                stderr=decode_utf8_safe(stderr_buf, truncated=stderr_truncated),
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
+                vm_is_new=vm_is_new,
+                duration_seconds=duration,
+            )
+
+        return await self._submit_call(session_id, timeout, _exec)
+
+    async def _start_helper(
+        self, sb: Sandbox, set_handle: Callable[[Any], None], stdin: Stdin, *args: str
+    ) -> Any:
+        await self._phase("starting_exec")
+        handle = await _sdk(
+            sb.exec_stream(
+                "python3",
+                ["-I", "-c", _GUEST_HELPER, *args],
+                cwd="/work",
+                user="agent",
+                stdin=stdin,
+            ),
+            timeout=self.config.sdk_timeout_seconds,
+        )
+        set_handle(handle)
+        await self._phase("running_exec")
+        return handle
+
+    async def import_file(
+        self,
+        session_id: str,
+        fh: BinaryIO,
+        file_name: str,
+        expected_size: int,
+        dest_path: str,
+        *,
+        timeout_seconds: int | None = None,
+    ) -> ImportResult:
+        _validate_guest_path(dest_path, allow_empty=True)
+        safe_name = sanitize_filename(file_name)
+        timeout = (
+            self.config.file_timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+
+        async def _exec(
+            name: str,
+            sb: Sandbox,
+            vm_is_new: bool,
+            to: int,
+            set_handle: Callable[[Any], None],
+        ) -> ImportResult:
+            started_at = time.monotonic()
+            handle = await self._start_helper(
+                sb,
+                set_handle,
+                Stdin.pipe(),
+                "import",
+                dest_path,
+                safe_name,
+                str(expected_size),
+            )
+            sink = handle.take_stdin()
+            deadline = time.monotonic() + to
+            stdout_buf = bytearray()
+            stderr_buf = bytearray()
+
+            async def feed_stdin() -> None:
+                # Closing after a failed read ends the helper too: it checks the length.
+                with contextlib.suppress(Exception):
+                    while chunk := await asyncio.to_thread(fh.read, CHUNK_SIZE):
+                        await sink.write(chunk)
+                with contextlib.suppress(Exception):
+                    await sink.close()
+
+            # A helper that failed early stops reading: then the write fails or hangs,
+            # and its exit below says why.
+            feeder = asyncio.create_task(feed_stdin())
+            try:
+                exit_code: int | None = None
+                while exit_code is None:
+                    event = await _next_event(handle, deadline)
+                    if event.event_type is ExecEventType.STDOUT and event.data:
+                        _add_capped(stdout_buf, event.data, _HELPER_STDOUT_META_CAP)
+                    elif event.event_type is ExecEventType.STDERR and event.data:
+                        _add_capped(stderr_buf, event.data, _HELPER_STDERR_CAP)
+                    elif event.event_type is ExecEventType.EXITED:
+                        exit_code = int(event.code or 0)
+            finally:
+                feeder.cancel()
+                await _run_uninterruptible(_settled(feeder))
+
+            if exit_code != 0:
+                msg = stderr_buf.decode("utf-8", errors="replace").strip()
+                raise HelperError(msg or f"Import failed (exit code {exit_code}).")
+
+            try:
+                meta = json.loads(stdout_buf.decode("utf-8"))
+                out_path = str(meta["path"])
+                out_size = int(meta["size"])
+                replaced = bool(meta["replaced"])
+            except Exception as exc:
+                raise VmCrashedError(
+                    "Workspace import helper returned invalid metadata."
+                ) from exc
+            if out_size != expected_size:
+                raise VmCrashedError(
+                    f"Workspace import size mismatch: expected {expected_size}, got {out_size}."
+                )
+
+            duration = time.monotonic() - started_at
+            _log(
+                "import_finished",
+                vm=name,
+                size=out_size,
+                duration_s=f"{duration:.3f}",
+            )
+            return ImportResult(
+                path=out_path,
+                size=out_size,
+                replaced=replaced,
+                vm_is_new=vm_is_new,
+            )
+
+        return await self._submit_call(session_id, timeout, _exec)
+
+    async def export_file(
+        self,
+        session_id: str,
+        src_path: str,
+        file_store: FileStore,
+        *,
+        max_bytes: int | None = None,
+        timeout_seconds: int | None = None,
+    ) -> ExportResult:
+        _validate_guest_path(src_path, allow_empty=False)
+        resolved = _resolve_guest_path(src_path)
+        out_name = sanitize_filename(posixpath.basename(resolved))
+        limit = file_store.config.max_bytes if max_bytes is None else max_bytes
+        timeout = (
+            self.config.file_timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+
+        async def _exec(
+            name: str,
+            sb: Sandbox,
+            vm_is_new: bool,
+            to: int,
+            set_handle: Callable[[Any], None],
+        ) -> ExportResult:
+            started_at = time.monotonic()
+            handle = await self._start_helper(
+                sb, set_handle, Stdin.null(), "export", src_path, str(limit)
+            )
+            deadline = time.monotonic() + to
+            stderr_buf = bytearray()
+            pending = bytearray()
+            exit_code: int | None = None
+
+            async with file_store.open_writer(out_name, max_bytes=limit) as writer:
+                try:
+                    while exit_code is None:
+                        event = await _next_event(handle, deadline)
+                        if event.event_type is ExecEventType.STDOUT and event.data:
+                            pending.extend(event.data)
+                        elif event.event_type is ExecEventType.STDERR and event.data:
+                            _add_capped(stderr_buf, event.data, _HELPER_STDERR_CAP)
+                        elif event.event_type is ExecEventType.EXITED:
+                            exit_code = int(event.code or 0)
+                        if len(pending) >= CHUNK_SIZE or exit_code is not None:
+                            await writer.write(bytes(pending))
+                            pending.clear()
+                except (StorageFullError, FileTooLargeError) as exc:
+                    # Our own limit: end only the helper, so the VM stays up.
+                    with contextlib.suppress(Exception):
+                        await _sdk(handle.kill(), timeout=1.0)
+                    raise HelperError(str(exc)) from exc
+
+                if exit_code != 0:
+                    msg = stderr_buf.decode("utf-8", errors="replace").strip()
+                    raise HelperError(msg or f"Export failed (exit code {exit_code}).")
+                # Something in the VM may have ended the helper halfway.
+                if bytes(stderr_buf).strip() != f"sent {writer.size}".encode():
+                    raise HelperError("The file was not read completely. Try again.")
+                try:
+                    meta = await writer.commit()
+                except StorageFullError as exc:
+                    raise HelperError(str(exc)) from exc
+
+            duration = time.monotonic() - started_at
+            _log(
+                "export_finished",
+                vm=name,
+                file_id=meta.id,
+                size=meta.size,
+                duration_s=f"{duration:.3f}",
+            )
+            return ExportResult(
+                path=resolved,
+                file_id=meta.id,
+                name=meta.name,
+                size=meta.size,
+                vm_is_new=vm_is_new,
+            )
+
+        return await self._submit_call(session_id, timeout, _exec)
+
+    async def view_image(
+        self,
+        session_id: str,
+        src_path: str,
+        *,
+        max_input_bytes: int = 100 * 1024 * 1024,
+        timeout_seconds: int | None = None,
+    ) -> ViewResult:
+        _validate_guest_path(src_path, allow_empty=False)
+        timeout = (
+            self.config.view_timeout_seconds
+            if timeout_seconds is None
+            else timeout_seconds
+        )
+        stdout_limit = MAX_VIEW_IMAGE_BYTES + 4096
+
+        async def _exec(
+            name: str,
+            sb: Sandbox,
+            vm_is_new: bool,
+            to: int,
+            set_handle: Callable[[Any], None],
+        ) -> ViewResult:
+            started_at = time.monotonic()
+            handle = await self._start_helper(
+                sb,
+                set_handle,
+                Stdin.null(),
+                "view",
+                src_path,
+                str(max_input_bytes),
+                str(MAX_VIEW_IMAGE_BYTES),
+            )
+            deadline = time.monotonic() + to
+            stdout_buf = bytearray()
+            stderr_buf = bytearray()
+            exit_code: int | None = None
+
+            while exit_code is None:
+                event = await _next_event(handle, deadline)
+                if event.event_type is ExecEventType.STDOUT and event.data:
+                    if _add_capped(stdout_buf, event.data, stdout_limit):
+                        raise VmCrashedError(
+                            f"Image output exceeded {MAX_VIEW_IMAGE_BYTES}-byte limit."
+                        )
+                elif event.event_type is ExecEventType.STDERR and event.data:
+                    _add_capped(stderr_buf, event.data, _HELPER_STDERR_CAP)
+                elif event.event_type is ExecEventType.EXITED:
+                    exit_code = int(event.code or 0)
+
+            if exit_code != 0:
+                msg = stderr_buf.decode("utf-8", errors="replace").strip()
+                raise HelperError(
+                    msg or f"Could not view image (exit code {exit_code})."
+                )
+
+            nl = stdout_buf.find(b"\n")
+            if nl < 0:
+                raise VmCrashedError("Workspace view helper returned malformed output.")
+            try:
+                header = json.loads(stdout_buf[:nl].decode("utf-8"))
+                out_path = str(header["path"])
+                orig_w = int(header["orig_width"])
+                orig_h = int(header["orig_height"])
+                sent_w = int(header["width"])
+                sent_h = int(header["height"])
+                mime = str(header["mime"])
+                expected_len = int(header["size"])
+            except Exception as exc:
+                raise VmCrashedError(
+                    "Workspace view helper returned invalid image metadata."
+                ) from exc
+
+            img_bytes = bytes(stdout_buf[nl + 1 :])
+            if (
+                mime not in ("image/png", "image/jpeg")
+                or orig_w <= 0
+                or orig_h <= 0
+                or sent_w <= 0
+                or sent_h <= 0
+                or expected_len <= 0
+                or expected_len > MAX_VIEW_IMAGE_BYTES
+                or len(img_bytes) != expected_len
+                or not _check_image_signature(mime, img_bytes)
+            ):
+                raise VmCrashedError(
+                    "Workspace view helper returned invalid or mismatched image data."
+                )
+
+            duration = time.monotonic() - started_at
+            _log(
+                "view_finished",
+                vm=name,
+                mime=mime,
+                size=len(img_bytes),
+                duration_s=f"{duration:.3f}",
+            )
+            return ViewResult(
+                path=out_path,
+                orig_width=orig_w,
+                orig_height=orig_h,
+                width=sent_w,
+                height=sent_h,
+                mime_type=mime,
+                data=img_bytes,
+                vm_is_new=vm_is_new,
+            )
+
+        return await self._submit_call(session_id, timeout, _exec)
 
     async def _idle_once(self) -> None:
         now = time.monotonic()

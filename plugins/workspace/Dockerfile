@@ -23,7 +23,7 @@ ENV MSB_HOME=/msb \
     WORKSPACE_IMAGE_ARCHIVE=/app/guest.tar
 
 COPY --chown=1000:1000 .guest-image.tar /app/guest.tar
-COPY --chown=1000:1000 sandbox.py server.py test_workspace.py /app/
+COPY --chown=1000:1000 sandbox.py files.py server.py test_workspace.py /app/
 
 USER 1000:1000
 WORKDIR /app
