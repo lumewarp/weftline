@@ -379,9 +379,11 @@ pub enum ToolBefore {
 pub trait HookRunner: Send + Sync {
     /// Ends with [`Store::freeze_injections`] done, and `finish_before` too if
     /// it returns `Proceed`.
+    /// A mutate hook that blocks freezes nothing: if core dies before the block
+    /// is stored, that hook must be asked again, not skipped.
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore>;
 
-    /// Ends with [`Store::freeze_arguments`] done.
+    /// Ends with [`Store::freeze_arguments`] done. The same exception applies.
     async fn tool_before(
         &self,
         run: &Run,

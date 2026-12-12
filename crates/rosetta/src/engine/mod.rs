@@ -1,1 +1,1093 @@
 //! The agent loop: [`crate::ports::RunExecutor`] and [`crate::ports::CoreApi`].
+
+mod prompt;
+mod step;
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use futures_util::FutureExt;
+use serde_json::Value;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use crate::ports::{
+    Accepted, ApiError, CancelRun, CoreApi, CreateRun, DeltaSender, HookRunner, LlmClient,
+    LlmError, ResetSession, ResolveHook, RunBefore, RunExecutor, RunExit, Scheduler, Store,
+    StoreError, StoreResult, ToolBefore, ToolInvocation, ToolProvider,
+};
+use crate::settings::{AgentSettings, Replay, Settings};
+use crate::types::{
+    CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, JsonObject, MessageId, NewRun,
+    QualifiedTool, Run, RunError, RunId, RunState, RunStatus, RunView, SessionKey, ToolCall,
+    ToolOutcome, ToolResult, ToolSpec,
+};
+
+use self::prompt::{build_messages, prepare_tool_result};
+use self::step::{NextStep, find_configured_tool, next_step};
+
+const MAX_CONSECUTIVE_DB_FAILURES: u32 = 5;
+const DB_BACKOFF_BASE: Duration = Duration::from_millis(50);
+const DB_BACKOFF_MAX: Duration = Duration::from_secs(5);
+const EXPIRY_MAX_SLEEP: Duration = Duration::from_secs(86_400);
+
+/// Dependencies wired into [`Engine`].
+pub struct EngineDeps {
+    pub settings: Arc<Settings>,
+    pub store: Arc<dyn Store>,
+    pub llm: Arc<dyn LlmClient>,
+    pub tools: Arc<dyn ToolProvider>,
+    pub hooks: Arc<dyn HookRunner>,
+    pub scheduler: Arc<dyn Scheduler>,
+    pub deltas: DeltaSender,
+}
+
+/// Core runtime engine implementing [`RunExecutor`] and [`CoreApi`].
+pub struct Engine {
+    settings: Arc<Settings>,
+    store: Arc<dyn Store>,
+    llm: Arc<dyn LlmClient>,
+    tools: Arc<dyn ToolProvider>,
+    hooks: Arc<dyn HookRunner>,
+    scheduler: Arc<dyn Scheduler>,
+    deltas: DeltaSender,
+    expiry_notify: Notify,
+}
+
+impl Engine {
+    pub fn new(deps: EngineDeps) -> Arc<Self> {
+        Arc::new(Self {
+            settings: deps.settings,
+            store: deps.store,
+            llm: deps.llm,
+            tools: deps.tools,
+            hooks: deps.hooks,
+            scheduler: deps.scheduler,
+            deltas: deps.deltas,
+            expiry_notify: Notify::new(),
+        })
+    }
+
+    /// Call once before accepting work: expires overdue hooks, then submits
+    /// every unfinished run in order of acceptance.
+    pub async fn recover(&self) -> StoreResult<()> {
+        self.store.expire_hooks(Utc::now()).await?;
+        let runs = self.store.unfinished_runs().await?;
+        for run in runs {
+            self.scheduler.submit(run);
+        }
+        self.expiry_notify.notify_one();
+        Ok(())
+    }
+
+    /// Expires suspended hooks on time until `cancel` fires.
+    pub async fn run_expiry(&self, cancel: CancellationToken) {
+        let mut cursor_rx = self.store.watch_cursor();
+        let mut cursor_open = true;
+        let mut backoff = DB_BACKOFF_BASE;
+
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            let next = match self.store.next_expiry().await {
+                Ok(ts) => ts,
+                Err(err) => {
+                    tracing::warn!(%err, "store error querying next expiry");
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    backoff = (backoff * 2).min(DB_BACKOFF_MAX);
+                    continue;
+                }
+            };
+
+            match next {
+                Some(ts) => {
+                    let now = Utc::now();
+                    if ts <= now {
+                        // Only now take the write lock, not after every event.
+                        match self.expire_due_hooks(&cancel).await {
+                            Ok(true) => {
+                                backoff = DB_BACKOFF_BASE;
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(err) => tracing::warn!(%err, "store error expiring hooks"),
+                        }
+                        // Failed, or due but not expired: never spin.
+                        tokio::select! {
+                            _ = cancel.cancelled() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(DB_BACKOFF_MAX);
+                        continue;
+                    }
+                    backoff = DB_BACKOFF_BASE;
+                    let wait = (ts - now)
+                        .to_std()
+                        .unwrap_or(Duration::ZERO)
+                        .min(EXPIRY_MAX_SLEEP);
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = self.expiry_notify.notified() => {}
+                        res = cursor_rx.changed(), if cursor_open => {
+                            if res.is_err() {
+                                cursor_open = false;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    backoff = DB_BACKOFF_BASE;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = self.expiry_notify.notified() => {}
+                        res = cursor_rx.changed(), if cursor_open => {
+                            if res.is_err() {
+                                cursor_open = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns whether any run was resumed.
+    async fn expire_due_hooks(&self, cancel: &CancellationToken) -> StoreResult<bool> {
+        let resuming_ids = self.store.expire_hooks(Utc::now()).await?;
+        let any = !resuming_ids.is_empty();
+        for run_id in resuming_ids {
+            submit_run_by_id(&self.store, &self.scheduler, &run_id, Some(cancel)).await;
+        }
+        Ok(any)
+    }
+
+    async fn handle_db_error(
+        &self,
+        run_id: &RunId,
+        err: Box<dyn std::error::Error + Send + Sync>,
+        db_failures: &mut u32,
+    ) -> Option<RunExit> {
+        *db_failures += 1;
+        tracing::error!(
+            run_id = %run_id,
+            failures = *db_failures,
+            error = %err,
+            "database error in engine loop"
+        );
+        if *db_failures >= MAX_CONSECUTIVE_DB_FAILURES {
+            let error = RunError {
+                code: FailureCode::Internal,
+                message: "database error".to_owned(),
+            };
+            // Only a stored outcome ends the run. Otherwise keep it, and with it
+            // its session, until the database is back or the process stops.
+            if let Ok(()) | Err(StoreError::NotFound) = self.store.fail_run(run_id, &error).await {
+                return Some(RunExit::Finished);
+            }
+        }
+        // Not cut short by a cancel: it needs the database as well.
+        tokio::time::sleep(backoff_for(*db_failures)).await;
+        None
+    }
+
+    async fn finish_tool_with_retry(
+        &self,
+        run_id: &RunId,
+        call_id: &CallId,
+        tool: &str,
+        result: &ToolResult,
+        db_failures: &mut u32,
+    ) -> Option<RunExit> {
+        loop {
+            match self.store.finish_tool(call_id, tool, result).await {
+                Ok(()) | Err(StoreError::StaleState(_)) => {
+                    *db_failures = 0;
+                    return None;
+                }
+                Err(StoreError::NotFound) => return Some(RunExit::Finished),
+                Err(StoreError::Database(err)) => {
+                    if let Some(exit) = self.handle_db_error(run_id, err, db_failures).await {
+                        return Some(exit);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_started_call(
+        &self,
+        state: &RunState,
+        agent: &AgentSettings,
+        call: &ToolCall,
+        db_failures: &mut u32,
+        cancel: &CancellationToken,
+    ) -> Option<RunExit> {
+        let specs = match self.fetch_specs(&state.run.agent, cancel).await {
+            Some(specs) => specs,
+            None => return None,
+        };
+
+        let qt = resolve_tool_for_started(agent, &specs, &call.wire_name);
+        let tool_cfg = qt.as_ref().and_then(|q| agent.tools.get(q));
+
+        match (qt.as_ref(), tool_cfg, call.frozen_arguments.as_ref()) {
+            (Some(tool), Some(cfg), Some(frozen_args)) if cfg.replay == Replay::Safe => {
+                let bound = match self.tools.bound(&state.run.agent, tool, &state.run) {
+                    Ok(bound) => bound,
+                    Err(missing) => {
+                        let result = prepare_tool_result(
+                            ToolResult {
+                                outcome: ToolOutcome::Error,
+                                text: format!("missing required context key: {}", missing.0),
+                            },
+                            agent.max_tool_result_bytes,
+                        );
+                        return self
+                            .finish_tool_with_retry(
+                                &state.run.id,
+                                &call.id,
+                                &tool.to_string(),
+                                &result,
+                                db_failures,
+                            )
+                            .await;
+                    }
+                };
+
+                let permit = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return None,
+                    p = self.scheduler.tool_slot(&tool.server) => p,
+                };
+                if cancel.is_cancelled() {
+                    drop(permit);
+                    return None;
+                }
+
+                // Replay safe tool without calling `start_tool` again.
+                let raw_result = self
+                    .tools
+                    .call(
+                        ToolInvocation {
+                            agent: state.run.agent.clone(),
+                            tool: tool.clone(),
+                            run_id: state.run.id.clone(),
+                            call_id: call.id.clone(),
+                            arguments: frozen_args.clone(),
+                            bound,
+                        },
+                        cancel,
+                    )
+                    .await;
+                drop(permit);
+
+                let result = prepare_tool_result(raw_result, agent.max_tool_result_bytes);
+                self.finish_tool_with_retry(
+                    &state.run.id,
+                    &call.id,
+                    &tool.to_string(),
+                    &result,
+                    db_failures,
+                )
+                .await
+            }
+            _ => {
+                let tool_name = qt
+                    .as_ref()
+                    .map_or_else(|| call.wire_name.clone(), ToString::to_string);
+                let reason = if tool_cfg.is_none() {
+                    format!("tool '{tool_name}' is no longer configured; execution was interrupted")
+                } else {
+                    "tool execution was interrupted before a result was recorded".to_owned()
+                };
+                let result = prepare_tool_result(
+                    ToolResult {
+                        outcome: ToolOutcome::Unknown,
+                        text: reason,
+                    },
+                    agent.max_tool_result_bytes,
+                );
+                self.finish_tool_with_retry(
+                    &state.run.id,
+                    &call.id,
+                    &tool_name,
+                    &result,
+                    db_failures,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn handle_pending_call(
+        &self,
+        state: &RunState,
+        agent: &AgentSettings,
+        call: &ToolCall,
+        db_failures: &mut u32,
+        cancel: &CancellationToken,
+    ) -> Option<RunExit> {
+        let specs = match self.fetch_specs(&state.run.agent, cancel).await {
+            Some(specs) => specs,
+            None => return None,
+        };
+
+        let Some(spec) = specs.iter().find(|s| s.wire_name == call.wire_name) else {
+            let (tool_name, text) = match find_configured_tool(agent, &call.wire_name) {
+                Some((qt, _)) => (
+                    qt.to_string(),
+                    format!("tool '{qt}' is unavailable right now"),
+                ),
+                None => (
+                    call.wire_name.clone(),
+                    format!("no such tool: {}", call.wire_name),
+                ),
+            };
+            let result = prepare_tool_result(
+                ToolResult {
+                    outcome: ToolOutcome::Error,
+                    text,
+                },
+                agent.max_tool_result_bytes,
+            );
+            return self
+                .finish_tool_with_retry(&state.run.id, &call.id, &tool_name, &result, db_failures)
+                .await;
+        };
+
+        let tool = spec.tool.clone();
+
+        let arguments: JsonObject = if let Some(frozen) = &call.frozen_arguments {
+            frozen.clone()
+        } else {
+            match serde_json::from_str::<Value>(&call.raw_arguments) {
+                Ok(Value::Object(map)) => map,
+                Ok(_) => {
+                    let result = prepare_tool_result(
+                        ToolResult {
+                            outcome: ToolOutcome::Error,
+                            text: "invalid tool arguments: expected a JSON object".to_owned(),
+                        },
+                        agent.max_tool_result_bytes,
+                    );
+                    return self
+                        .finish_tool_with_retry(
+                            &state.run.id,
+                            &call.id,
+                            &tool.to_string(),
+                            &result,
+                            db_failures,
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    let result = prepare_tool_result(
+                        ToolResult {
+                            outcome: ToolOutcome::Error,
+                            text: format!("invalid tool arguments: not a JSON object ({err})"),
+                        },
+                        agent.max_tool_result_bytes,
+                    );
+                    return self
+                        .finish_tool_with_retry(
+                            &state.run.id,
+                            &call.id,
+                            &tool.to_string(),
+                            &result,
+                            db_failures,
+                        )
+                        .await;
+                }
+            }
+        };
+
+        let bound = match self.tools.bound(&state.run.agent, &tool, &state.run) {
+            Ok(bound) => bound,
+            Err(missing) => {
+                let result = prepare_tool_result(
+                    ToolResult {
+                        outcome: ToolOutcome::Error,
+                        text: format!("missing required context key: {}", missing.0),
+                    },
+                    agent.max_tool_result_bytes,
+                );
+                return self
+                    .finish_tool_with_retry(
+                        &state.run.id,
+                        &call.id,
+                        &tool.to_string(),
+                        &result,
+                        db_failures,
+                    )
+                    .await;
+            }
+        };
+
+        let hook_outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            res = self.hooks.tool_before(&state.run, call, &tool, arguments, &bound) => res,
+        };
+
+        let frozen_args = match hook_outcome {
+            Ok(ToolBefore::Proceed(args)) => args,
+            Ok(ToolBefore::Blocked { reason }) => {
+                let result = prepare_tool_result(
+                    ToolResult {
+                        outcome: ToolOutcome::Blocked,
+                        text: reason,
+                    },
+                    agent.max_tool_result_bytes,
+                );
+                return self
+                    .finish_tool_with_retry(
+                        &state.run.id,
+                        &call.id,
+                        &tool.to_string(),
+                        &result,
+                        db_failures,
+                    )
+                    .await;
+            }
+            Ok(ToolBefore::Suspended) => {
+                *db_failures = 0;
+                self.expiry_notify.notify_one();
+                return None;
+            }
+            Err(StoreError::StaleState(_)) => {
+                *db_failures = 0;
+                return None;
+            }
+            Err(StoreError::NotFound) => return Some(RunExit::Finished),
+            Err(StoreError::Database(err)) => {
+                return self.handle_db_error(&state.run.id, err, db_failures).await;
+            }
+        };
+
+        // Take the tool slot BEFORE `start_tool`, so waiting never looks like running.
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            p = self.scheduler.tool_slot(&tool.server) => p,
+        };
+        if cancel.is_cancelled() {
+            drop(permit);
+            return None;
+        }
+
+        match self.store.start_tool(&call.id, &tool).await {
+            Ok(()) => {
+                *db_failures = 0;
+            }
+            Err(StoreError::StaleState(_)) => {
+                drop(permit);
+                *db_failures = 0;
+                return None;
+            }
+            Err(StoreError::NotFound) => {
+                drop(permit);
+                return Some(RunExit::Finished);
+            }
+            Err(StoreError::Database(err)) => {
+                drop(permit);
+                return self.handle_db_error(&state.run.id, err, db_failures).await;
+            }
+        }
+
+        // Pass `cancel` on to `ToolProvider::call` and await it to completion.
+        let raw_result = self
+            .tools
+            .call(
+                ToolInvocation {
+                    agent: state.run.agent.clone(),
+                    tool: tool.clone(),
+                    run_id: state.run.id.clone(),
+                    call_id: call.id.clone(),
+                    arguments: frozen_args,
+                    bound,
+                },
+                cancel,
+            )
+            .await;
+        drop(permit);
+
+        let result = prepare_tool_result(raw_result, agent.max_tool_result_bytes);
+        self.finish_tool_with_retry(
+            &state.run.id,
+            &call.id,
+            &tool.to_string(),
+            &result,
+            db_failures,
+        )
+        .await
+    }
+
+    async fn handle_llm_turn(
+        &self,
+        state: &RunState,
+        agent: &AgentSettings,
+        turn_number: u32,
+        db_failures: &mut u32,
+        cancel: &CancellationToken,
+    ) -> Option<RunExit> {
+        let full_history = match self.store.history(&state.run, agent.history_runs).await {
+            Ok(h) => h,
+            Err(StoreError::StaleState(_)) => {
+                *db_failures = 0;
+                return None;
+            }
+            Err(StoreError::NotFound) => return Some(RunExit::Finished),
+            Err(StoreError::Database(err)) => {
+                return self.handle_db_error(&state.run.id, err, db_failures).await;
+            }
+        };
+
+        let tools = match self.fetch_specs(&state.run.agent, cancel).await {
+            Some(specs) => specs,
+            None => return None,
+        };
+
+        let mut keep = full_history.len();
+
+        loop {
+            if cancel.is_cancelled() {
+                return None;
+            }
+
+            let history_slice = &full_history[full_history.len() - keep..];
+            let messages = build_messages(&agent.prompt, state, history_slice);
+            let request = ChatRequest {
+                model: agent.model.clone(),
+                messages,
+                tools: tools.clone(),
+            };
+            let message_id = MessageId::generate();
+
+            let permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                p = self.scheduler.llm_slot(&state.run.agent, &state.run.session) => p,
+            };
+            if cancel.is_cancelled() {
+                drop(permit);
+                return None;
+            }
+
+            let deltas = self.deltas.clone();
+            let agent_name = state.run.agent.clone();
+            let session = state.run.session.clone();
+            let run_id = state.run.id.clone();
+            let msg_id = message_id.clone();
+            let on_text = move |chunk: &str| {
+                if chunk.is_empty() {
+                    return;
+                }
+                let _ = deltas.send(Arc::new(Delta {
+                    agent: agent_name.clone(),
+                    session: session.clone(),
+                    run_id: run_id.clone(),
+                    message_id: msg_id.clone(),
+                    turn: turn_number,
+                    text: chunk.to_owned(),
+                }));
+            };
+
+            let chat_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(LlmError::Cancelled),
+                res = self.llm.chat(request, &on_text, cancel) => res,
+            };
+
+            // Release the LLM slot before persisting or retrying.
+            drop(permit);
+
+            match chat_res {
+                Ok(reply) => {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    loop {
+                        if cancel.is_cancelled() {
+                            return None;
+                        }
+                        match self
+                            .store
+                            .record_reply(&state.run.id, turn_number, &message_id, &reply)
+                            .await
+                        {
+                            Ok(_) | Err(StoreError::StaleState(_)) => {
+                                *db_failures = 0;
+                                return None;
+                            }
+                            Err(StoreError::NotFound) => return Some(RunExit::Finished),
+                            Err(StoreError::Database(err)) => {
+                                if let Some(exit) =
+                                    self.handle_db_error(&state.run.id, err, db_failures).await
+                                {
+                                    return Some(exit);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(LlmError::Cancelled) => return None,
+                Err(LlmError::ContextTooLong(msg)) => {
+                    if keep > 0 {
+                        keep /= 2;
+                        continue;
+                    }
+                    let err = RunError {
+                        code: FailureCode::ContextTooLong,
+                        message: msg,
+                    };
+                    return self.fail_run_step(&state.run.id, &err, db_failures).await;
+                }
+                Err(LlmError::Failed(msg)) => {
+                    let err = RunError {
+                        code: FailureCode::LlmError,
+                        message: msg,
+                    };
+                    return self.fail_run_step(&state.run.id, &err, db_failures).await;
+                }
+            }
+        }
+    }
+
+    async fn fail_run_step(
+        &self,
+        run_id: &RunId,
+        error: &RunError,
+        db_failures: &mut u32,
+    ) -> Option<RunExit> {
+        match self.store.fail_run(run_id, error).await {
+            Ok(()) => Some(RunExit::Finished),
+            Err(StoreError::StaleState(_)) => {
+                *db_failures = 0;
+                None
+            }
+            Err(StoreError::NotFound) => Some(RunExit::Finished),
+            Err(StoreError::Database(err)) => self.handle_db_error(run_id, err, db_failures).await,
+        }
+    }
+
+    async fn fetch_specs(&self, agent: &str, cancel: &CancellationToken) -> Option<Vec<ToolSpec>> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            specs = self.tools.specs(agent) => Some(specs),
+        }
+    }
+}
+
+#[async_trait]
+impl RunExecutor for Engine {
+    async fn execute(&self, run: Run, cancel: CancellationToken) -> RunExit {
+        let run_id = run.id;
+        let looped = AssertUnwindSafe(self.run_loop(run_id.clone(), cancel)).catch_unwind();
+        if let Ok(exit) = looped.await {
+            return exit;
+        }
+        // A bug. The session is about to be freed, so the run must not stay
+        // `running` in the store.
+        tracing::error!(%run_id, "engine panicked; failing the run");
+        self.end_after_panic(&run_id).await;
+        RunExit::Finished
+    }
+}
+
+impl Engine {
+    async fn run_loop(&self, run_id: RunId, cancel: CancellationToken) -> RunExit {
+        let mut db_failures: u32 = 0;
+
+        loop {
+            let state = match self.store.load_run(&run_id).await {
+                // Reading is not progress: only a successful write resets the count.
+                Ok(state) => state,
+                Err(StoreError::NotFound) => {
+                    tracing::warn!(run_id = %run_id, "run disappeared from store");
+                    return RunExit::Finished;
+                }
+                Err(StoreError::StaleState(_)) => {
+                    db_failures = 0;
+                    continue;
+                }
+                Err(StoreError::Database(err)) => {
+                    if let Some(exit) = self.handle_db_error(&run_id, err, &mut db_failures).await {
+                        return exit;
+                    }
+                    continue;
+                }
+            };
+
+            if cancel.is_cancelled() {
+                match state.run.status {
+                    s if s.is_terminal() => return RunExit::Finished,
+                    RunStatus::Cancelling => match self.store.finish_cancel(&run_id).await {
+                        Ok(()) => return RunExit::Finished,
+                        Err(StoreError::StaleState(_)) => {
+                            db_failures = 0;
+                            continue;
+                        }
+                        Err(StoreError::NotFound) => return RunExit::Finished,
+                        Err(StoreError::Database(err)) => {
+                            if let Some(exit) =
+                                self.handle_db_error(&run_id, err, &mut db_failures).await
+                            {
+                                return exit;
+                            }
+                            continue;
+                        }
+                    },
+                    RunStatus::Suspended => return RunExit::Suspended,
+                    other => {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            status = ?other,
+                            "cancel fired while run is not cancelling; stopping without starting new work"
+                        );
+                        return RunExit::Finished;
+                    }
+                }
+            }
+
+            match next_step(&state, &self.settings) {
+                NextStep::Exit(exit) => return exit,
+                NextStep::BeginRun => match self.store.begin_run(&run_id).await {
+                    Ok(()) | Err(StoreError::StaleState(_)) => {
+                        db_failures = 0;
+                    }
+                    Err(StoreError::NotFound) => return RunExit::Finished,
+                    Err(StoreError::Database(err)) => {
+                        if let Some(exit) =
+                            self.handle_db_error(&run_id, err, &mut db_failures).await
+                        {
+                            return exit;
+                        }
+                    }
+                },
+                NextStep::FinishCancel => match self.store.finish_cancel(&run_id).await {
+                    Ok(()) => return RunExit::Finished,
+                    Err(StoreError::StaleState(_)) => {
+                        db_failures = 0;
+                    }
+                    Err(StoreError::NotFound) => return RunExit::Finished,
+                    Err(StoreError::Database(err)) => {
+                        if let Some(exit) =
+                            self.handle_db_error(&run_id, err, &mut db_failures).await
+                        {
+                            return exit;
+                        }
+                    }
+                },
+                NextStep::CompleteRun => match self.store.complete_run(&run_id).await {
+                    Ok(()) => return RunExit::Finished,
+                    Err(StoreError::StaleState(_)) => {
+                        db_failures = 0;
+                    }
+                    Err(StoreError::NotFound) => return RunExit::Finished,
+                    Err(StoreError::Database(err)) => {
+                        if let Some(exit) =
+                            self.handle_db_error(&run_id, err, &mut db_failures).await
+                        {
+                            return exit;
+                        }
+                    }
+                },
+                NextStep::Fail(err) => {
+                    if let Some(exit) = self.fail_run_step(&run_id, &err, &mut db_failures).await {
+                        return exit;
+                    }
+                }
+                NextStep::RunBefore => {
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => continue,
+                        res = self.hooks.run_before(&state) => res,
+                    };
+                    match res {
+                        Ok(RunBefore::Proceed(_)) => {
+                            db_failures = 0;
+                        }
+                        Ok(RunBefore::Blocked { reason }) => {
+                            let err = RunError {
+                                code: FailureCode::BlockedByHook,
+                                message: reason,
+                            };
+                            if let Some(exit) =
+                                self.fail_run_step(&run_id, &err, &mut db_failures).await
+                            {
+                                return exit;
+                            }
+                        }
+                        Ok(RunBefore::Suspended) => {
+                            db_failures = 0;
+                            self.expiry_notify.notify_one();
+                            // Reload on next iteration; returns Suspended only if store says so.
+                        }
+                        Err(StoreError::StaleState(_)) => {
+                            db_failures = 0;
+                        }
+                        Err(StoreError::NotFound) => return RunExit::Finished,
+                        Err(StoreError::Database(err)) => {
+                            if let Some(exit) =
+                                self.handle_db_error(&run_id, err, &mut db_failures).await
+                            {
+                                return exit;
+                            }
+                        }
+                    }
+                }
+                NextStep::ResumeStartedCall {
+                    turn_index,
+                    call_index,
+                } => {
+                    let agent = &self.settings.agents[&state.run.agent];
+                    let call = &state.turns[turn_index].calls[call_index];
+                    if let Some(exit) = self
+                        .handle_started_call(&state, agent, call, &mut db_failures, &cancel)
+                        .await
+                    {
+                        return exit;
+                    }
+                }
+                NextStep::HandlePendingCall {
+                    turn_index,
+                    call_index,
+                } => {
+                    let agent = &self.settings.agents[&state.run.agent];
+                    let call = &state.turns[turn_index].calls[call_index];
+                    if let Some(exit) = self
+                        .handle_pending_call(&state, agent, call, &mut db_failures, &cancel)
+                        .await
+                    {
+                        return exit;
+                    }
+                }
+                NextStep::CallLlm { turn_number } => {
+                    let agent = &self.settings.agents[&state.run.agent];
+                    if let Some(exit) = self
+                        .handle_llm_turn(&state, agent, turn_number, &mut db_failures, &cancel)
+                        .await
+                    {
+                        return exit;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn end_after_panic(&self, run_id: &RunId) {
+        let error = RunError {
+            code: FailureCode::Internal,
+            message: "internal error".to_owned(),
+        };
+        let mut attempt = 0;
+        loop {
+            let ended = match self.store.fail_run(run_id, &error).await {
+                // Not running any more: the only other unfinished state a panic
+                // can leave behind is `cancelling`.
+                Err(StoreError::StaleState(_)) => self.store.finish_cancel(run_id).await,
+                other => other,
+            };
+            let Err(StoreError::Database(err)) = ended else {
+                return;
+            };
+            attempt += 1;
+            tracing::error!(%run_id, %err, "cannot store the end of a panicked run");
+            tokio::time::sleep(backoff_for(attempt)).await;
+        }
+    }
+}
+
+#[async_trait]
+impl CoreApi for Engine {
+    async fn start_run(&self, new: NewRun) -> Result<Accepted, ApiError> {
+        let store = Arc::clone(&self.store);
+        let scheduler = Arc::clone(&self.scheduler);
+        let queue_max = self.settings.limits.queue_max;
+        let per_context = self.settings.limits.per_context.clone();
+
+        // Spawn so a dropped caller never leaves a committed run unsubmitted.
+        let handle = tokio::spawn(async move {
+            match store.create_run(new, queue_max, &per_context).await {
+                Ok(CreateRun::Created(run)) => {
+                    let accepted = Accepted {
+                        run_id: run.id.clone(),
+                        status: run.status,
+                        duplicate: false,
+                    };
+                    scheduler.submit(run);
+                    Ok(accepted)
+                }
+                Ok(CreateRun::Duplicate { run_id, status }) => Ok(Accepted {
+                    run_id,
+                    status,
+                    duplicate: true,
+                }),
+                Ok(CreateRun::Conflict) => Err(ApiError::Conflict),
+                Ok(CreateRun::Busy) => Err(ApiError::Busy),
+                Ok(CreateRun::Overloaded) => Err(ApiError::Overloaded),
+                Err(err) => {
+                    tracing::error!(%err, "store error in start_run");
+                    Err(ApiError::Internal)
+                }
+            }
+        });
+
+        handle.await.unwrap_or_else(|err| {
+            tracing::error!(%err, "start_run task failed");
+            Err(ApiError::Internal)
+        })
+    }
+
+    async fn cancel_run(&self, plugin: &str, run_id: &RunId) -> Result<RunStatus, ApiError> {
+        let store = Arc::clone(&self.store);
+        let scheduler = Arc::clone(&self.scheduler);
+        let plugin = plugin.to_owned();
+        let run_id = run_id.clone();
+
+        // Spawn so a dropped caller still notifies the scheduler after commit.
+        let handle = tokio::spawn(async move {
+            match store.request_cancel(&plugin, &run_id).await {
+                Ok(CancelRun::NotFound) => Err(ApiError::NotFound),
+                Ok(CancelRun::AlreadyFinished(status)) => Ok(status),
+                Ok(CancelRun::Cancelled) => {
+                    scheduler.cancel(&run_id);
+                    Ok(RunStatus::Cancelled)
+                }
+                Ok(CancelRun::Cancelling) => {
+                    scheduler.cancel(&run_id);
+                    Ok(RunStatus::Cancelling)
+                }
+                Err(err) => {
+                    tracing::error!(%err, run_id = %run_id, "store error in cancel_run");
+                    Err(ApiError::Internal)
+                }
+            }
+        });
+
+        handle.await.unwrap_or_else(|err| {
+            tracing::error!(%err, "cancel_run task failed");
+            Err(ApiError::Internal)
+        })
+    }
+
+    async fn get_run(&self, plugin: &str, run_id: &RunId) -> Result<RunView, ApiError> {
+        match self.store.get_run(plugin, run_id).await {
+            Ok(Some(view)) => Ok(view),
+            Ok(None) => Err(ApiError::NotFound),
+            Err(err) => {
+                tracing::error!(%err, run_id = %run_id, "store error in get_run");
+                Err(ApiError::Internal)
+            }
+        }
+    }
+
+    async fn reset_session(&self, session: &SessionKey) -> Result<(), ApiError> {
+        match self.store.reset_session(session).await {
+            Ok(ResetSession::Done) => Ok(()),
+            Ok(ResetSession::Busy) => Err(ApiError::Busy),
+            Ok(ResetSession::NotFound) => Err(ApiError::NotFound),
+            Err(err) => {
+                tracing::error!(%err, session = %session, "store error in reset_session");
+                Err(ApiError::Internal)
+            }
+        }
+    }
+
+    async fn resolve_hook(
+        &self,
+        plugin: &str,
+        hook_id: &HookId,
+        decision: HookDecision,
+        by: Option<String>,
+    ) -> Result<(), ApiError> {
+        let store = Arc::clone(&self.store);
+        let scheduler = Arc::clone(&self.scheduler);
+        let plugin = plugin.to_owned();
+        let hook_id = hook_id.clone();
+
+        // Spawn so a dropped caller still submits a resuming run after commit.
+        let handle = tokio::spawn(async move {
+            match store
+                .resolve_hook(&plugin, &hook_id, &decision, by.as_deref(), Utc::now())
+                .await
+            {
+                Ok(ResolveHook::NotFound) => Err(ApiError::NotFound),
+                Ok(ResolveHook::AlreadyResolved) => Err(ApiError::AlreadyResolved),
+                Ok(ResolveHook::Recorded) => Ok(()),
+                Ok(ResolveHook::Resuming(run_id)) => {
+                    submit_run_by_id(&store, &scheduler, &run_id, None).await;
+                    Ok(())
+                }
+                Err(err) => {
+                    tracing::error!(%err, hook_id = %hook_id, "store error in resolve_hook");
+                    Err(ApiError::Internal)
+                }
+            }
+        });
+
+        handle.await.unwrap_or_else(|err| {
+            tracing::error!(%err, "resolve_hook task failed");
+            Err(ApiError::Internal)
+        })
+    }
+}
+
+fn resolve_tool_for_started(
+    agent: &AgentSettings,
+    specs: &[ToolSpec],
+    wire_name: &str,
+) -> Option<QualifiedTool> {
+    if let Some(spec) = specs.iter().find(|s| s.wire_name == wire_name) {
+        return Some(spec.tool.clone());
+    }
+    find_configured_tool(agent, wire_name).map(|(qt, _)| qt.clone())
+}
+
+fn backoff_for(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(8);
+    DB_BACKOFF_BASE
+        .saturating_mul(1u32 << shift)
+        .min(DB_BACKOFF_MAX)
+}
+
+async fn submit_run_by_id(
+    store: &Arc<dyn Store>,
+    scheduler: &Arc<dyn Scheduler>,
+    run_id: &RunId,
+    cancel: Option<&CancellationToken>,
+) {
+    for attempt in 1..=MAX_CONSECUTIVE_DB_FAILURES {
+        match store.load_run(run_id).await {
+            Ok(state) => {
+                if !state.run.status.is_terminal() {
+                    scheduler.submit(state.run);
+                }
+                return;
+            }
+            Err(StoreError::NotFound) => return,
+            Err(err) => {
+                tracing::warn!(%err, run_id = %run_id, attempt, "failed to load resuming run for submission");
+                let delay = backoff_for(attempt);
+                if let Some(token) = cancel {
+                    tokio::select! {
+                        _ = token.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+}
