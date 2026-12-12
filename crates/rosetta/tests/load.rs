@@ -771,6 +771,7 @@ agents:
 #[tokio::test]
 async fn fifty_runs_sigkill_and_restart_all_finish_with_unsafe_tools_at_most_once() {
     const NUM_RUNS: usize = 50;
+    const TOOL_LIMIT: usize = 6;
 
     let tool_gate = Gate::new();
     let mcp = FakeMcp::start().await;
@@ -828,7 +829,7 @@ limits:
     max: 100
   tools:
     demo:
-      concurrency: 6
+      concurrency: {TOOL_LIMIT}
 
 agents:
   assistant:
@@ -866,12 +867,14 @@ agents:
     timeout(DEFAULT_TIMEOUT, tool_gate.reached())
         .await
         .expect("unsafe_op gate should be reached");
-    wait_until(
-        DEFAULT_TIMEOUT,
-        "at least 4 unsafe_op calls in flight",
-        || async { (mcp.calls_of("unsafe_op").len() >= 4).then_some(()) },
-    )
+    // Every run has asked the model, so all of them want the tool by now. The
+    // gate holds the calls: only the limit keeps the others out.
+    wait_until(DEFAULT_TIMEOUT, "all runs past the model", || async {
+        (llm.requests().len() == NUM_RUNS && mcp.calls_of("unsafe_op").len() >= TOOL_LIMIT)
+            .then_some(())
+    })
     .await;
+    assert_eq!(mcp.calls_of("unsafe_op").len(), TOOL_LIMIT);
 
     // SIGKILL core mid-flight!
     let status = core.sigkill().await;
