@@ -62,6 +62,8 @@ pub struct ModelSettings {
     pub model: String,
     /// Send `reasoning_content` back on later turns of the same run. Default false.
     pub echo_reasoning: bool,
+    /// Keep MCP tool-result images and send them to the model. Default false.
+    pub vision: bool,
     /// Longest silence between stream chunks. Default 120 s.
     pub idle_timeout: Duration,
     /// Deadline for one call including retries. Default 15 min.

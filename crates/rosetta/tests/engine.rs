@@ -61,6 +61,7 @@ fn default_settings() -> Settings {
             api_key: None,
             model: "test-model".to_owned(),
             echo_reasoning: false,
+            vision: false,
             idle_timeout: Duration::from_secs(10),
             total_timeout: Duration::from_secs(60),
             max_retries: 0,
@@ -302,6 +303,7 @@ impl FakeTools {
                     ToolResult {
                         outcome: ToolOutcome::Ok,
                         text: format!("ok:{}:{}", inv.tool, Value::Object(inv.arguments)),
+                        images: Vec::new(),
                     }
                 })
             })),
@@ -683,6 +685,7 @@ async fn several_turns_and_multiple_calls_run_in_order() {
                     ToolResult {
                         outcome: ToolOutcome::Ok,
                         text: format!("res:{n}"),
+                        images: Vec::new(),
                     }
                 }
             });
@@ -861,14 +864,17 @@ async fn all_tool_outcomes_validation_and_truncation() {
                 Some("ok_long") => ToolResult {
                     outcome: ToolOutcome::Ok,
                     text: "你好世界".repeat(40), // 480 bytes
+                    images: Vec::new(),
                 },
                 Some("err") => ToolResult {
                     outcome: ToolOutcome::Error,
                     text: "boom".to_owned(),
+                    images: Vec::new(),
                 },
                 Some("unk") => ToolResult {
                     outcome: ToolOutcome::Unknown,
                     text: "connection reset".to_owned(),
+                    images: Vec::new(),
                 },
                 other => panic!("unexpected tool call: {other:?}"),
             }
@@ -1269,6 +1275,16 @@ impl Store for FlakyExpiryStore {
     }
     async fn history(&self, run: &Run, limit: u32) -> StoreResult<Vec<PastRun>> {
         self.inner.history(run, limit).await
+    }
+    async fn load_run_images(
+        &self,
+        run_id: &RunId,
+        max_images: usize,
+        max_bytes: usize,
+    ) -> StoreResult<rosetta::types::RunImages> {
+        self.inner
+            .load_run_images(run_id, max_images, max_bytes)
+            .await
     }
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {
         self.inner.freeze_injections(run_id, injections).await
@@ -2296,11 +2312,13 @@ async fn cancel_in_tool_with_and_without_late_result() {
                             ToolResult {
                                 outcome: ToolOutcome::Ok,
                                 text: "late ok".to_owned(),
+                                images: Vec::new(),
                             }
                         } else {
                             ToolResult {
                                 outcome: ToolOutcome::Unknown,
                                 text: "cancel grace elapsed".to_owned(),
+                                images: Vec::new(),
                             }
                         }
                     }
@@ -2397,6 +2415,16 @@ impl Store for DelayedCreateRunStore {
     }
     async fn history(&self, run: &Run, limit: u32) -> StoreResult<Vec<PastRun>> {
         self.inner.history(run, limit).await
+    }
+    async fn load_run_images(
+        &self,
+        run_id: &RunId,
+        max_images: usize,
+        max_bytes: usize,
+    ) -> StoreResult<rosetta::types::RunImages> {
+        self.inner
+            .load_run_images(run_id, max_images, max_bytes)
+            .await
     }
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {
         self.inner.freeze_injections(run_id, injections).await
@@ -2755,6 +2783,16 @@ impl Store for FaultyDbStore {
     }
     async fn history(&self, run: &Run, limit: u32) -> StoreResult<Vec<PastRun>> {
         self.inner.history(run, limit).await
+    }
+    async fn load_run_images(
+        &self,
+        run_id: &RunId,
+        max_images: usize,
+        max_bytes: usize,
+    ) -> StoreResult<rosetta::types::RunImages> {
+        self.inner
+            .load_run_images(run_id, max_images, max_bytes)
+            .await
     }
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {
         self.inner.freeze_injections(run_id, injections).await
@@ -3262,6 +3300,19 @@ impl Store for CountingAbortStore {
         self.after_call().await;
         r
     }
+    async fn load_run_images(
+        &self,
+        run_id: &RunId,
+        max_images: usize,
+        max_bytes: usize,
+    ) -> StoreResult<rosetta::types::RunImages> {
+        let r = self
+            .inner
+            .load_run_images(run_id, max_images, max_bytes)
+            .await;
+        self.after_call().await;
+        r
+    }
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {
         let r = self.inner.freeze_injections(run_id, injections).await;
         self.after_call().await;
@@ -3539,12 +3590,14 @@ async fn run_interruption_iteration(abort_after: usize) -> (usize, bool) {
                     ToolResult {
                         outcome: ToolOutcome::Ok,
                         text: "wrote".to_owned(),
+                        images: Vec::new(),
                     }
                 } else {
                     safe_count.fetch_add(1, Ordering::SeqCst);
                     ToolResult {
                         outcome: ToolOutcome::Ok,
                         text: "read".to_owned(),
+                        images: Vec::new(),
                     }
                 }
             }

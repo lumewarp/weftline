@@ -291,11 +291,58 @@ pub enum ToolCallStatus {
     Done,
 }
 
+/// Largest decoded single image accepted from an MCP tool (5 MiB).
+pub const MAX_TOOL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum number of images attached to one LLM request (and one tool result).
+pub const MAX_REQUEST_IMAGES: usize = 10;
+/// Maximum total decoded bytes of images attached to one LLM request (and one tool result).
+pub const MAX_REQUEST_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+
+/// A validated image returned by an MCP tool.
+///
+/// `Debug` omits the bytes so image data never leaks into logs or errors.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolImage {
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+impl fmt::Debug for ToolImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolImage")
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.data.len())
+            .finish()
+    }
+}
+
+/// Images selected for the next LLM request of a run, grouped by call id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunImages {
+    pub by_call: BTreeMap<CallId, Vec<ToolImage>>,
+    /// Number of older images in this run omitted due to per-request limits.
+    pub omitted: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResult {
     pub outcome: ToolOutcome,
     /// Text given to the model.
     pub text: String,
+    /// Validated images returned by the tool. Never serialized into events or
+    /// loaded by `load_run` / `history`.
+    #[serde(skip)]
+    pub images: Vec<ToolImage>,
+}
+
+impl ToolResult {
+    pub fn text(outcome: ToolOutcome, text: impl Into<String>) -> Self {
+        Self {
+            outcome,
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +377,11 @@ pub struct ChatRequest {
 pub enum ChatMessage {
     System(String),
     User(String),
+    /// A user message with text followed by inline images (tool-result images).
+    UserImages {
+        text: String,
+        images: Vec<ToolImage>,
+    },
     Assistant {
         text: Option<String>,
         reasoning: Option<String>,

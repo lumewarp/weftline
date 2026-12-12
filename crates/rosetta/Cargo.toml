@@ -12,6 +12,7 @@ test-hooks = ["dep:libc"]
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 eventsource-stream.workspace = true
 futures-util.workspace = true

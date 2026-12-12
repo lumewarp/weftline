@@ -198,6 +198,7 @@ fn test_settings(db_path: std::path::PathBuf, max_message_bytes: usize) -> Setti
             api_key: None,
             model: "test-model".into(),
             echo_reasoning: false,
+            vision: false,
             idle_timeout: Duration::from_secs(30),
             total_timeout: Duration::from_secs(60),
             max_retries: 0,

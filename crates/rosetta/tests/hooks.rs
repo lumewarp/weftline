@@ -1778,6 +1778,19 @@ impl Store for AbortingStore {
         self.tick().await;
         r
     }
+    async fn load_run_images(
+        &self,
+        run_id: &RunId,
+        max_images: usize,
+        max_bytes: usize,
+    ) -> StoreResult<rosetta::types::RunImages> {
+        let r = self
+            .inner
+            .load_run_images(run_id, max_images, max_bytes)
+            .await;
+        self.tick().await;
+        r
+    }
     async fn load_run(&self, run_id: &RunId) -> StoreResult<RunState> {
         let r = self.inner.load_run(run_id).await;
         self.tick().await;

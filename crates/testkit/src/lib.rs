@@ -17,7 +17,10 @@ mod wait;
 
 pub use gate::Gate;
 pub use llm::{
-    ChatMessage, ChatRequest, FakeLlm, ModelToolCall, Reply, Script, ToolCall, ToolResult, ToolSpec,
+    ChatMessage, ChatRequest, FakeLlm, ImagePart, ModelToolCall, Reply, Script, ToolCall,
+    ToolResult, ToolSpec,
 };
-pub use mcp::{Execution, ExecutionOutcome, FakeMcp, ToolArguments, ToolBuilder, ToolHandler};
+pub use mcp::{
+    Execution, ExecutionOutcome, FakeMcp, ToolArguments, ToolBuilder, ToolContent, ToolHandler,
+};
 pub use wait::wait_until;

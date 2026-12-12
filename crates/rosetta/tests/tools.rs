@@ -495,6 +495,7 @@ async fn bind_all_forms_overwrite_omit_and_meta() {
                 call_id: CallId("call_xyz".to_owned()),
                 arguments: model_args,
                 bound,
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -721,6 +722,7 @@ async fn allowlist_missing_tool_and_wire_name_validation() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -760,6 +762,7 @@ async fn is_error_rpc_error_and_result_formatting() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -776,6 +779,7 @@ async fn is_error_rpc_error_and_result_formatting() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -792,6 +796,7 @@ async fn is_error_rpc_error_and_result_formatting() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -808,6 +813,7 @@ async fn is_error_rpc_error_and_result_formatting() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -845,6 +851,7 @@ async fn timeout_gives_unknown_and_server_sees_cancellation() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -893,6 +900,7 @@ async fn server_killed_during_call_gives_unknown() {
                     call_id: CallId::generate(),
                     arguments: JsonObject::new(),
                     bound: JsonObject::new(),
+                    accept_images: false,
                 },
                 &CancellationToken::new(),
             )
@@ -956,6 +964,7 @@ async fn server_down_gives_error_and_does_not_affect_other_server() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -974,6 +983,7 @@ async fn server_down_gives_error_and_does_not_affect_other_server() {
                 call_id: CallId::generate(),
                 arguments: args,
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -1012,6 +1022,7 @@ async fn server_restarted_between_calls_works_without_rebuilding() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::from_iter([("msg".to_owned(), json!("first"))]),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -1041,6 +1052,7 @@ async fn server_restarted_between_calls_works_without_rebuilding() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::from_iter([("msg".to_owned(), json!("second"))]),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -1097,6 +1109,7 @@ async fn cancel_with_and_without_result_inside_grace() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &c1,
         )
@@ -1147,6 +1160,7 @@ async fn cancel_with_and_without_result_inside_grace() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::new(),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &c2,
         )
@@ -1206,6 +1220,7 @@ async fn twenty_concurrent_calls() {
                             json!(format!("m-{i}")),
                         )]),
                         bound: JsonObject::new(),
+                        accept_images: false,
                     },
                     &CancellationToken::new(),
                 )
@@ -1322,6 +1337,7 @@ async fn bearer_token_authentication_is_sent() {
                 call_id: CallId::generate(),
                 arguments: JsonObject::from_iter([("msg".to_owned(), json!("authed"))]),
                 bound: JsonObject::new(),
+                accept_images: false,
             },
             &CancellationToken::new(),
         )
@@ -1374,6 +1390,7 @@ fn echo_call() -> ToolInvocation {
         call_id: CallId::generate(),
         arguments: JsonObject::new(),
         bound: JsonObject::new(),
+        accept_images: false,
     }
 }
 
@@ -1434,4 +1451,127 @@ async fn cancel_while_connecting_returns_at_once() {
     .await
     .expect("cancel must not wait for the connect timeout");
     assert_eq!(result.outcome, ToolOutcome::Cancelled);
+}
+
+#[tokio::test]
+async fn image_validation_limits_and_vision_flag() {
+    use base64::Engine as _;
+    use rosetta::types::{MAX_REQUEST_IMAGES, MAX_TOOL_IMAGE_BYTES};
+    use testkit::{FakeMcp, ToolContent};
+
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let valid_png = b"\x89PNG\r\n\x1a\nfake-png-body".to_vec();
+    let valid_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    let valid_webp = b"RIFF\x04\x00\x00\x00WEBPbody".to_vec();
+    let mut oversized_png = b"\x89PNG\r\n\x1a\n".to_vec();
+    oversized_png.resize(MAX_TOOL_IMAGE_BYTES + 1, 0xAB);
+
+    let mcp = FakeMcp::start().await;
+    let empty_schema = json!({ "type": "object", "properties": {} });
+
+    mcp.tool("valid", empty_schema.clone())
+        .blocks(vec![
+            ToolContent::text("caption"),
+            ToolContent::image(b64(&valid_png), "image/png"),
+            ToolContent::image(b64(&valid_jpeg), "IMAGE/JPEG"),
+            ToolContent::image(b64(&valid_webp), "image/webp"),
+        ])
+        .register();
+
+    mcp.tool("bad", empty_schema.clone())
+        .blocks(vec![
+            ToolContent::image("!!!not-base64!!!", "image/png"),
+            ToolContent::image(b64(&valid_jpeg), "image/png"),
+            ToolContent::image(b64(b"GIF89a123456"), "image/gif"),
+            ToolContent::image(b64(&oversized_png), "image/png"),
+            ToolContent::image("", "image/png"),
+        ])
+        .register();
+
+    let many_blocks: Vec<ToolContent> = (0..=MAX_REQUEST_IMAGES)
+        .map(|i| {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.push(i as u8);
+            ToolContent::image(b64(&png), "image/png")
+        })
+        .collect();
+    mcp.tool("many", empty_schema)
+        .blocks(many_blocks)
+        .register();
+
+    let provider = McpTools::new(
+        &BTreeMap::from([(
+            "s1".to_owned(),
+            server_cfg(mcp.url().to_owned(), Duration::from_secs(10)),
+        )]),
+        &BTreeMap::from([(
+            "bot".to_owned(),
+            agent_cfg(BTreeMap::from([
+                (qt("s1", "valid"), tool_cfg(BTreeMap::new(), None)),
+                (qt("s1", "bad"), tool_cfg(BTreeMap::new(), None)),
+                (qt("s1", "many"), tool_cfg(BTreeMap::new(), None)),
+            ])),
+        )]),
+        Duration::from_secs(2),
+    );
+
+    let make_inv = |tool: &str, accept_images: bool| ToolInvocation {
+        agent: "bot".to_owned(),
+        tool: qt("s1", tool),
+        run_id: RunId::generate(),
+        call_id: CallId::generate(),
+        arguments: JsonObject::new(),
+        bound: JsonObject::new(),
+        accept_images,
+    };
+
+    // 1. accept_images = false keeps the exact legacy marker and stores nothing.
+    let res_off = provider
+        .call(make_inv("valid", false), &CancellationToken::new())
+        .await;
+    assert_eq!(res_off.outcome, ToolOutcome::Ok);
+    assert!(res_off.images.is_empty());
+    assert_eq!(
+        res_off.text,
+        "caption\n[image image/png omitted]\n[image IMAGE/JPEG omitted]\n[image image/webp omitted]"
+    );
+
+    // 2. accept_images = true accepts PNG, JPEG (normalized lowercase), WebP.
+    let res_on = provider
+        .call(make_inv("valid", true), &CancellationToken::new())
+        .await;
+    assert_eq!(res_on.outcome, ToolOutcome::Ok);
+    assert_eq!(
+        res_on.text,
+        "caption\n[image image/png]\n[image image/jpeg]\n[image image/webp]"
+    );
+    assert_eq!(res_on.images.len(), 3);
+    assert_eq!(res_on.images[0].mime_type, "image/png");
+    assert_eq!(res_on.images[0].data, valid_png);
+    assert_eq!(res_on.images[1].mime_type, "image/jpeg");
+    assert_eq!(res_on.images[1].data, valid_jpeg);
+    assert_eq!(res_on.images[2].mime_type, "image/webp");
+    assert_eq!(res_on.images[2].data, valid_webp);
+
+    // 3. Malformed / unsupported / oversized / empty images never fail the call.
+    let res_bad = provider
+        .call(make_inv("bad", true), &CancellationToken::new())
+        .await;
+    assert_eq!(res_bad.outcome, ToolOutcome::Ok);
+    assert!(res_bad.images.is_empty());
+    let lines: Vec<&str> = res_bad.text.lines().collect();
+    assert_eq!(lines.len(), 5, "got: {}", res_bad.text);
+    assert!(lines[0].contains("invalid base64"), "{}", lines[0]);
+    assert!(lines[1].contains("signature"), "{}", lines[1]);
+    assert!(lines[2].contains("unsupported"), "{}", lines[2]);
+    assert!(lines[3].contains("5 MiB"), "{}", lines[3]);
+    assert!(lines[4].contains("empty"), "{}", lines[4]);
+
+    // 4. Single result is also capped at MAX_REQUEST_IMAGES.
+    let res_many = provider
+        .call(make_inv("many", true), &CancellationToken::new())
+        .await;
+    assert_eq!(res_many.outcome, ToolOutcome::Ok);
+    assert_eq!(res_many.images.len(), MAX_REQUEST_IMAGES);
+    assert!(res_many.text.contains("image count limit reached"));
 }

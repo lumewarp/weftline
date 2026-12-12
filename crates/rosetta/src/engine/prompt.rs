@@ -2,8 +2,8 @@
 
 use crate::tools::is_valid_wire_name;
 use crate::types::{
-    ChatMessage, Injections, InputPart, JsonObject, ModelToolCall, PastRun, RunState, ToolOutcome,
-    ToolResult, Turn,
+    ChatMessage, Injections, InputPart, JsonObject, ModelToolCall, PastRun, RunImages, RunState,
+    ToolImage, ToolOutcome, ToolResult, Turn,
 };
 
 const UNKNOWN_WARNING: &str = "Outcome unknown: the tool may already have taken effect. Check the current state before trying again.";
@@ -14,6 +14,7 @@ pub(crate) fn build_messages(
     agent_prompt: &str,
     state: &RunState,
     history: &[PastRun],
+    run_images: &RunImages,
 ) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
 
@@ -21,10 +22,11 @@ pub(crate) fn build_messages(
         messages.push(ChatMessage::System(system));
     }
 
+    let mut omission_noted = false;
     for past in history {
         push_user_message(&mut messages, format_input(&past.input));
         for turn in &past.turns {
-            push_turn(&mut messages, turn, false);
+            push_turn(&mut messages, turn, false, None, &mut omission_noted);
         }
     }
 
@@ -33,7 +35,13 @@ pub(crate) fn build_messages(
         format_current_input(&state.run.input, state.injections.as_ref()),
     );
     for turn in &state.turns {
-        push_turn(&mut messages, turn, true);
+        push_turn(
+            &mut messages,
+            turn,
+            true,
+            Some(run_images),
+            &mut omission_noted,
+        );
     }
 
     messages
@@ -116,7 +124,13 @@ fn push_user_message(messages: &mut Vec<ChatMessage>, text: String) {
     }
 }
 
-fn push_turn(messages: &mut Vec<ChatMessage>, turn: &Turn, include_reasoning: bool) {
+fn push_turn(
+    messages: &mut Vec<ChatMessage>,
+    turn: &Turn,
+    include_reasoning: bool,
+    run_images: Option<&RunImages>,
+    omission_noted: &mut bool,
+) {
     let text = turn.text.as_ref().filter(|t| !t.is_empty()).cloned();
     let calls: Vec<ModelToolCall> = turn
         .calls
@@ -164,6 +178,43 @@ fn push_turn(messages: &mut Vec<ChatMessage>, turn: &Turn, include_reasoning: bo
             call_id: call.id.0.clone(),
             text: result_text,
         });
+    }
+
+    if let Some(run_images) = run_images {
+        let mut labels: Vec<String> = Vec::new();
+        let mut images: Vec<ToolImage> = Vec::new();
+        for call in &turn.calls {
+            if let Some(call_images) = run_images.by_call.get(&call.id) {
+                for image in call_images {
+                    labels.push(format!(
+                        "{}. {} ({})",
+                        images.len() + 1,
+                        call.id,
+                        image.mime_type
+                    ));
+                    images.push(image.clone());
+                }
+            }
+        }
+        if !images.is_empty() {
+            let mut text = format!(
+                "Images returned by tool calls above: {}.",
+                labels.join(", ")
+            );
+            if run_images.omitted > 0 && !*omission_noted {
+                *omission_noted = true;
+                let (noun, verb) = if run_images.omitted == 1 {
+                    ("image", "is")
+                } else {
+                    ("images", "are")
+                };
+                text.push_str(&format!(
+                    "\nNote: {} older {noun} from this run {verb} no longer attached due to request limits.",
+                    run_images.omitted
+                ));
+            }
+            messages.push(ChatMessage::UserImages { text, images });
+        }
     }
 }
 
@@ -244,7 +295,7 @@ mod tests {
     #[test]
     fn empty_prompt_and_no_instructions_omits_system_message() {
         let state = make_state("hello", None, Vec::new());
-        let msgs = build_messages("", &state, &[]);
+        let msgs = build_messages("", &state, &[], &RunImages::default());
         assert_eq!(msgs, vec![ChatMessage::User("hello".to_owned())]);
     }
 
@@ -267,7 +318,7 @@ mod tests {
             }],
         };
         let state = make_state("recommend a song", Some(inj), Vec::new());
-        let msgs = build_messages("Base prompt.", &state, &[]);
+        let msgs = build_messages("Base prompt.", &state, &[], &RunImages::default());
         assert_eq!(msgs.len(), 2);
         assert_eq!(
             msgs[0],
@@ -316,14 +367,11 @@ mod tests {
                 frozen_arguments: None,
                 frozen_bound: None,
                 replay_safe: false,
-                result: Some(ToolResult {
-                    outcome: ToolOutcome::Ok,
-                    text: "found 3".to_owned(),
-                }),
+                result: Some(ToolResult::text(ToolOutcome::Ok, "found 3")),
             }],
         };
         let state = make_state("new q", None, vec![cur_turn]);
-        let msgs = build_messages("sys", &state, &[past]);
+        let msgs = build_messages("sys", &state, &[past], &RunImages::default());
         assert_eq!(
             msgs,
             vec![
@@ -373,7 +421,12 @@ mod tests {
             }],
         };
         let state = make_state("third", None, Vec::new());
-        let msgs = build_messages("", &state, &[past_no_turns, past_empty_turn]);
+        let msgs = build_messages(
+            "",
+            &state,
+            &[past_no_turns, past_empty_turn],
+            &RunImages::default(),
+        );
         assert_eq!(
             msgs,
             vec![ChatMessage::User("first\n\nsecond\n\nthird".to_owned())]
@@ -382,13 +435,8 @@ mod tests {
 
     #[test]
     fn unknown_result_adds_warning_and_truncates_on_utf8_boundary() {
-        let prepared = prepare_tool_result(
-            ToolResult {
-                outcome: ToolOutcome::Unknown,
-                text: "timed out".to_owned(),
-            },
-            1024,
-        );
+        let prepared =
+            prepare_tool_result(ToolResult::text(ToolOutcome::Unknown, "timed out"), 1024);
         assert_eq!(prepared.outcome, ToolOutcome::Unknown);
         assert!(prepared.text.contains("may already have taken effect"));
         assert!(prepared.text.to_lowercase().contains("check"));

@@ -333,3 +333,33 @@ async fn dropped_request_marks_execution_cancelled() {
     assert!(call.finished_at.is_some());
     gate.open();
 }
+
+#[tokio::test]
+async fn blocks_tool_returns_text_and_image_content_blocks() {
+    use testkit::ToolContent;
+
+    let mcp = FakeMcp::start().await;
+    let expected = vec![
+        ToolContent::text("caption"),
+        ToolContent::image("iVBORw0KGgo=", "image/png"),
+    ];
+    mcp.tool("render", schema())
+        .blocks(expected.clone())
+        .register();
+
+    let result = call_tool(&mcp, "render", json!({ "text": "x" }), json!({})).await;
+    assert_eq!(result["result"]["isError"], false);
+    let content = result["result"]["content"]
+        .as_array()
+        .expect("content array");
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "caption");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    assert_eq!(content[1]["data"], "iVBORw0KGgo=");
+
+    let call = &mcp.calls_of("render")[0];
+    assert_eq!(call.outcome, Some(ExecutionOutcome::Ok("caption".into())));
+    assert_eq!(call.content, expected);
+}

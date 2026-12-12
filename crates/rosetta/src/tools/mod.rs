@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use futures_util::future::join_all;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotification,
@@ -22,7 +23,10 @@ use tracing::{error, warn};
 
 use crate::ports::{MissingContext, ToolInvocation, ToolProvider};
 use crate::settings::{AgentSettings, AgentToolSettings, Bind, ToolServerSettings};
-use crate::types::{JsonObject, QualifiedTool, Run, ToolOutcome, ToolResult, ToolSpec};
+use crate::types::{
+    JsonObject, MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, MAX_TOOL_IMAGE_BYTES, QualifiedTool,
+    Run, ToolImage, ToolOutcome, ToolResult, ToolSpec,
+};
 
 use self::client::ServerManager;
 pub(crate) use self::schema::is_valid_wire_name;
@@ -264,27 +268,24 @@ impl ToolProvider for McpTools {
             .get(&invocation.agent)
             .and_then(|tools| tools.get(&invocation.tool))
         else {
-            return ToolResult {
-                outcome: ToolOutcome::Error,
-                text: format!(
+            return ToolResult::text(
+                ToolOutcome::Error,
+                format!(
                     "tool `{}` is not allowed for agent `{}`",
                     invocation.tool, invocation.agent
                 ),
-            };
+            );
         };
 
         let Some(server) = self.servers.get(&invocation.tool.server) else {
-            return ToolResult {
-                outcome: ToolOutcome::Error,
-                text: format!("unknown tool server `{}`", invocation.tool.server),
-            };
+            return ToolResult::text(
+                ToolOutcome::Error,
+                format!("unknown tool server `{}`", invocation.tool.server),
+            );
         };
 
         if cancel.is_cancelled() {
-            return ToolResult {
-                outcome: ToolOutcome::Cancelled,
-                text: "tool call cancelled before sending".to_owned(),
-            };
+            return ToolResult::text(ToolOutcome::Cancelled, "tool call cancelled before sending");
         }
 
         // Security boundary: strip every bound key (including Omit) from model
@@ -319,22 +320,22 @@ impl ToolProvider for McpTools {
             let connected = tokio::select! {
                 connected = server.ensure_connected() => connected,
                 _ = cancel.cancelled() => {
-                    return ToolResult {
-                        outcome: ToolOutcome::Cancelled,
-                        text: "tool call cancelled before sending".to_owned(),
-                    };
+                    return ToolResult::text(
+                        ToolOutcome::Cancelled,
+                        "tool call cancelled before sending",
+                    );
                 }
             };
             let conn = match connected {
                 Ok(conn) => conn,
                 Err(_) => {
-                    return ToolResult {
-                        outcome: ToolOutcome::Error,
-                        text: format!(
+                    return ToolResult::text(
+                        ToolOutcome::Error,
+                        format!(
                             "failed to connect to tool server `{}`",
                             invocation.tool.server
                         ),
-                    };
+                    );
                 }
             };
 
@@ -389,11 +390,10 @@ impl ToolProvider for McpTools {
                                 ),
                             );
                             let _ = peer.send_notification(std_cancel.into()).await;
-                            return ToolResult {
-                                outcome: ToolOutcome::Unknown,
-                                text: "tool call cancelled; no result arrived within cancel grace"
-                                    .to_owned(),
-                            };
+                            return ToolResult::text(
+                                ToolOutcome::Unknown,
+                                "tool call cancelled; no result arrived within cancel grace",
+                            );
                         }
                     }
                 }
@@ -406,16 +406,15 @@ impl ToolProvider for McpTools {
                     } else {
                         ToolOutcome::Ok
                     };
+                    let (text, images) = format_call_result(&call_result, invocation.accept_images);
                     return ToolResult {
                         outcome,
-                        text: format_call_result(&call_result),
+                        text,
+                        images,
                     };
                 }
                 Ok(_) => {
-                    return ToolResult {
-                        outcome: ToolOutcome::Unknown,
-                        text: "unexpected MCP response type".to_owned(),
-                    };
+                    return ToolResult::text(ToolOutcome::Unknown, "unexpected MCP response type");
                 }
                 Err(err) => {
                     // HTTP 404 on the POST itself (with Mcp-Session-Id) means the
@@ -463,46 +462,41 @@ fn classify_service_error(
                     || mcp_err.message == SYNTH_STREAM_CLOSED_MSG)
             {
                 server.invalidate(generation);
-                return ToolResult {
-                    outcome: ToolOutcome::Unknown,
-                    text: mcp_err.message.to_string(),
-                };
+                return ToolResult::text(ToolOutcome::Unknown, mcp_err.message.to_string());
             }
-            ToolResult {
-                outcome: ToolOutcome::Error,
-                text: format!("MCP error {}: {}", mcp_err.code.0, mcp_err.message),
-            }
+            ToolResult::text(
+                ToolOutcome::Error,
+                format!("MCP error {}: {}", mcp_err.code.0, mcp_err.message),
+            )
         }
-        ServiceError::Timeout { timeout } => ToolResult {
-            outcome: ToolOutcome::Unknown,
-            text: format!("tool call timed out after {}ms", timeout.as_millis()),
-        },
+        ServiceError::Timeout { timeout } => ToolResult::text(
+            ToolOutcome::Unknown,
+            format!("tool call timed out after {}ms", timeout.as_millis()),
+        ),
         ServiceError::TransportSend(dyn_err) => {
             classify_transport_send(dyn_err.error.as_ref(), server, generation)
         }
         ServiceError::TransportClosed => {
             server.invalidate(generation);
-            ToolResult {
-                outcome: ToolOutcome::Unknown,
-                text: "transport closed before tool response arrived".to_owned(),
-            }
+            ToolResult::text(
+                ToolOutcome::Unknown,
+                "transport closed before tool response arrived",
+            )
         }
-        ServiceError::Cancelled { .. } => ToolResult {
-            outcome: ToolOutcome::Unknown,
-            text: "tool call cancelled".to_owned(),
-        },
-        ServiceError::UnexpectedResponse => ToolResult {
-            outcome: ToolOutcome::Unknown,
-            text: "unexpected MCP response".to_owned(),
-        },
-        ServiceError::ResponseTooLarge { max_line_length } => ToolResult {
-            outcome: ToolOutcome::Unknown,
-            text: format!("tool response exceeded maximum line length ({max_line_length} bytes)"),
-        },
-        _ => ToolResult {
-            outcome: ToolOutcome::Unknown,
-            text: "tool call failed with an unknown transport or protocol error".to_owned(),
-        },
+        ServiceError::Cancelled { .. } => {
+            ToolResult::text(ToolOutcome::Unknown, "tool call cancelled")
+        }
+        ServiceError::UnexpectedResponse => {
+            ToolResult::text(ToolOutcome::Unknown, "unexpected MCP response")
+        }
+        ServiceError::ResponseTooLarge { max_line_length } => ToolResult::text(
+            ToolOutcome::Unknown,
+            format!("tool response exceeded maximum line length ({max_line_length} bytes)"),
+        ),
+        _ => ToolResult::text(
+            ToolOutcome::Unknown,
+            "tool call failed with an unknown transport or protocol error",
+        ),
     }
 }
 
@@ -518,76 +512,120 @@ fn classify_transport_send(
                 StreamableHttpError::Client(req_err) => {
                     server.invalidate(generation);
                     if req_err.is_connect() || req_err.is_builder() {
-                        return ToolResult {
-                            outcome: ToolOutcome::Error,
-                            text: format!("failed to connect to tool server `{}`", server.name),
-                        };
+                        return ToolResult::text(
+                            ToolOutcome::Error,
+                            format!("failed to connect to tool server `{}`", server.name),
+                        );
                     }
-                    return ToolResult {
-                        outcome: ToolOutcome::Unknown,
-                        text: "HTTP transport error after sending tool request".to_owned(),
-                    };
+                    return ToolResult::text(
+                        ToolOutcome::Unknown,
+                        "HTTP transport error after sending tool request",
+                    );
                 }
                 StreamableHttpError::ReservedHeaderConflict(_) => {
-                    return ToolResult {
-                        outcome: ToolOutcome::Error,
-                        text: "invalid MCP transport header configuration".to_owned(),
-                    };
+                    return ToolResult::text(
+                        ToolOutcome::Error,
+                        "invalid MCP transport header configuration",
+                    );
                 }
                 StreamableHttpError::SessionRecoveryTimeout => {
                     server.invalidate(generation);
-                    return ToolResult {
-                        outcome: ToolOutcome::Unknown,
-                        text: "session recovery timed out while tool call was in flight".to_owned(),
-                    };
+                    return ToolResult::text(
+                        ToolOutcome::Unknown,
+                        "session recovery timed out while tool call was in flight",
+                    );
                 }
                 StreamableHttpError::SessionExpired => {
                     server.invalidate(generation);
-                    return ToolResult {
-                        outcome: ToolOutcome::Unknown,
-                        text: "MCP session expired".to_owned(),
-                    };
+                    return ToolResult::text(ToolOutcome::Unknown, "MCP session expired");
                 }
                 StreamableHttpError::HttpStatus(status_err) => {
-                    return ToolResult {
-                        outcome: ToolOutcome::Unknown,
-                        text: format!("MCP server returned HTTP {}", status_err.status),
-                    };
+                    return ToolResult::text(
+                        ToolOutcome::Unknown,
+                        format!("MCP server returned HTTP {}", status_err.status),
+                    );
                 }
                 _ => {
                     server.invalidate(generation);
-                    return ToolResult {
-                        outcome: ToolOutcome::Unknown,
-                        text: "MCP transport error".to_owned(),
-                    };
+                    return ToolResult::text(ToolOutcome::Unknown, "MCP transport error");
                 }
             }
         }
         if let Some(req_err) = e.downcast_ref::<reqwest::Error>() {
             server.invalidate(generation);
             if req_err.is_connect() || req_err.is_builder() {
-                return ToolResult {
-                    outcome: ToolOutcome::Error,
-                    text: format!("failed to connect to tool server `{}`", server.name),
-                };
+                return ToolResult::text(
+                    ToolOutcome::Error,
+                    format!("failed to connect to tool server `{}`", server.name),
+                );
             }
-            return ToolResult {
-                outcome: ToolOutcome::Unknown,
-                text: "HTTP transport error after sending tool request".to_owned(),
-            };
+            return ToolResult::text(
+                ToolOutcome::Unknown,
+                "HTTP transport error after sending tool request",
+            );
         }
         current = e.source();
     }
 
     server.invalidate(generation);
-    ToolResult {
-        outcome: ToolOutcome::Unknown,
-        text: "transport send error".to_owned(),
+    ToolResult::text(ToolOutcome::Unknown, "transport send error")
+}
+
+/// Validates and decodes an MCP image content block.
+///
+/// Accepts PNG, JPEG, and WebP up to [`MAX_TOOL_IMAGE_BYTES`] decoded bytes,
+/// verifying that the decoded header matches the declared MIME type.
+fn decode_tool_image(mime_type: &str, data_base64: &str) -> Result<ToolImage, &'static str> {
+    let canonical_mime = match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        _ => return Err("unsupported image type"),
+    };
+
+    if data_base64.is_empty() {
+        return Err("empty image");
+    }
+
+    // Reject oversized base64 before allocating the decoded buffer.
+    const MAX_BASE64_BYTES: usize = MAX_TOOL_IMAGE_BYTES.div_ceil(3) * 4;
+    if data_base64.len() > MAX_BASE64_BYTES {
+        return Err("exceeds 5 MiB limit");
+    }
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64)
+        .map_err(|_| "invalid base64")?;
+
+    if bytes.is_empty() {
+        return Err("empty image");
+    }
+    if bytes.len() > MAX_TOOL_IMAGE_BYTES {
+        return Err("exceeds 5 MiB limit");
+    }
+    if !matches_image_signature(canonical_mime, &bytes) {
+        return Err("file signature does not match mime type");
+    }
+
+    Ok(ToolImage {
+        mime_type: canonical_mime.to_owned(),
+        data: bytes,
+    })
+}
+
+fn matches_image_signature(canonical_mime: &str, bytes: &[u8]) -> bool {
+    match canonical_mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
     }
 }
 
-fn format_call_result(result: &CallToolResult) -> String {
+fn format_call_result(result: &CallToolResult, accept_images: bool) -> (String, Vec<ToolImage>) {
     let mut parts = Vec::new();
+    let mut images = Vec::new();
+    let mut total_image_bytes: usize = 0;
     let mut has_text = false;
 
     for block in &result.content {
@@ -597,7 +635,34 @@ fn format_call_result(result: &CallToolResult) -> String {
                 parts.push(text.text.clone());
             }
             ContentBlock::Image(image) => {
-                parts.push(format!("[image {} omitted]", image.mime_type));
+                if !accept_images {
+                    parts.push(format!("[image {} omitted]", image.mime_type));
+                    continue;
+                }
+                match decode_tool_image(&image.mime_type, &image.data) {
+                    Ok(decoded) => {
+                        if images.len() >= MAX_REQUEST_IMAGES {
+                            parts.push(format!(
+                                "[image {} omitted: image count limit reached]",
+                                decoded.mime_type
+                            ));
+                        } else if total_image_bytes.saturating_add(decoded.data.len())
+                            > MAX_REQUEST_IMAGE_BYTES
+                        {
+                            parts.push(format!(
+                                "[image {} omitted: total image size limit exceeded]",
+                                decoded.mime_type
+                            ));
+                        } else {
+                            total_image_bytes += decoded.data.len();
+                            parts.push(format!("[image {}]", decoded.mime_type));
+                            images.push(decoded);
+                        }
+                    }
+                    Err(reason) => {
+                        parts.push(format!("[image {} omitted: {reason}]", image.mime_type));
+                    }
+                }
             }
             ContentBlock::Audio(audio) => {
                 parts.push(format!("[audio {} omitted]", audio.mime_type));
@@ -635,5 +700,5 @@ fn format_call_result(result: &CallToolResult) -> String {
         parts.push(serialized);
     }
 
-    parts.join("\n")
+    (parts.join("\n"), images)
 }

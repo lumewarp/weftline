@@ -137,6 +137,15 @@ pub trait Store: Send + Sync {
     /// and after the last reset, oldest first.
     async fn history(&self, run: &Run, limit: u32) -> StoreResult<Vec<PastRun>>;
 
+    /// Loads the newest images for `run_id` within `max_images` and `max_bytes`,
+    /// without reading older images' bytes into memory.
+    async fn load_run_images(
+        &self,
+        run_id: &RunId,
+        max_images: usize,
+        max_bytes: usize,
+    ) -> StoreResult<RunImages>;
+
     /// Transaction 2a. `running`. Keeps the first value if called twice.
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()>;
 
@@ -305,6 +314,8 @@ pub struct ToolInvocation {
     pub arguments: JsonObject,
     /// Filled in last and wins over `arguments`.
     pub bound: JsonObject,
+    /// Whether the agent's model accepts tool-result images (`vision: true`).
+    pub accept_images: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

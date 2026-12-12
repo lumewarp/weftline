@@ -149,13 +149,15 @@ Session 屬於建立它的 plugin，這是 core 保證的界線，沒有設定�
 
 ### 歷史
 
-送給模型的歷史是同一個 session 最近 `history_runs` 個 run（預設 20），以整個 run 為單位。每個工具呼叫一定有對應的結果，包含被擋下、取消和不明的。單一工具結果有長度上限，超過會截斷並註明。
+送給模型的歷史是同一個 session 最近 `history_runs` 個 run（預設 20），以整個 run 為單位。每個工具呼叫一定有對應的結果，包含被擋下、取消和不明的。單一工具結果的文字有長度上限，超過會截斷並註明。
+
+模型設定了 `vision: true` 時，目前這個 run 裡工具回傳的圖片會附在該輪所有工具結果之後的一則 `user` 訊息送給模型（單次請求最多 10 張、合計 12 MiB，超過時保留最新的並註明）。先前 run 的圖片不會再載入或重送，只保留文字標記。
 
 模型回報內容太長時，core 會把歷史減半再試，直到完全不帶歷史。仍然太長才以 `context_too_long` 失敗，所以過長的歷史不會讓 session 從此無法使用。
 
-### 圖片與檔案（保留）
+### 使用者輸入圖片與檔案（保留）
 
-預計以 `POST /v1/blobs` 上傳再引用，ID 只有上傳的 plugin 能用。Core 不會依照 plugin 給的網址去下載，避免被利用來存取內網。
+使用者訊息夾帶圖片或檔案預計以 `POST /v1/blobs` 上傳再引用，ID 只有上傳的 plugin 能用。Core 不會依照 plugin 給的網址去下載，避免被利用來存取內網。工具透過 MCP 回傳的圖片不受此限，見第 7 節。
 
 ## 5. Subscribe
 
@@ -192,7 +194,7 @@ Core 以通知送出事件：
 
 看別人的 run 時，事件**不含** `metadata`、context、由 `bind` 填入的參數，以及 hook 補入的內容（例如 `SOUL.md`）。看得到的是輸出訊息、模型給工具的參數和執行結果。自己的 run 在 `tool.started` 看到的是實際執行的參數，含 hook 的修改。
 
-> **工具的執行結果會原樣給模型和觀察者。** 工具 server 收得到 `bind` 的值，如果它把值寫進結果，core 不會過濾。不要讓工具回傳不該公開的參數。
+> **工具的執行結果會原樣給模型和觀察者。** 工具 server 收得到 `bind` 的值，如果它把值寫進結果，core 不會過濾。不要讓工具回傳不該公開的參數。工具回傳的圖片內容**不會**放進事件，訂閱與觀察者只會看到文字標記（例如 `[image image/png]` 或 `[image … omitted]`）。
 
 ### 送達保證
 
@@ -226,7 +228,7 @@ Core 以通知送出事件：
 | `run.failed` | `code`、`message` |
 | `message.*` | `message_id`、`turn`、`text`（delta 只有新增的部分） |
 | `tool.started` | `call_id`、`turn`、`tool`、`arguments` |
-| `tool.completed` | `call_id`、`turn`、`tool`、`outcome`、`text` |
+| `tool.completed` | `call_id`、`turn`、`tool`、`outcome`、`text`（僅文字標記，不含圖片內容） |
 
 `run.failed` 的 `code`：`blocked_by_hook`、`max_turns`、`context_too_long`、`llm_error`、`internal`。終點事件之後，該 run 不會再有任何事件。
 
@@ -369,6 +371,8 @@ Server 自己宣稱的唯讀標記只供參考，以設定為準。
 逾時或傳輸中途斷線也一樣，因為 core 無法得知工具有沒有執行。只有確定連線沒有建立時，才會回報 `error`。Core 標成 `unknown` 時，工具可能**還在執行**，需要嚴格防止重疊的工具要自己用 `call_id` 判斷。
 
 **附帶識別資料。** 每次呼叫在 MCP `_meta` 帶上 `rosetta/run_id` 和 `rosetta/call_id`。重跑時 `call_id` 不變，工具可以用它去重。
+
+**工具回傳圖片。** 模型的 `vision` 預設為 `false`，此時圖片一律換成 `[image <mime> omitted]`，不保存也不送給模型。設為 `true` 時，core 接受 PNG、JPEG、WebP，驗證 base64 與檔頭相符且單張不超過 5 MiB（單一結果同樣受單次請求最多 10 張、合計 12 MiB 的上限約束），與工具結果在同一個資料庫交易寫入。格式不符、損壞或超限的圖片會留下附帶原因的文字標記，不會讓呼叫或 run 失敗。事件與 log 永遠不含圖片內容。
 
 ## 8. 並行與限制
 
@@ -560,7 +564,7 @@ Plugin 中途重啟時，會補收到 `message.completed`，`metadata` 裡有要
 - 即時語音、影像串流
 - 以 plugin 替換 agent loop、LLM provider 或資料庫。這些在 core 內以 Rust trait 擴充
 - 同時執行多個 core。v1 只有一個 core 寫入資料庫，k8s 上為單一 replica，更新時會短暫中斷並從紀錄接續
-- 標示「保留」的功能：`steer`、`model.before`、圖片與檔案
+- 標示「保留」的功能：`steer`、`model.before`、使用者輸入圖片、檔案與 `/v1/blobs`
 - 清除舊事件。v1 全部保留
 
 ## 14. 還沒決定

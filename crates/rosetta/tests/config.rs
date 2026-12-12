@@ -124,6 +124,7 @@ models:
     api_key: sk-secret-value
     model: gpt-4o-mini
     echo_reasoning: true
+    vision: true
     idle_timeout: 30s
     total_timeout: 2m
     max_retries: 0
@@ -218,6 +219,7 @@ limits:
     assert_eq!(model.api_key.as_ref().unwrap().expose(), "sk-secret-value");
     assert_eq!(model.model, "gpt-4o-mini");
     assert!(model.echo_reasoning);
+    assert!(model.vision);
     assert_eq!(model.idle_timeout, Duration::from_secs(30));
     assert_eq!(model.total_timeout, Duration::from_secs(120));
     assert_eq!(model.max_retries, 0);

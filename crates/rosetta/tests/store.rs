@@ -310,10 +310,7 @@ async fn full_agent_loop_lifecycle_events_and_stale_state() {
             .finish_tool(
                 &bogus_call,
                 "music.play",
-                &ToolResult {
-                    outcome: ToolOutcome::Ok,
-                    text: "ok".into()
-                }
+                &ToolResult::text(ToolOutcome::Ok, "ok"),
             )
             .await,
         Err(StoreError::NotFound)
@@ -450,10 +447,7 @@ async fn full_agent_loop_lifecycle_events_and_stale_state() {
     ));
 
     // Transaction 5: finish_tool on Started call1 and Pending call2 (e.g. blocked/invalid).
-    let res1 = ToolResult {
-        outcome: ToolOutcome::Ok,
-        text: "playing blue".into(),
-    };
+    let res1 = ToolResult::text(ToolOutcome::Ok, "playing blue");
     store.finish_tool(call1, "music.play", &res1).await.unwrap();
     // Finishing already-done call -> StaleState.
     assert!(matches!(
@@ -461,10 +455,7 @@ async fn full_agent_loop_lifecycle_events_and_stale_state() {
         Err(StoreError::StaleState(id)) if id == run.id
     ));
 
-    let res2 = ToolResult {
-        outcome: ToolOutcome::Error,
-        text: "unknown tool".into(),
-    };
+    let res2 = ToolResult::text(ToolOutcome::Error, "unknown tool");
     store.finish_tool(call2, "bad__tool", &res2).await.unwrap();
 
     // Turn 2: final reply with text and no tool calls.
@@ -1609,10 +1600,7 @@ async fn fail_run_and_finish_tool_while_cancelling_and_null_final_text() {
         .finish_tool(
             &t_canc.calls[0].id,
             "svc.a",
-            &ToolResult {
-                outcome: ToolOutcome::Ok,
-                text: "finished in grace".into(),
-            },
+            &ToolResult::text(ToolOutcome::Ok, "finished in grace"),
         )
         .await
         .unwrap();
@@ -1643,4 +1631,271 @@ async fn fail_run_and_finish_tool_while_cancelling_and_null_final_text() {
         .unwrap();
     assert_eq!(done_evs.events.len(), 1);
     assert_eq!(done_evs.events[0].data, json!({ "text": null }));
+}
+
+#[tokio::test]
+async fn tool_result_images_persist_enforce_limits_and_stay_out_of_load_run_and_events() {
+    use rosetta::types::ToolImage;
+
+    let (_dir, store) = open_temp_store().await;
+    let run = create_ok(&store, new_run("discord", "bot", Some("s-img"), "img-1")).await;
+    store.begin_run(&run.id).await.unwrap();
+    store.finish_before(&run.id).await.unwrap();
+
+    // Turn 1: two calls, 2 images + 1 image.
+    let t1 = store
+        .record_reply(
+            &run.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![
+                    ModelToolCall {
+                        id: "p1".into(),
+                        name: "svc__a".into(),
+                        arguments: "{}".into(),
+                    },
+                    ModelToolCall {
+                        id: "p2".into(),
+                        name: "svc__b".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let img_a1 = ToolImage {
+        mime_type: "image/png".into(),
+        data: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 1],
+    };
+    let img_a2 = ToolImage {
+        mime_type: "image/jpeg".into(),
+        data: vec![0xFF, 0xD8, 0xFF, 2, 2, 2],
+    };
+    let img_b1 = ToolImage {
+        mime_type: "image/webp".into(),
+        data: b"RIFFxxxxWEBP3333".to_vec(),
+    };
+
+    store
+        .finish_tool(
+            &t1.calls[0].id,
+            "svc.a",
+            &ToolResult {
+                outcome: ToolOutcome::Ok,
+                text: "[image image/png]\n[image image/jpeg]".into(),
+                images: vec![img_a1.clone(), img_a2.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .finish_tool(
+            &t1.calls[1].id,
+            "svc.b",
+            &ToolResult {
+                outcome: ToolOutcome::Ok,
+                text: "[image image/webp]".into(),
+                images: vec![img_b1.clone()],
+            },
+        )
+        .await
+        .unwrap();
+
+    // `load_run` never reads image bytes into memory.
+    let loaded = store.load_run(&run.id).await.unwrap();
+    assert!(
+        loaded.turns[0].calls[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .images
+            .is_empty()
+    );
+    assert!(
+        loaded.turns[0].calls[1]
+            .result
+            .as_ref()
+            .unwrap()
+            .images
+            .is_empty()
+    );
+
+    // `tool.completed` events never contain image bytes.
+    let evs = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: vec![],
+                agents: None,
+                types: Some(vec![EventType::ToolCompleted]),
+            },
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(evs.events.len(), 2);
+    for ev in &evs.events {
+        let obj = ev.data.as_object().unwrap();
+        assert!(!obj.contains_key("images"));
+        assert!(!obj.contains_key("data"));
+    }
+
+    // Loading all 3 images returns them in call & position order.
+    let all = store.load_run_images(&run.id, 10, 1024).await.unwrap();
+    assert_eq!(all.omitted, 0);
+    assert_eq!(
+        all.by_call[&t1.calls[0].id],
+        vec![img_a1.clone(), img_a2.clone()]
+    );
+    assert_eq!(all.by_call[&t1.calls[1].id], vec![img_b1.clone()]);
+
+    // Count limit keeps the newest 2 (img_a2 and img_b1) and reports 1 omitted.
+    let capped_count = store.load_run_images(&run.id, 2, 1024).await.unwrap();
+    assert_eq!(capped_count.omitted, 1);
+    assert_eq!(capped_count.by_call[&t1.calls[0].id], vec![img_a2.clone()]);
+    assert_eq!(capped_count.by_call[&t1.calls[1].id], vec![img_b1.clone()]);
+
+    // Byte limit keeps the newest suffix fitting in 22 bytes (img_b1=16 + img_a2=6 = 22).
+    let capped_bytes = store.load_run_images(&run.id, 10, 22).await.unwrap();
+    assert_eq!(capped_bytes.omitted, 1);
+    assert_eq!(capped_bytes.by_call[&t1.calls[0].id], vec![img_a2]);
+    assert_eq!(capped_bytes.by_call[&t1.calls[1].id], vec![img_b1]);
+}
+
+#[tokio::test]
+async fn old_database_with_0001_and_0002_upgrades_to_0003() {
+    use rosetta::types::ToolImage;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy.sqlite");
+    let old_migrations_dir = dir.path().join("old_migrations");
+    std::fs::create_dir_all(&old_migrations_dir).unwrap();
+
+    // Copy ONLY 0001 and 0002 into a temporary migrations folder to simulate an old version.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in ["0001_init.sql", "0002_frozen_call_settings.sql"] {
+        std::fs::copy(
+            manifest_dir.join("migrations").join(file),
+            old_migrations_dir.join(file),
+        )
+        .unwrap();
+    }
+
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    let migrator = sqlx::migrate::Migrator::new(old_migrations_dir)
+        .await
+        .unwrap();
+    migrator.run(&pool).await.unwrap();
+
+    // Seed data written by the old version (a completed run with a done tool call).
+    sqlx::query(
+        "INSERT INTO sessions (plugin, name, reset_after_seq) VALUES ('discord', 'old-s', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id, plugin, agent, session_name, request_id, fingerprint, \
+                           input_json, context_json, status, before_done, final_text) \
+         VALUES ('run_old', 'discord', 'bot', 'old-s', 'req_old', 'fp_old', \
+                 '[{\"type\":\"text\",\"text\":\"hi\"}]', '{}', 'completed', 1, 'hello')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO turns (run_id, turn_number, message_id, text) \
+         VALUES ('run_old', 1, 'msg_old', 'hello')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, run_id, turn_number, position, wire_name, raw_arguments, \
+                                 status, result_outcome, result_text) \
+         VALUES ('call_old', 'run_old', 1, 0, 'svc__op', '{}', 'done', 'ok', '[image image/png omitted]')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Opening with the new SqliteStore must apply 0003 cleanly and preserve existing data.
+    let store = SqliteStore::open(&db_path).await.unwrap();
+    let old_state = store.load_run(&RunId("run_old".into())).await.unwrap();
+    assert_eq!(old_state.turns.len(), 1);
+    assert_eq!(
+        old_state.turns[0].calls[0].result.as_ref().unwrap().text,
+        "[image image/png omitted]"
+    );
+    let old_images = store
+        .load_run_images(&RunId("run_old".into()), 10, 1024)
+        .await
+        .unwrap();
+    assert!(old_images.by_call.is_empty());
+
+    // New runs on the upgraded database can store and load images.
+    let new = create_ok(&store, new_run("discord", "bot", Some("old-s"), "req_new")).await;
+    store.begin_run(&new.id).await.unwrap();
+    store.finish_before(&new.id).await.unwrap();
+    let t = store
+        .record_reply(
+            &new.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![ModelToolCall {
+                    id: "p1".into(),
+                    name: "svc__op".into(),
+                    arguments: "{}".into(),
+                }],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    let png = ToolImage {
+        mime_type: "image/png".into(),
+        data: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 42],
+    };
+    store
+        .finish_tool(
+            &t.calls[0].id,
+            "svc.op",
+            &ToolResult {
+                outcome: ToolOutcome::Ok,
+                text: "[image image/png]".into(),
+                images: vec![png.clone()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let loaded_images = store.load_run_images(&new.id, 10, 1024).await.unwrap();
+    assert_eq!(loaded_images.by_call[&t.calls[0].id], vec![png]);
+
+    // History still includes the old run cleanly.
+    let history = store.history(&new, 10).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].turns[0].calls[0].id.as_str(), "call_old");
 }

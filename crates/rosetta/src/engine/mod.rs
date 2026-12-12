@@ -22,9 +22,10 @@ use crate::ports::{
 };
 use crate::settings::{AgentSettings, AgentToolSettings, Replay, Settings};
 use crate::types::{
-    CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, JsonObject, MessageId, NewRun,
-    QualifiedTool, Run, RunError, RunId, RunState, RunStatus, RunView, SessionKey, ToolCall,
-    ToolOutcome, ToolResult, ToolSpec,
+    CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, JsonObject,
+    MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, MessageId, NewRun, QualifiedTool, Run, RunError,
+    RunId, RunImages, RunState, RunStatus, RunView, SessionKey, ToolCall, ToolOutcome, ToolResult,
+    ToolSpec,
 };
 
 use self::prompt::{build_messages, prepare_tool_result};
@@ -245,6 +246,14 @@ impl Engine {
             .await
     }
 
+    /// Returns whether the configured model has `vision: true`.
+    fn model_vision(&self, model: &str) -> bool {
+        self.settings
+            .models
+            .get(model)
+            .is_some_and(|cfg| cfg.vision)
+    }
+
     /// Logs the call, but neither its arguments nor its result.
     async fn call_tool(
         &self,
@@ -253,15 +262,22 @@ impl Engine {
     ) -> ToolResult {
         let tool = invocation.tool.clone();
         let call_id = invocation.call_id.clone();
+        let accept_images = invocation.accept_images;
         tracing::info!(%tool, %call_id, "calling tool");
         let started = Instant::now();
-        let result = self.tools.call(invocation, cancel).await;
+        let mut result = self.tools.call(invocation, cancel).await;
+        if !accept_images {
+            result.images.clear();
+        }
+        let image_bytes: usize = result.images.iter().map(|img| img.data.len()).sum();
         tracing::info!(
             %tool,
             %call_id,
             outcome = ?result.outcome,
             elapsed_ms = millis(started),
             bytes = result.text.len(),
+            images = result.images.len(),
+            image_bytes,
             "tool finished"
         );
         result
@@ -292,10 +308,10 @@ impl Engine {
                     Ok(bound) => bound,
                     Err(missing) => {
                         let result = prepare_tool_result(
-                            ToolResult {
-                                outcome: ToolOutcome::Error,
-                                text: format!("missing required context key: {}", missing.0),
-                            },
+                            ToolResult::text(
+                                ToolOutcome::Error,
+                                format!("missing required context key: {}", missing.0),
+                            ),
                             agent.max_tool_result_bytes,
                         );
                         return self
@@ -312,10 +328,7 @@ impl Engine {
 
                 if settings_changed(call, cfg, &bound) {
                     let result = prepare_tool_result(
-                        ToolResult {
-                            outcome: ToolOutcome::Unknown,
-                            text: SETTINGS_CHANGED.to_owned(),
-                        },
+                        ToolResult::text(ToolOutcome::Unknown, SETTINGS_CHANGED),
                         agent.max_tool_result_bytes,
                     );
                     return self
@@ -340,6 +353,7 @@ impl Engine {
                 }
 
                 // Replay safe tool without calling `start_tool` again.
+                let accept_images = self.model_vision(&agent.model);
                 let raw_result = self
                     .call_tool(
                         ToolInvocation {
@@ -349,6 +363,7 @@ impl Engine {
                             call_id: call.id.clone(),
                             arguments: frozen_args.clone(),
                             bound,
+                            accept_images,
                         },
                         cancel,
                     )
@@ -375,10 +390,7 @@ impl Engine {
                     "tool execution was interrupted before a result was recorded".to_owned()
                 };
                 let result = prepare_tool_result(
-                    ToolResult {
-                        outcome: ToolOutcome::Unknown,
-                        text: reason,
-                    },
+                    ToolResult::text(ToolOutcome::Unknown, reason),
                     agent.max_tool_result_bytes,
                 );
                 self.end_unrun_call(&state.run.id, &call.id, &tool_name, &result, db_failures)
@@ -416,10 +428,7 @@ impl Engine {
                 ),
             };
             let result = prepare_tool_result(
-                ToolResult {
-                    outcome: ToolOutcome::Error,
-                    text,
-                },
+                ToolResult::text(ToolOutcome::Error, text),
                 agent.max_tool_result_bytes,
             );
             return self
@@ -434,10 +443,10 @@ impl Engine {
                 Ok(Value::Object(map)) => map,
                 Ok(_) => {
                     let result = prepare_tool_result(
-                        ToolResult {
-                            outcome: ToolOutcome::Error,
-                            text: "invalid tool arguments: expected a JSON object".to_owned(),
-                        },
+                        ToolResult::text(
+                            ToolOutcome::Error,
+                            "invalid tool arguments: expected a JSON object",
+                        ),
                         agent.max_tool_result_bytes,
                     );
                     return self
@@ -452,10 +461,10 @@ impl Engine {
                 }
                 Err(err) => {
                     let result = prepare_tool_result(
-                        ToolResult {
-                            outcome: ToolOutcome::Error,
-                            text: format!("invalid tool arguments: not a JSON object ({err})"),
-                        },
+                        ToolResult::text(
+                            ToolOutcome::Error,
+                            format!("invalid tool arguments: not a JSON object ({err})"),
+                        ),
                         agent.max_tool_result_bytes,
                     );
                     return self
@@ -475,10 +484,10 @@ impl Engine {
             Ok(bound) => bound,
             Err(missing) => {
                 let result = prepare_tool_result(
-                    ToolResult {
-                        outcome: ToolOutcome::Error,
-                        text: format!("missing required context key: {}", missing.0),
-                    },
+                    ToolResult::text(
+                        ToolOutcome::Error,
+                        format!("missing required context key: {}", missing.0),
+                    ),
                     agent.max_tool_result_bytes,
                 );
                 return self
@@ -496,10 +505,7 @@ impl Engine {
         if settings_changed(call, tool_cfg, &bound) {
             // Whoever approved the call saw other values.
             let result = prepare_tool_result(
-                ToolResult {
-                    outcome: ToolOutcome::Error,
-                    text: SETTINGS_CHANGED.to_owned(),
-                },
+                ToolResult::text(ToolOutcome::Error, SETTINGS_CHANGED),
                 agent.max_tool_result_bytes,
             );
             return self
@@ -525,10 +531,7 @@ impl Engine {
             Ok(ToolBefore::Proceed(args)) => args,
             Ok(ToolBefore::Blocked { reason }) => {
                 let result = prepare_tool_result(
-                    ToolResult {
-                        outcome: ToolOutcome::Blocked,
-                        text: reason,
-                    },
+                    ToolResult::text(ToolOutcome::Blocked, reason),
                     agent.max_tool_result_bytes,
                 );
                 return self
@@ -591,6 +594,7 @@ impl Engine {
         }
 
         // Pass `cancel` on to `ToolProvider::call` and await it to completion.
+        let accept_images = self.model_vision(&agent.model);
         let raw_result = self
             .call_tool(
                 ToolInvocation {
@@ -600,6 +604,7 @@ impl Engine {
                     call_id: call.id.clone(),
                     arguments: frozen_args,
                     bound,
+                    accept_images,
                 },
                 cancel,
             )
@@ -642,6 +647,26 @@ impl Engine {
             None => return None,
         };
 
+        let run_images = if self.model_vision(&agent.model) {
+            match self
+                .store
+                .load_run_images(&state.run.id, MAX_REQUEST_IMAGES, MAX_REQUEST_IMAGE_BYTES)
+                .await
+            {
+                Ok(images) => images,
+                Err(StoreError::StaleState(_)) => {
+                    *db_failures = 0;
+                    return None;
+                }
+                Err(StoreError::NotFound) => return Some(RunExit::Finished),
+                Err(StoreError::Database(err)) => {
+                    return self.handle_db_error(&state.run.id, err, db_failures).await;
+                }
+            }
+        } else {
+            RunImages::default()
+        };
+
         let mut keep = full_history.len();
 
         loop {
@@ -650,7 +675,7 @@ impl Engine {
             }
 
             let history_slice = &full_history[full_history.len() - keep..];
-            let messages = build_messages(&agent.prompt, state, history_slice);
+            let messages = build_messages(&agent.prompt, state, history_slice, &run_images);
             let request = ChatRequest {
                 model: agent.model.clone(),
                 messages,

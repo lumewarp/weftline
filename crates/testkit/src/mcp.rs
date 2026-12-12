@@ -32,11 +32,38 @@ pub type ToolArguments = serde_json::Map<String, Value>;
 pub type ToolHandler =
     Arc<dyn Fn(ToolArguments) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
 
+/// One content block returned by a fake MCP tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolContent {
+    Text(String),
+    Image {
+        data_base64: String,
+        mime_type: String,
+    },
+}
+
+impl ToolContent {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text(text.into())
+    }
+
+    pub fn image(data_base64: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        Self::Image {
+            data_base64: data_base64.into(),
+            mime_type: mime_type.into(),
+        }
+    }
+}
+
+type BlocksHandler = Arc<
+    dyn Fn(ToolArguments) -> BoxFuture<'static, Result<Vec<ToolContent>, String>> + Send + Sync,
+>;
+
 struct ToolEntry {
     name: String,
     description: Option<String>,
     schema: Arc<ToolArguments>,
-    handler: Option<ToolHandler>,
+    handler: Option<BlocksHandler>,
     delay: Duration,
     gate: Option<Gate>,
     failure: Option<String>,
@@ -63,9 +90,19 @@ impl ToolBuilder<'_> {
         Fut: Future<Output = Result<String, String>> + Send + 'static,
     {
         self.entry.handler = Some(Arc::new(move |arguments| {
-            let future: BoxFuture<'static, Result<String, String>> = Box::pin(handler(arguments));
-            future
+            let fut = handler(arguments);
+            Box::pin(async move { fut.await.map(|text| vec![ToolContent::Text(text)]) })
         }));
+        self
+    }
+
+    /// Sets an async handler that returns arbitrary content blocks (text and/or images).
+    pub fn blocks_handler<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(ToolArguments) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<ToolContent>, String>> + Send + 'static,
+    {
+        self.entry.handler = Some(Arc::new(move |arguments| Box::pin(handler(arguments))));
         self
     }
 
@@ -75,6 +112,15 @@ impl ToolBuilder<'_> {
         self.handler(move |_arguments| {
             let text = text.clone();
             async move { Ok((*text).clone()) }
+        })
+    }
+
+    /// A handler that always returns the given content blocks.
+    pub fn blocks(self, blocks: Vec<ToolContent>) -> Self {
+        let blocks = Arc::new(blocks);
+        self.blocks_handler(move |_arguments| {
+            let blocks = blocks.clone();
+            async move { Ok((*blocks).clone()) }
         })
     }
 
@@ -127,6 +173,8 @@ pub struct Execution {
     /// True when the request was cancelled before the handler finished.
     pub cancelled: bool,
     pub outcome: Option<ExecutionOutcome>,
+    /// Content blocks returned by a successful handler.
+    pub content: Vec<ToolContent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,7 +398,13 @@ impl Inner {
         executions.len() - 1
     }
 
-    fn finish(&self, index: usize, outcome: Option<ExecutionOutcome>, cancelled: bool) {
+    fn finish(
+        &self,
+        index: usize,
+        outcome: Option<ExecutionOutcome>,
+        content: Vec<ToolContent>,
+        cancelled: bool,
+    ) {
         let mut executions = self
             .executions
             .lock()
@@ -359,6 +413,7 @@ impl Inner {
             execution.finished_at = Some(Instant::now());
             execution.cancelled = cancelled;
             execution.outcome = outcome;
+            execution.content = content;
         }
     }
 }
@@ -441,6 +496,7 @@ impl ServerHandler for McpHandler {
             finished_at: None,
             cancelled: false,
             outcome: None,
+            content: Vec::new(),
         });
         let _active = Active::enter(self.inner.clone());
 
@@ -460,7 +516,7 @@ impl ServerHandler for McpHandler {
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = context.ct.cancelled() => {
-                    self.inner.finish(index, None, true);
+                    self.inner.finish(index, None, Vec::new(), true);
                     return Ok(tool_error("cancelled"));
                 }
             }
@@ -469,39 +525,69 @@ impl ServerHandler for McpHandler {
             tokio::select! {
                 _ = gate.wait() => {}
                 _ = context.ct.cancelled() => {
-                    self.inner.finish(index, None, true);
+                    self.inner.finish(index, None, Vec::new(), true);
                     return Ok(tool_error("cancelled"));
                 }
             }
         }
         if let Some(message) = failure {
-            self.inner
-                .finish(index, Some(ExecutionOutcome::Error(message.clone())), false);
+            self.inner.finish(
+                index,
+                Some(ExecutionOutcome::Error(message.clone())),
+                Vec::new(),
+                false,
+            );
             return Ok(tool_error(message));
         }
         let Some(handler) = handler else {
             let message = format!("no handler registered for tool `{}`", request.name);
-            self.inner
-                .finish(index, Some(ExecutionOutcome::Error(message.clone())), false);
+            self.inner.finish(
+                index,
+                Some(ExecutionOutcome::Error(message.clone())),
+                Vec::new(),
+                false,
+            );
             return Ok(tool_error(message));
         };
 
         let result = tokio::select! {
             result = handler(arguments) => result,
             _ = context.ct.cancelled() => {
-                self.inner.finish(index, None, true);
+                self.inner.finish(index, None, Vec::new(), true);
                 return Ok(tool_error("cancelled"));
             }
         };
         match result {
-            Ok(text) => {
+            Ok(blocks) => {
+                let text = blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ToolContent::Text(text) => Some(text.as_str()),
+                        ToolContent::Image { .. } => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mcp_blocks = blocks
+                    .iter()
+                    .map(|block| match block {
+                        ToolContent::Text(text) => ContentBlock::text(text.clone()),
+                        ToolContent::Image {
+                            data_base64,
+                            mime_type,
+                        } => ContentBlock::image(data_base64.clone(), mime_type.clone()),
+                    })
+                    .collect();
                 self.inner
-                    .finish(index, Some(ExecutionOutcome::Ok(text.clone())), false);
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
+                    .finish(index, Some(ExecutionOutcome::Ok(text)), blocks, false);
+                Ok(CallToolResult::success(mcp_blocks).into())
             }
             Err(message) => {
-                self.inner
-                    .finish(index, Some(ExecutionOutcome::Error(message.clone())), false);
+                self.inner.finish(
+                    index,
+                    Some(ExecutionOutcome::Error(message.clone())),
+                    Vec::new(),
+                    false,
+                );
                 Ok(CallToolResult::error(vec![ContentBlock::text(message)]).into())
             }
         }

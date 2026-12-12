@@ -22,8 +22,9 @@ use crate::settings::{PerContextLimit, Replay};
 use crate::types::{
     CallId, ChatReply, Context, Cursor, Event, EventBatch, EventFilter, EventType, HookDecision,
     HookId, HookRecord, HookSlot, HookState, Injections, InputPart, JsonObject, MessageId, NewRun,
-    PastRun, QualifiedTool, Run, RunError, RunId, RunState, RunStatus, RunView, SessionKey,
-    SubscribeFrom, Timestamp, ToolCall, ToolCallStatus, ToolResult, Turn, WhenBusy,
+    PastRun, QualifiedTool, Run, RunError, RunId, RunImages, RunState, RunStatus, RunView,
+    SessionKey, SubscribeFrom, Timestamp, ToolCall, ToolCallStatus, ToolImage, ToolResult, Turn,
+    WhenBusy,
 };
 
 use codec::{
@@ -281,10 +282,9 @@ async fn load_turns_for_run(conn: &mut SqliteConnection, run_id: &str) -> StoreR
         let outcome_str: Option<String> = row.try_get("result_outcome").map_err(db_err)?;
         let result_text: Option<String> = row.try_get("result_text").map_err(db_err)?;
         let result = match (status, outcome_str, result_text) {
-            (ToolCallStatus::Done, Some(outcome), Some(text)) => Some(ToolResult {
-                outcome: parse_tool_outcome(&outcome)?,
-                text,
-            }),
+            (ToolCallStatus::Done, Some(outcome), Some(text)) => {
+                Some(ToolResult::text(parse_tool_outcome(&outcome)?, text))
+            }
             (ToolCallStatus::Done, _, _) => {
                 return Err(corrupt_err(format!(
                     "done tool call {id} is missing result"
@@ -811,6 +811,81 @@ impl Store for SqliteStore {
         Ok(past_runs)
     }
 
+    async fn load_run_images(
+        &self,
+        run_id: &RunId,
+        max_images: usize,
+        max_bytes: usize,
+    ) -> StoreResult<RunImages> {
+        let mut tx = self.readers.begin().await.map_err(db_err)?;
+
+        let meta_rows = sqlx::query(
+            "SELECT i.call_id, i.position, LENGTH(i.data) AS byte_len \
+             FROM tool_result_images i \
+             JOIN tool_calls tc ON tc.id = i.call_id \
+             WHERE tc.run_id = ?1 \
+             ORDER BY tc.turn_number DESC, tc.position DESC, i.position DESC",
+        )
+        .bind(run_id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        if meta_rows.is_empty() {
+            return Ok(RunImages::default());
+        }
+
+        let mut selected: Vec<(String, i64)> = Vec::new();
+        let mut kept_bytes: usize = 0;
+        let mut stopped = false;
+        let mut omitted: usize = 0;
+
+        for row in meta_rows {
+            let call_id: String = row.try_get("call_id").map_err(db_err)?;
+            let position: i64 = row.try_get("position").map_err(db_err)?;
+            let len_i64: i64 = row.try_get("byte_len").map_err(db_err)?;
+            let byte_len = usize::try_from(len_i64)
+                .map_err(|_| corrupt_err(format!("invalid image byte length: {len_i64}")))?;
+
+            if !stopped
+                && selected.len() < max_images
+                && kept_bytes.saturating_add(byte_len) <= max_bytes
+            {
+                kept_bytes += byte_len;
+                selected.push((call_id, position));
+            } else {
+                stopped = true;
+                omitted += 1;
+            }
+        }
+
+        // Restore chronological order (oldest to newest, ascending position within each call).
+        selected.reverse();
+
+        let mut by_call: BTreeMap<CallId, Vec<ToolImage>> = BTreeMap::new();
+        for (call_id, position) in selected {
+            let row = sqlx::query(
+                "SELECT mime_type, data \
+                 FROM tool_result_images \
+                 WHERE call_id = ?1 AND position = ?2",
+            )
+            .bind(&call_id)
+            .bind(position)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+            let mime_type: String = row.try_get("mime_type").map_err(db_err)?;
+            let data: Vec<u8> = row.try_get("data").map_err(db_err)?;
+            by_call
+                .entry(CallId(call_id))
+                .or_default()
+                .push(ToolImage { mime_type, data });
+        }
+
+        Ok(RunImages { by_call, omitted })
+    }
+
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {
         let mut tx = self.begin_write().await?;
 
@@ -1171,6 +1246,22 @@ impl Store for SqliteStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+
+        for (position, image) in result.images.iter().enumerate() {
+            let pos_i64 = i64::try_from(position)
+                .map_err(|_| corrupt_err(format!("image position overflow: {position}")))?;
+            sqlx::query(
+                "INSERT INTO tool_result_images (call_id, position, mime_type, data) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(call_id.as_str())
+            .bind(pos_i64)
+            .bind(&image.mime_type)
+            .bind(&image.data)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
 
         let cursor = append_event(
             &mut tx,

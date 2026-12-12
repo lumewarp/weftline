@@ -170,6 +170,7 @@ mod tests {
                 api_key: None,
                 model: "gpt-test".to_owned(),
                 echo_reasoning: false,
+                vision: false,
                 idle_timeout: Duration::from_secs(10),
                 total_timeout: Duration::from_secs(60),
                 max_retries: 0,
@@ -253,10 +254,8 @@ mod tests {
             frozen_arguments: None,
             frozen_bound: None,
             replay_safe: false,
-            result: (status == ToolCallStatus::Done).then(|| ToolResult {
-                outcome: ToolOutcome::Ok,
-                text: "ok".to_owned(),
-            }),
+            result: (status == ToolCallStatus::Done)
+                .then(|| ToolResult::text(ToolOutcome::Ok, "ok")),
         }
     }
 

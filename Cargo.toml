@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 async-trait = "0.1"
 axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 eventsource-stream = "0.2.3"
 futures-util = "0.3"

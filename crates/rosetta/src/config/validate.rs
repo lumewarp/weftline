@@ -355,6 +355,7 @@ impl<'a> Validator<'a> {
                 api_key: model.api_key.clone().map(Secret::new),
                 model: model_name,
                 echo_reasoning: model.echo_reasoning.unwrap_or(false),
+                vision: model.vision.unwrap_or(false),
                 idle_timeout: self.duration(
                     &format!("{path}.idle_timeout"),
                     model.idle_timeout.as_deref(),

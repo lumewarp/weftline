@@ -37,6 +37,7 @@ pub(crate) struct RawModel {
     pub(crate) api_key: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) echo_reasoning: Option<bool>,
+    pub(crate) vision: Option<bool>,
     pub(crate) idle_timeout: Option<String>,
     pub(crate) total_timeout: Option<String>,
     pub(crate) max_retries: Option<i64>,

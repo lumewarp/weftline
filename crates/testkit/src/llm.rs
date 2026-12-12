@@ -42,12 +42,13 @@ impl ChatRequest {
             .and_then(|message| message.content.as_deref())
     }
 
-    /// Tool results that appear after the newest `user` message.
+    /// Tool results that appear after the newest plain-text `user` message
+    /// (ignoring synthetic `user` messages that carry tool-result images).
     pub fn tool_results(&self) -> Vec<ToolResult> {
         let start = self
             .messages
             .iter()
-            .rposition(ChatMessage::is_user)
+            .rposition(|message| message.is_user() && message.images.is_empty())
             .map_or(0, |index| index + 1);
         self.messages[start..]
             .iter()
@@ -59,9 +60,24 @@ impl ChatRequest {
             .collect()
     }
 
+    /// All `image_url` parts across the request messages, in wire order.
+    pub fn images(&self) -> Vec<&ImagePart> {
+        self.messages
+            .iter()
+            .flat_map(|message| message.images.iter())
+            .collect()
+    }
+
     pub fn offered_tools(&self) -> &[ToolSpec] {
         &self.tools
     }
+}
+
+/// An `image_url` content part parsed from a message's content array.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePart {
+    pub url: String,
+    pub detail: Option<String>,
 }
 
 /// One message of the conversation, leniently parsed from the wire format.
@@ -69,6 +85,7 @@ impl ChatRequest {
 pub struct ChatMessage {
     pub role: String,
     pub content: Option<String>,
+    pub images: Vec<ImagePart>,
     pub tool_calls: Vec<ModelToolCall>,
     pub tool_call_id: Option<String>,
 }
@@ -219,6 +236,7 @@ pub struct FakeLlm {
 struct Inner {
     script: Script,
     requests: Mutex<Vec<ChatRequest>>,
+    raw_requests: Mutex<Vec<Value>>,
     current: AtomicUsize,
     max: AtomicUsize,
     shutdown: CancellationToken,
@@ -231,6 +249,7 @@ impl FakeLlm {
         let inner = Arc::new(Inner {
             script,
             requests: Mutex::new(Vec::new()),
+            raw_requests: Mutex::new(Vec::new()),
             current: AtomicUsize::new(0),
             max: AtomicUsize::new(0),
             shutdown: shutdown.clone(),
@@ -280,6 +299,15 @@ impl FakeLlm {
             .clone()
     }
 
+    /// Every raw JSON request body received so far, in order.
+    pub fn raw_requests(&self) -> Vec<Value> {
+        self.inner
+            .raw_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Highest number of requests handled at the same time.
     pub fn max_concurrent(&self) -> usize {
         self.inner.max.load(Ordering::SeqCst)
@@ -317,7 +345,11 @@ impl Drop for Active {
 }
 
 async fn chat(State(inner): State<Arc<Inner>>, body: String) -> Response {
-    let request = match parse_chat_request(&body) {
+    let raw: Value = match serde_json::from_str(&body) {
+        Ok(value) => value,
+        Err(error) => return error_response(400, &openai_error(&format!("invalid JSON: {error}"))),
+    };
+    let request = match parse_chat_request_value(&raw) {
         Ok(request) => request,
         Err(message) => return error_response(400, &openai_error(&message)),
     };
@@ -327,6 +359,11 @@ async fn chat(State(inner): State<Arc<Inner>>, body: String) -> Response {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(request.clone());
+    inner
+        .raw_requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(raw);
     if let Some(message) = history_error {
         return error_response(400, &openai_error(&message));
     }
@@ -549,9 +586,7 @@ fn openai_error(message: &str) -> String {
     .to_string()
 }
 
-fn parse_chat_request(body: &str) -> Result<ChatRequest, String> {
-    let value: Value =
-        serde_json::from_str(body).map_err(|error| format!("invalid JSON: {error}"))?;
+fn parse_chat_request_value(value: &Value) -> Result<ChatRequest, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "request body must be a JSON object".to_owned())?;
@@ -589,6 +624,10 @@ fn parse_message(value: &Value) -> Result<ChatMessage, String> {
         .ok_or_else(|| "each message needs a string `role`".to_owned())?
         .to_owned();
     let content = object.get("content").and_then(content_text);
+    let images = object
+        .get("content")
+        .map(content_images)
+        .unwrap_or_default();
     let tool_call_id = object
         .get("tool_call_id")
         .and_then(Value::as_str)
@@ -602,6 +641,7 @@ fn parse_message(value: &Value) -> Result<ChatMessage, String> {
     Ok(ChatMessage {
         role,
         content,
+        images,
         tool_calls,
         tool_call_id,
     })
@@ -674,6 +714,28 @@ fn content_text(value: &Value) -> Option<String> {
         }
         other => Some(other.to_string()),
     }
+}
+
+fn content_images(value: &Value) -> Vec<ImagePart> {
+    let Some(parts) = value.as_array() else {
+        return Vec::new();
+    };
+    parts
+        .iter()
+        .filter_map(|part| {
+            let object = part.as_object()?;
+            if object.get("type").and_then(Value::as_str) != Some("image_url") {
+                return None;
+            }
+            let image_url = object.get("image_url")?.as_object()?;
+            let url = image_url.get("url")?.as_str()?.to_owned();
+            let detail = image_url
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some(ImagePart { url, detail })
+        })
+        .collect()
 }
 
 fn validate_history(messages: &[ChatMessage]) -> Option<String> {

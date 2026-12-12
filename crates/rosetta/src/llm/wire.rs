@@ -1,5 +1,6 @@
 //! OpenAI-compatible wire types, request serialization, and error classification.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -39,13 +40,27 @@ struct WireMessage<'a> {
 /// Allows serializing `content: null` explicitly when an assistant message has tool calls and no text.
 enum ContentField<'a> {
     Text(&'a str),
+    Parts(Vec<WireContentPart<'a>>),
     Null,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireContentPart<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: WireImageUrl },
+}
+
+#[derive(Serialize)]
+struct WireImageUrl {
+    url: String,
 }
 
 impl Serialize for ContentField<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Text(s) => serializer.serialize_str(s),
+            Self::Parts(parts) => parts.serialize(serializer),
             Self::Null => serializer.serialize_none(),
         }
     }
@@ -118,6 +133,27 @@ fn to_wire_message<'a>(msg: &'a ChatMessage, echo_reasoning: bool) -> WireMessag
             tool_calls: None,
             tool_call_id: None,
         },
+        ChatMessage::UserImages { text, images } => {
+            let mut parts = Vec::with_capacity(1 + images.len());
+            parts.push(WireContentPart::Text {
+                text: text.as_str(),
+            });
+            for image in images {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&image.data);
+                parts.push(WireContentPart::ImageUrl {
+                    image_url: WireImageUrl {
+                        url: format!("data:{};base64,{encoded}", image.mime_type),
+                    },
+                });
+            }
+            WireMessage {
+                role: "user",
+                content: Some(ContentField::Parts(parts)),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }
+        }
         ChatMessage::Assistant {
             text,
             reasoning,

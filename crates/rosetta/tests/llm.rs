@@ -249,6 +249,7 @@ fn make_settings(base_url: String) -> ModelSettings {
         api_key: None,
         model: "test-model".to_owned(),
         echo_reasoning: false,
+        vision: false,
         idle_timeout: Duration::from_secs(5),
         total_timeout: Duration::from_secs(15),
         max_retries: 3,

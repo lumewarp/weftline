@@ -379,3 +379,56 @@ async fn max_concurrent_counts_requests_in_flight() {
     }
     assert_eq!(fake.max_concurrent(), 2);
 }
+
+#[tokio::test]
+async fn parses_image_parts_and_tool_results_survives_trailing_image_user_message() {
+    let fake = FakeLlm::start(Arc::new(|request| {
+        let results = request.tool_results();
+        let images = request.images();
+        Reply::text(format!("results={} images={}", results.len(), images.len()))
+    }))
+    .await;
+
+    let body = json!({
+        "model": "fake-model",
+        "messages": [
+            { "role": "user", "content": "show chart" },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    { "id": "call_1", "type": "function", "function": { "name": "view", "arguments": "{}" } }
+                ]
+            },
+            { "role": "tool", "tool_call_id": "call_1", "content": "[image image/png]" },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Images returned by tool calls above: 1. call_1 (image/png)." },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+                ]
+            }
+        ]
+    })
+    .to_string();
+
+    let mut response = common::post_json(fake.addr(), "/v1/chat/completions", &body).await;
+    assert_eq!(response.status, 200);
+    let events = response.read_sse_all().await;
+    let chunks: Vec<Value> = events[..events.len() - 1]
+        .iter()
+        .map(|event| serde_json::from_str(event).expect("chunk is JSON"))
+        .collect();
+    assert_eq!(merged_text(&chunks), "results=1 images=1");
+
+    let recorded = &fake.requests()[0];
+    assert_eq!(recorded.tool_results().len(), 1);
+    assert_eq!(recorded.tool_results()[0].call_id, "call_1");
+    assert_eq!(recorded.images().len(), 1);
+    assert_eq!(
+        recorded.images()[0].url,
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+    assert_eq!(recorded.images()[0].detail, None);
+    assert_eq!(fake.raw_requests().len(), 1);
+}
