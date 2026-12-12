@@ -66,6 +66,17 @@ pub async fn run(
     on_ready: impl FnOnce(SocketAddr),
 ) -> Result<(), AppError> {
     let db_path = settings.server.database.clone();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        database = %db_path.display(),
+        agents = settings.agents.len(),
+        plugins = settings.plugins.len(),
+        tool_servers = settings.tools.len(),
+        "starting"
+    );
+    for (name, model) in &settings.models {
+        tracing::info!(%name, model = %model.model, has_key = model.api_key.is_some(), "model");
+    }
     let store =
         Arc::new(
             SqliteStore::open(&db_path)
@@ -177,6 +188,7 @@ pub async fn run(
 
     // 3. Drop our MCP tools handle; `McpTools` has no explicit shutdown method.
     drop(tools);
+    tracing::info!("stopped");
 
     result
 }

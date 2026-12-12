@@ -116,6 +116,82 @@ async fn text_reply_streams_deltas_then_message_completed_then_run_completed_wit
     assert_eq!(status.code(), Some(0));
 }
 
+/// The log lines of one run, in order, without timestamps.
+fn run_log(stderr: &str, run_id: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter(|line| line.contains(run_id))
+        .filter_map(|line| line.split_once(' ').map(|(_, rest)| rest.trim().to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn log_tells_the_story_of_a_run_without_its_content() {
+    let mcp = FakeMcp::start().await;
+    mcp.tool(
+        "deploy",
+        json!({ "type": "object", "properties": { "service": { "type": "string" } } }),
+    )
+    .handler(|_| async move { Ok("content-result".to_owned()) })
+    .register();
+    let llm = FakeLlm::start(Arc::new(|req: &ChatRequest| {
+        match req.tool_results().len() {
+            0 => Reply::tool("demo__deploy", json!({ "service": "content-argument" })),
+            1 => Reply::tool("made_up", json!({ "service": "content-argument" })),
+            _ => Reply::text("content-answer"),
+        }
+    }))
+    .await;
+    let config = format!(
+        "{}    tools:\n      demo.deploy: {{ replay: unsafe }}\ntools:\n  demo: {{ url: \"{}\" }}\n",
+        basic_config(llm.base_url()),
+        mcp.url()
+    );
+    let mut core = CoreHarness::new(&config, &[("prompt.md", "content-prompt")]);
+    core.start().await;
+    let mut cli = PluginClient::connect(&core.ws_url(), "tok-cli-0123456789abcdef").await;
+    cli.initialize(&[]).await;
+    cli.subscribe("s", json!({ "types": ["run.*"] })).await;
+    let started = cli
+        .start_run(json!({
+            "agent": "assistant", "session": "s1", "request_id": "r1",
+            "input": [{ "type": "text", "text": "content-input" }],
+            "context": { "user": "content-context" },
+        }))
+        .await;
+    let run_id = started["run_id"].as_str().expect("run_id").to_owned();
+    cli.next_event_matching(DEFAULT_TIMEOUT, |ev| ev["type"] == "run.completed")
+        .await;
+    cli.close();
+    core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+
+    let stderr = core.stderr();
+    let log = run_log(&stderr, &run_id);
+    let mut lines = log.iter();
+    for expected in [
+        "run accepted",
+        "run started",
+        "model replied",
+        "calling tool",
+        "tool finished",
+        "model replied",
+        "tool not run",
+        "model replied",
+        "run completed",
+    ] {
+        assert!(
+            lines.any(|line| line.contains(expected)),
+            "no `{expected}` in its place:\n{stderr}"
+        );
+    }
+    assert!(stderr.contains("plugin connected") && stderr.contains("plugin disconnected"));
+    assert!(
+        !stderr.contains("content-"),
+        "content in the log:\n{stderr}"
+    );
+    assert!(!stderr.contains("tok-cli"), "token in the log:\n{stderr}");
+}
+
 #[tokio::test]
 async fn tool_call_hides_bind_fills_values_sets_meta_and_delivers_result_to_model() {
     let mcp = FakeMcp::start().await;

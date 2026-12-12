@@ -153,6 +153,13 @@ impl LlmClient for OpenAiClient {
                             "total timeout exceeded before retry: {last_reason}"
                         )));
                     }
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        max_attempts,
+                        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                        reason = ?last_reason,
+                        "model request failed; retrying"
+                    );
                     if !wait.is_zero() {
                         tokio::select! {
                             biased;

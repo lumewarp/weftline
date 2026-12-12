@@ -428,6 +428,16 @@ pub enum HookDecision {
     Block { reason: String },
 }
 
+impl HookDecision {
+    /// The action alone, for logs.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HookDecision::Continue => "continue",
+            HookDecision::Block { .. } => "block",
+        }
+    }
+}
+
 /// Parameters of `hook.call` on the wire.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HookCall {

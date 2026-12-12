@@ -51,6 +51,7 @@ pub(crate) async fn handle_ws(socket: WebSocket, plugin_name: String, state: App
     let Some(plugin_settings) = state.settings.plugins.get(&plugin_name).cloned() else {
         return;
     };
+    let plugin = plugin_name.clone();
 
     let initialized_notify = Arc::new(Notify::new());
     let handler = Arc::new(PluginHandler {
@@ -79,7 +80,8 @@ pub(crate) async fn handle_ws(socket: WebSocket, plugin_name: String, state: App
         }
     });
 
-    let _reason = conn.run().await;
+    let reason = conn.run().await;
+    tracing::info!(%plugin, ?reason, "plugin disconnected");
     init_timer.abort();
 }
 
@@ -152,10 +154,14 @@ impl Handler for PluginHandler {
                     RpcError::protocol("invalid", "first request must be initialize").and_close(),
                 );
             }
-            return self.handle_initialize(peer, params).await;
+            let result = self.handle_initialize(peer, params).await;
+            if let Err(err) = &result {
+                tracing::warn!(plugin = %self.plugin_name, error = ?err.message, "plugin refused");
+            }
+            return result;
         }
 
-        match method {
+        let result = match method {
             "initialize" => Err(RpcError::protocol(
                 "invalid",
                 "connection is already initialized",
@@ -171,7 +177,18 @@ impl Handler for PluginHandler {
             _ => Err(RpcError::method_not_found(format!(
                 "unknown method '{method}'"
             ))),
+        };
+        if let Err(err) = &result {
+            tracing::warn!(
+                plugin = %self.plugin_name,
+                ?method,
+                // Not the message: it may quote what the plugin sent.
+                code = err.code,
+                reason = err.protocol_code(),
+                "plugin request refused"
+            );
         }
+        result
     }
 
     async fn notification(&self, peer: &Peer, method: &str, _params: Value) {
@@ -239,6 +256,7 @@ impl PluginHandler {
             .register_hooks(&self.plugin_name, self.conn_id, peer, &hook_points)
             .await;
 
+        tracing::info!(plugin = %self.plugin_name, hooks = ?hook_points, "plugin connected");
         self.initialized.store(true, Ordering::Release);
         // `notify_one` keeps the signal if the timer task has not been polled yet.
         self.initialized_notify.notify_one();
@@ -434,6 +452,12 @@ impl PluginHandler {
             return Err(RpcError::protocol("internal", "connection closed"));
         }
 
+        tracing::info!(
+            plugin = %self.plugin_name,
+            subscription = %parsed.name,
+            from_cursor = acked,
+            "subscribed"
+        );
         Ok(json!({
             "name": parsed.name,
             "cursor": acked,

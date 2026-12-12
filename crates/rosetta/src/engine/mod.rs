@@ -4,8 +4,8 @@ mod prompt;
 mod step;
 
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -13,6 +13,7 @@ use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::ports::{
     Accepted, ApiError, CancelRun, CoreApi, CreateRun, DeltaSender, HookRunner, LlmClient,
@@ -76,6 +77,9 @@ impl Engine {
     pub async fn recover(&self) -> StoreResult<()> {
         self.store.expire_hooks(Utc::now()).await?;
         let runs = self.store.unfinished_runs().await?;
+        if !runs.is_empty() {
+            tracing::info!(runs = runs.len(), "picking up unfinished runs");
+        }
         for run in runs {
             self.scheduler.submit(run);
         }
@@ -165,6 +169,7 @@ impl Engine {
         let resuming_ids = self.store.expire_hooks(Utc::now()).await?;
         let any = !resuming_ids.is_empty();
         for run_id in resuming_ids {
+            tracing::info!(%run_id, "a hook decision is overdue; the run continues without it");
             submit_run_by_id(&self.store, &self.scheduler, &run_id, Some(cancel)).await;
         }
         Ok(any)
@@ -223,6 +228,45 @@ impl Engine {
         }
     }
 
+    /// For a call that core ends itself, without asking the tool server.
+    async fn end_unrun_call(
+        &self,
+        run_id: &RunId,
+        call_id: &CallId,
+        tool: &str,
+        result: &ToolResult,
+        db_failures: &mut u32,
+    ) -> Option<RunExit> {
+        // The text of a block comes from a plugin and may quote the arguments.
+        let reason = (result.outcome != ToolOutcome::Blocked).then_some(result.text.as_str());
+        // `tool` may be a name the model made up.
+        tracing::warn!(?tool, %call_id, outcome = ?result.outcome, reason, "tool not run");
+        self.finish_tool_with_retry(run_id, call_id, tool, result, db_failures)
+            .await
+    }
+
+    /// Logs the call, but neither its arguments nor its result.
+    async fn call_tool(
+        &self,
+        invocation: ToolInvocation,
+        cancel: &CancellationToken,
+    ) -> ToolResult {
+        let tool = invocation.tool.clone();
+        let call_id = invocation.call_id.clone();
+        tracing::info!(%tool, %call_id, "calling tool");
+        let started = Instant::now();
+        let result = self.tools.call(invocation, cancel).await;
+        tracing::info!(
+            %tool,
+            %call_id,
+            outcome = ?result.outcome,
+            elapsed_ms = millis(started),
+            bytes = result.text.len(),
+            "tool finished"
+        );
+        result
+    }
+
     async fn handle_started_call(
         &self,
         state: &RunState,
@@ -255,7 +299,7 @@ impl Engine {
                             agent.max_tool_result_bytes,
                         );
                         return self
-                            .finish_tool_with_retry(
+                            .end_unrun_call(
                                 &state.run.id,
                                 &call.id,
                                 &tool.to_string(),
@@ -275,7 +319,7 @@ impl Engine {
                         agent.max_tool_result_bytes,
                     );
                     return self
-                        .finish_tool_with_retry(
+                        .end_unrun_call(
                             &state.run.id,
                             &call.id,
                             &tool.to_string(),
@@ -297,8 +341,7 @@ impl Engine {
 
                 // Replay safe tool without calling `start_tool` again.
                 let raw_result = self
-                    .tools
-                    .call(
+                    .call_tool(
                         ToolInvocation {
                             agent: state.run.agent.clone(),
                             tool: tool.clone(),
@@ -338,14 +381,8 @@ impl Engine {
                     },
                     agent.max_tool_result_bytes,
                 );
-                self.finish_tool_with_retry(
-                    &state.run.id,
-                    &call.id,
-                    &tool_name,
-                    &result,
-                    db_failures,
-                )
-                .await
+                self.end_unrun_call(&state.run.id, &call.id, &tool_name, &result, db_failures)
+                    .await
             }
         }
     }
@@ -386,7 +423,7 @@ impl Engine {
                 agent.max_tool_result_bytes,
             );
             return self
-                .finish_tool_with_retry(&state.run.id, &call.id, &tool_name, &result, db_failures)
+                .end_unrun_call(&state.run.id, &call.id, &tool_name, &result, db_failures)
                 .await;
         };
 
@@ -404,7 +441,7 @@ impl Engine {
                         agent.max_tool_result_bytes,
                     );
                     return self
-                        .finish_tool_with_retry(
+                        .end_unrun_call(
                             &state.run.id,
                             &call.id,
                             &tool.to_string(),
@@ -422,7 +459,7 @@ impl Engine {
                         agent.max_tool_result_bytes,
                     );
                     return self
-                        .finish_tool_with_retry(
+                        .end_unrun_call(
                             &state.run.id,
                             &call.id,
                             &tool.to_string(),
@@ -445,7 +482,7 @@ impl Engine {
                     agent.max_tool_result_bytes,
                 );
                 return self
-                    .finish_tool_with_retry(
+                    .end_unrun_call(
                         &state.run.id,
                         &call.id,
                         &tool.to_string(),
@@ -466,7 +503,7 @@ impl Engine {
                 agent.max_tool_result_bytes,
             );
             return self
-                .finish_tool_with_retry(
+                .end_unrun_call(
                     &state.run.id,
                     &call.id,
                     &tool.to_string(),
@@ -495,7 +532,7 @@ impl Engine {
                     agent.max_tool_result_bytes,
                 );
                 return self
-                    .finish_tool_with_retry(
+                    .end_unrun_call(
                         &state.run.id,
                         &call.id,
                         &tool.to_string(),
@@ -555,8 +592,7 @@ impl Engine {
 
         // Pass `cancel` on to `ToolProvider::call` and await it to completion.
         let raw_result = self
-            .tools
-            .call(
+            .call_tool(
                 ToolInvocation {
                     agent: state.run.agent.clone(),
                     tool: tool.clone(),
@@ -621,6 +657,7 @@ impl Engine {
                 tools: tools.clone(),
             };
             let message_id = MessageId::generate();
+            let queued = Instant::now();
 
             let permit = tokio::select! {
                 biased;
@@ -632,15 +669,28 @@ impl Engine {
                 return None;
             }
 
+            tracing::debug!(
+                turn = turn_number,
+                model = %agent.model,
+                messages = request.messages.len(),
+                tools = request.tools.len(),
+                waited_ms = millis(queued),
+                "calling model"
+            );
+            let started = Instant::now();
+            let first_text = OnceLock::new();
+
             let deltas = self.deltas.clone();
             let agent_name = state.run.agent.clone();
             let session = state.run.session.clone();
             let run_id = state.run.id.clone();
             let msg_id = message_id.clone();
+            let first_text_ref = &first_text;
             let on_text = move |chunk: &str| {
                 if chunk.is_empty() {
                     return;
                 }
+                first_text_ref.get_or_init(|| millis(started));
                 let _ = deltas.send(Arc::new(Delta {
                     agent: agent_name.clone(),
                     session: session.clone(),
@@ -662,6 +712,16 @@ impl Engine {
 
             match chat_res {
                 Ok(reply) => {
+                    tracing::info!(
+                        turn = turn_number,
+                        model = %agent.model,
+                        elapsed_ms = millis(started),
+                        first_text_ms = first_text.get(),
+                        prompt_tokens = reply.usage.as_ref().map(|u| u.prompt_tokens),
+                        completion_tokens = reply.usage.as_ref().map(|u| u.completion_tokens),
+                        tool_calls = reply.calls.len(),
+                        "model replied"
+                    );
                     if cancel.is_cancelled() {
                         return None;
                     }
@@ -693,6 +753,10 @@ impl Engine {
                 Err(LlmError::ContextTooLong(msg)) => {
                     if keep > 0 {
                         keep /= 2;
+                        tracing::warn!(
+                            history_runs = keep,
+                            "conversation is too long for the model; retrying with less history"
+                        );
                         continue;
                     }
                     let err = RunError {
@@ -719,7 +783,13 @@ impl Engine {
         db_failures: &mut u32,
     ) -> Option<RunExit> {
         match self.store.fail_run(run_id, error).await {
-            Ok(()) => Some(RunExit::Finished),
+            Ok(()) => {
+                // Not the reason of a block: a plugin wrote it.
+                let reason =
+                    (error.code != FailureCode::BlockedByHook).then_some(error.message.as_str());
+                tracing::warn!(code = ?error.code, reason, "run failed");
+                Some(RunExit::Finished)
+            }
             Err(StoreError::StaleState(_)) => {
                 *db_failures = 0;
                 None
@@ -742,8 +812,10 @@ impl Engine {
 impl RunExecutor for Engine {
     async fn execute(&self, run: Run, cancel: CancellationToken) -> RunExit {
         let run_id = run.id;
+        // An error span, so that warnings keep the run id under any filter.
+        let span = tracing::error_span!("run", id = %run_id, agent = %run.agent);
         let looped = AssertUnwindSafe(self.run_loop(run_id.clone(), cancel)).catch_unwind();
-        if let Ok(exit) = looped.await {
+        if let Ok(exit) = looped.instrument(span).await {
             return exit;
         }
         // A bug. The session is about to be freed, so the run must not stay
@@ -757,6 +829,7 @@ impl Engine {
     async fn run_loop(&self, run_id: RunId, cancel: CancellationToken) -> RunExit {
         let mut db_failures: u32 = 0;
         let mut reloaded_after_cancel = false;
+        let mut first_look = true;
 
         loop {
             let state = match self.store.load_run(&run_id).await {
@@ -778,11 +851,18 @@ impl Engine {
                 }
             };
 
+            if std::mem::take(&mut first_look) && state.run.status == RunStatus::Running {
+                tracing::info!(turns = state.turns.len(), "continuing an interrupted run");
+            }
+
             if cancel.is_cancelled() {
                 match state.run.status {
                     s if s.is_terminal() => return RunExit::Finished,
                     RunStatus::Cancelling => match self.store.finish_cancel(&run_id).await {
-                        Ok(()) => return RunExit::Finished,
+                        Ok(()) => {
+                            tracing::info!("run cancelled");
+                            return RunExit::Finished;
+                        }
                         Err(StoreError::StaleState(_)) => {
                             db_failures = 0;
                             continue;
@@ -818,7 +898,15 @@ impl Engine {
             match next_step(&state, &self.settings) {
                 NextStep::Exit(exit) => return exit,
                 NextStep::BeginRun => match self.store.begin_run(&run_id).await {
-                    Ok(()) | Err(StoreError::StaleState(_)) => {
+                    Ok(()) => {
+                        db_failures = 0;
+                        if state.run.status == RunStatus::Resuming {
+                            tracing::info!("run resumed");
+                        } else {
+                            tracing::info!("run started");
+                        }
+                    }
+                    Err(StoreError::StaleState(_)) => {
                         db_failures = 0;
                     }
                     Err(StoreError::NotFound) => return RunExit::Finished,
@@ -831,7 +919,10 @@ impl Engine {
                     }
                 },
                 NextStep::FinishCancel => match self.store.finish_cancel(&run_id).await {
-                    Ok(()) => return RunExit::Finished,
+                    Ok(()) => {
+                        tracing::info!("run cancelled");
+                        return RunExit::Finished;
+                    }
                     Err(StoreError::StaleState(_)) => {
                         db_failures = 0;
                     }
@@ -845,7 +936,10 @@ impl Engine {
                     }
                 },
                 NextStep::CompleteRun => match self.store.complete_run(&run_id).await {
-                    Ok(()) => return RunExit::Finished,
+                    Ok(()) => {
+                        tracing::info!(turns = state.turns.len(), "run completed");
+                        return RunExit::Finished;
+                    }
                     Err(StoreError::StaleState(_)) => {
                         db_failures = 0;
                     }
@@ -1002,6 +1096,12 @@ impl CoreApi for Engine {
                         status: run.status,
                         duplicate: false,
                     };
+                    tracing::info!(
+                        run_id = %run.id,
+                        agent = %run.agent,
+                        session = %run.session,
+                        "run accepted"
+                    );
                     scheduler.submit(run);
                     Ok(accepted)
                 }
@@ -1019,7 +1119,10 @@ impl CoreApi for Engine {
                 }
                 Ok(CreateRun::Conflict) => Err(ApiError::Conflict),
                 Ok(CreateRun::Busy) => Err(ApiError::Busy),
-                Ok(CreateRun::Overloaded) => Err(ApiError::Overloaded),
+                Ok(CreateRun::Overloaded) => {
+                    tracing::warn!("run refused: too many runs are waiting");
+                    Err(ApiError::Overloaded)
+                }
                 Err(err) => {
                     tracing::error!(%err, "store error in start_run");
                     Err(ApiError::Internal)
@@ -1045,10 +1148,12 @@ impl CoreApi for Engine {
                 Ok(CancelRun::NotFound) => Err(ApiError::NotFound),
                 Ok(CancelRun::AlreadyFinished(status)) => Ok(status),
                 Ok(CancelRun::Cancelled) => {
+                    tracing::info!(%run_id, "run cancelled before it was active");
                     scheduler.cancel(&run_id);
                     Ok(RunStatus::Cancelled)
                 }
                 Ok(CancelRun::Cancelling) => {
+                    tracing::info!(%run_id, "cancel requested");
                     scheduler.cancel(&run_id);
                     Ok(RunStatus::Cancelling)
                 }
@@ -1078,7 +1183,10 @@ impl CoreApi for Engine {
 
     async fn reset_session(&self, session: &SessionKey) -> Result<(), ApiError> {
         match self.store.reset_session(session).await {
-            Ok(ResetSession::Done) => Ok(()),
+            Ok(ResetSession::Done) => {
+                tracing::info!(%session, "session reset");
+                Ok(())
+            }
             Ok(ResetSession::Busy) => Err(ApiError::Busy),
             Ok(ResetSession::NotFound) => Err(ApiError::NotFound),
             Err(err) => {
@@ -1108,8 +1216,12 @@ impl CoreApi for Engine {
             {
                 Ok(ResolveHook::NotFound) => Err(ApiError::NotFound),
                 Ok(ResolveHook::AlreadyResolved) => Err(ApiError::AlreadyResolved),
-                Ok(ResolveHook::Recorded) => Ok(()),
+                Ok(ResolveHook::Recorded) => {
+                    tracing::info!(%plugin, %hook_id, decision = decision.as_str(), ?by, "hook decided");
+                    Ok(())
+                }
                 Ok(ResolveHook::Resuming(run_id)) => {
+                    tracing::info!(%run_id, %plugin, %hook_id, decision = decision.as_str(), ?by, "hook decided");
                     submit_run_by_id(&store, &scheduler, &run_id, None).await;
                     Ok(())
                 }
@@ -1136,6 +1248,10 @@ fn resolve_tool_for_started(
         return Some(spec.tool.clone());
     }
     find_configured_tool(agent, wire_name).map(|(qt, _)| qt.clone())
+}
+
+fn millis(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn backoff_for(attempt: u32) -> Duration {

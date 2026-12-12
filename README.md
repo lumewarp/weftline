@@ -86,6 +86,8 @@ set -a; source .env; set +a
 
 如果 token 不一致，WebSocket 升級會回 `401`。`.env` 已在 `.gitignore` 裡，不要 commit。
 
+Core 不會自己讀 `.env`。改了 `.env` 以後，要在跑 core 的 terminal 重新執行上面的 `source`，再重啟 core。只重啟會沿用舊值。
+
 ### 3.4 Terminal 1：demo tools
 
 ```bash
@@ -122,6 +124,26 @@ INFO rosetta::tools::client: connected to MCP tool server server=demo
 ```
 
 Core 會建立 `examples/config/rosetta.sqlite`。`database` 和 `prompt` 的相對路徑都以設定檔所在目錄為準。
+
+Core 把 log 寫到 stderr。一個 run 的每個步驟都帶同一個 run id，可以用它搜尋：
+
+| 訊息 | 意思 |
+|---|---|
+| `run accepted` / `run started` | 已存檔、開始執行。兩者間隔就是排隊時間 |
+| `model replied` | 模型回覆一次，含耗時、第一個字的時間、工具呼叫數，以及 token 數（endpoint 有回報才有） |
+| `model request failed; retrying` | 模型請求失敗，會再試 |
+| `calling tool` / `tool finished` | 工具執行的開始和結果 |
+| `tool not run` | core 沒有執行這次呼叫，例如被擋下或工具不存在 |
+| `run suspended until the plugin decides` / `hook decided` | 等待核准、有了決定 |
+| `run completed` / `run failed` / `run cancelled` | 結束 |
+
+Log 不會記錄對話內容、工具參數、工具結果和金鑰。例外是模型端點回的錯誤訊息，它會原樣出現在 `reason`。
+
+要看更多細節，例如每次呼叫模型之前等了多久：
+
+```bash
+RUST_LOG=info,rosetta=debug,rmcp=off ./target/release/rosetta --config examples/config/rosetta.yaml
+```
 
 ### 3.6 Terminal 3：approval
 

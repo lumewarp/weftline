@@ -112,6 +112,7 @@ async fn plugin_ws(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let Some(plugin_name) = auth::authenticate(&state.settings, &headers) else {
+        tracing::warn!("plugin connection refused: missing or unknown token");
         return validate::http_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -138,6 +139,7 @@ async fn plugin_ws(
 
 async fn post_runs(State(state): State<AppState>, request: Request) -> Response {
     let Some(plugin_name) = auth::authenticate(&state.settings, request.headers()) else {
+        tracing::warn!("POST /v1/runs refused: missing or unknown token");
         return validate::http_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",

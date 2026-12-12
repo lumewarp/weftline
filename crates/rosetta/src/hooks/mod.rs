@@ -125,6 +125,12 @@ impl Hooks {
                         Ok(decision_to_gate_outcome(decision))
                     }
                     Ok(HookReply::Block { reason }) => {
+                        tracing::info!(
+                            plugin = %hook.plugin,
+                            point = ?point,
+                            hook_id = %record.id,
+                            "blocked by hook"
+                        );
                         let decision = self
                             .store
                             .settle_hook(&record.id, &HookDecision::Block { reason })
@@ -135,7 +141,16 @@ impl Hooks {
                         if is_valid_expiry(expires_at, Utc::now(), self.settings.server.max_suspend)
                         {
                             match self.store.suspend_hook(&record.id, expires_at).await? {
-                                SuspendHook::Suspended => Ok(GateOutcome::Suspended),
+                                SuspendHook::Suspended => {
+                                    tracing::info!(
+                                        plugin = %hook.plugin,
+                                        point = ?point,
+                                        hook_id = %record.id,
+                                        %expires_at,
+                                        "run suspended until the plugin decides"
+                                    );
+                                    Ok(GateOutcome::Suspended)
+                                }
                                 SuspendHook::AlreadyResolved(decision) => {
                                     Ok(decision_to_gate_outcome(decision))
                                 }
