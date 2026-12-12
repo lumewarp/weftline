@@ -85,6 +85,8 @@ impl FairScheduler {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.core.begin_shutdown();
+            // The executor holds this scheduler; let go so both can be dropped.
+            state.executor = None;
             if state.tasks.is_empty() {
                 return;
             }

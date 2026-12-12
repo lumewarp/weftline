@@ -301,7 +301,16 @@ impl<'a> Validator<'a> {
                 self.err("server.listen", "must not be empty");
                 DEFAULT_LISTEN.to_owned()
             }
-            Some(value) => value.to_owned(),
+            Some(value) => {
+                // Host names are allowed, so only the shape is checked here.
+                let valid = value
+                    .rsplit_once(':')
+                    .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+                if !valid {
+                    self.err("server.listen", "must be `host:port`");
+                }
+                value.to_owned()
+            }
         };
         let database = match raw.database.as_deref() {
             None => self.resolve(DEFAULT_DATABASE),

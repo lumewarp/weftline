@@ -1,0 +1,1210 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["websockets>=15,<18", "mcp>=1.30,<2"]
+# ///
+"""Tests for the example plugins, run with:
+
+    uv run plugins/tests/test_plugins.py
+
+The fake core is written from docs/protocol.md. Every test has a timeout and
+uses events/queues rather than fixed sleeps.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import os
+import signal
+import socket
+import sys
+import tempfile
+import unittest
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+PLUGINS = Path(__file__).resolve().parents[1]
+WORKTREE = PLUGINS.parent
+sys.path.insert(0, str(PLUGINS))
+
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
+from approval import Approval
+import approval as approval_module
+from cli_chat import FILTER, Chat
+from rosetta_plugin import ConnectionLost, FatalError, RosettaClient, RosettaError
+
+HOOK_PARAMS = {
+    "hook_id": "hook_77",
+    "point": "tool.before",
+    "mode": "gate",
+    "agent": "assistant",
+    "run_id": "run_1",
+    "session": "cli/default",
+    "context": {},
+    "timeout_ms": 5000,
+    "data": {
+        "tool": "demo.deploy",
+        "arguments": {"service": "api", "version": "v2"},
+        "bound": {"requested_by": "operator"},
+    },
+}
+
+
+def async_test(timeout: float = 20) -> Callable:
+    def decorate(fn: Callable) -> Callable:
+        def wrapper(self: unittest.TestCase) -> None:
+            async def run() -> None:
+                await asyncio.wait_for(fn(self), timeout)
+
+            try:
+                asyncio.run(run())
+            except TimeoutError:
+                self.fail(f"{fn.__name__} timed out after {timeout}s")
+
+        wrapper.__name__ = fn.__name__
+        wrapper.__doc__ = fn.__doc__
+        return wrapper
+
+    return decorate
+
+
+async def start_client(core: FakeCore, client: RosettaClient) -> asyncio.Task:
+    task = asyncio.create_task(client.run())
+    await asyncio.wait_for(client.wait_ready(), 5)
+    return task
+
+
+async def stop_client(client: RosettaClient, task: asyncio.Task) -> None:
+    await client.close()
+    with contextlib.suppress(
+        FatalError, ConnectionLost, asyncio.CancelledError, TimeoutError
+    ):
+        await asyncio.wait_for(task, 5)
+
+
+def make_chat(core: FakeCore) -> tuple[Chat, RosettaClient, io.StringIO]:
+    out = io.StringIO()
+    chat = Chat(None, "assistant", "default", out=out)
+    client = RosettaClient(
+        core.url,
+        core.token,
+        "cli/0.1.0",
+        on_event=chat.on_event,
+        initial_backoff=0.01,
+        max_backoff=0.05,
+    )
+    chat.client = client
+    return chat, client, out
+
+
+SUBSCRIPTION = "chat-default"
+
+
+class FakeCore:
+    """A small core that implements just enough of the protocol for the tests."""
+
+    def __init__(self, token: str = "secret", plugin: str = "cli") -> None:
+        self.token = token
+        self.plugin = plugin
+        self.server: Any = None
+        self.port = 0
+        self.url = ""
+        self.connections: list[Any] = []
+        self.tasks: set[asyncio.Task] = set()
+        self.handshake_queue: asyncio.Queue = asyncio.Queue()
+        self.subscribe_queue: asyncio.Queue = asyncio.Queue()
+        self.ack_queue: asyncio.Queue = asyncio.Queue()
+        self.run_start_queue: asyncio.Queue = asyncio.Queue()
+        self.cancel_queue: asyncio.Queue = asyncio.Queue()
+        self.reset_queue: asyncio.Queue = asyncio.Queue()
+        self.resolve_queue: asyncio.Queue = asyncio.Queue()
+        self.handshakes: list[dict] = []
+        self.subscribes: list[dict] = []
+        self.acks: list[tuple[str, int]] = []
+        self.run_starts: list[dict] = []
+        self.cancels: list[dict] = []
+        self.resets: list[dict] = []
+        self.resolves: list[dict] = []
+        self.runs: dict[str, dict] = {}
+        self.events: list[dict] = []
+        self.next_cursor = 1
+        self.acked: dict[str, int] = {}
+        self.sub_filters: dict[str, dict] = {}
+        self.next_core_id = 1
+        self.pending_core: dict[int, tuple[Any, asyncio.Future]] = {}
+        self.init_gate: asyncio.Event | None = None
+        self.reject_initialize: str | None = None
+        self.drop_run_start_reply = False
+        self.resolve_error: str | None = None
+        self.reset_error: str | None = None
+        self.auto_cancel_event = True
+
+    async def start(self) -> None:
+        self.server = await serve(
+            self._handler,
+            "127.0.0.1",
+            0,
+            process_request=self._process_request,
+            max_size=8 * 1024 * 1024,
+        )
+        self.port = self.server.sockets[0].getsockname()[1]
+        self.url = f"ws://127.0.0.1:{self.port}/plugin/v1"
+
+    async def stop(self) -> None:
+        for task in list(self.tasks):
+            task.cancel()
+        for ws in list(self.connections):
+            with contextlib.suppress(Exception):
+                await ws.close()
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+        if self.tasks:
+            await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    def _process_request(self, connection: Any, request: Any) -> Any:
+        if request.headers.get("Authorization") != f"Bearer {self.token}":
+            return connection.respond(401, "invalid token\n")
+        return None
+
+    async def _handler(self, ws: Any) -> None:
+        self.connections.append(ws)
+        try:
+            async for raw in ws:
+                try:
+                    message = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                self._spawn(self._handle_message(ws, message))
+        except ConnectionClosed:
+            pass
+        finally:
+            for req_id, (conn, future) in list(self.pending_core.items()):
+                if conn is ws:
+                    self.pending_core.pop(req_id, None)
+                    if not future.done():
+                        future.set_exception(ConnectionLost("core connection closed"))
+
+    def _spawn(self, coro: Awaitable) -> None:
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+
+        def done(finished: asyncio.Task) -> None:
+            self.tasks.discard(finished)
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(done)
+
+    async def _handle_message(self, ws: Any, message: dict) -> None:
+        if "method" in message and "id" in message:
+            method = message["method"]
+            if method == "initialize":
+                await self._initialize(ws, message)
+            elif method == "events.subscribe":
+                await self._subscribe(ws, message)
+            elif method == "events.ack":
+                await self._ack(ws, message)
+            elif method == "run.start":
+                await self._run_start(ws, message)
+            elif method == "run.cancel":
+                await self._run_cancel(ws, message)
+            elif method == "session.reset":
+                await self._session_reset(ws, message)
+            elif method == "hook.resolve":
+                await self._resolve(ws, message)
+            else:
+                await self._error(ws, message["id"], "not_found", "unknown method")
+        elif "id" in message:
+            pending = self.pending_core.pop(message["id"], None)
+            if pending is None:
+                return
+            _, future = pending
+            if future.done():
+                return
+            if "error" in message:
+                error = message["error"]
+                data = error.get("data") if isinstance(error, dict) else None
+                code = data.get("code") if isinstance(data, dict) else "jsonrpc"
+                future.set_exception(RosettaError(code, str(error.get("message"))))
+            else:
+                future.set_result(message.get("result"))
+
+    async def _initialize(self, ws: Any, message: dict) -> None:
+        self.handshakes.append(message.get("params", {}))
+        self.handshake_queue.put_nowait(message.get("params", {}))
+        if self.init_gate is not None:
+            await self.init_gate.wait()
+        if self.reject_initialize is not None:
+            await self._error(ws, message["id"], self.reject_initialize, "denied")
+            await ws.close()
+            return
+        await self._result(
+            ws,
+            message["id"],
+            {
+                "version": 1,
+                "plugin": self.plugin,
+                "agents": [],
+                "observe": [],
+                "permissions": ["subscribe", "hook:tool.before"],
+            },
+        )
+
+    async def _subscribe(self, ws: Any, message: dict) -> None:
+        params = message.get("params", {})
+        name = params.get("name")
+        filter_ = params.get("filter", {})
+        if name in self.sub_filters and self.sub_filters[name] != filter_:
+            await self._error(ws, message["id"], "conflict", "filter changed")
+            return
+        first = name not in self.sub_filters
+        self.sub_filters[name] = filter_
+        self.subscribes.append(params)
+        self.subscribe_queue.put_nowait(params)
+        await self._result(ws, message["id"], {})
+        if first:
+            if params.get("from") == "earliest":
+                self.acked.setdefault(name, 0)
+            else:
+                self.acked.setdefault(name, self.next_cursor - 1)
+        for stored in list(self.events):
+            event = stored["params"]
+            if event["subscription"] != name:
+                continue
+            if event["cursor"] > self.acked.get(name, 0):
+                await self._send(
+                    ws, {"jsonrpc": "2.0", "method": "event", "params": event}
+                )
+
+    async def _ack(self, ws: Any, message: dict) -> None:
+        params = message.get("params", {})
+        name = str(params.get("name"))
+        cursor = int(params.get("cursor", 0))
+        self.acks.append((name, cursor))
+        self.ack_queue.put_nowait((name, cursor))
+        self.acked[name] = max(self.acked.get(name, 0), cursor)
+        await self._result(ws, message["id"], {})
+
+    async def _run_start(self, ws: Any, message: dict) -> None:
+        params = message.get("params", {})
+        request_id = params.get("request_id")
+        self.run_starts.append(params)
+        self.run_start_queue.put_nowait(params)
+        if request_id in self.runs:
+            existing = self.runs[request_id]
+            if existing["params"] != params:
+                await self._error(ws, message["id"], "conflict", "request_id reused")
+                return
+            if self.drop_run_start_reply:
+                self.drop_run_start_reply = False
+                await ws.close(code=1011, reason="lost reply")
+                return
+            await self._result(
+                ws,
+                message["id"],
+                {
+                    "run_id": existing["run_id"],
+                    "status": existing["status"],
+                    "duplicate": True,
+                },
+            )
+            return
+        run_id = f"run_{len(self.runs) + 1}"
+        session = f"{self.plugin}/{params.get('session', 'default')}"
+        self.runs[request_id] = {
+            "run_id": run_id,
+            "params": params,
+            "status": "queued",
+            "session": session,
+        }
+        if self.drop_run_start_reply:
+            self.drop_run_start_reply = False
+            await ws.close(code=1011, reason="lost reply")
+            return
+        await self._result(
+            ws,
+            message["id"],
+            {"run_id": run_id, "status": "queued", "duplicate": False},
+        )
+
+    async def _run_cancel(self, ws: Any, message: dict) -> None:
+        params = message.get("params", {})
+        self.cancels.append(params)
+        self.cancel_queue.put_nowait(params)
+        run_id = params.get("run_id")
+        session = "cli/default"
+        for run in self.runs.values():
+            if run["run_id"] == run_id:
+                session = run["session"]
+        await self._result(ws, message["id"], {"run_id": run_id, "status": "cancelled"})
+        if self.auto_cancel_event:
+            await self.send_event("run.cancelled", {}, run_id=run_id, session=session)
+
+    async def _session_reset(self, ws: Any, message: dict) -> None:
+        self.resets.append(message.get("params", {}))
+        self.reset_queue.put_nowait(message.get("params", {}))
+        if self.reset_error is not None:
+            await self._error(ws, message["id"], self.reset_error, "test error")
+        else:
+            await self._result(ws, message["id"], {})
+
+    async def _resolve(self, ws: Any, message: dict) -> None:
+        params = message.get("params", {})
+        self.resolves.append(params)
+        self.resolve_queue.put_nowait(params)
+        if self.resolve_error is not None:
+            code = self.resolve_error
+            self.resolve_error = None
+            await self._error(ws, message["id"], code, "test error")
+        else:
+            await self._result(ws, message["id"], {})
+
+    async def _result(self, ws: Any, req_id: Any, result: Any) -> None:
+        await self._send(ws, {"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    async def _error(self, ws: Any, req_id: Any, code: str, message: str) -> None:
+        await self._send(
+            ws,
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": message, "data": {"code": code}},
+            },
+        )
+
+    async def _send(self, ws: Any, message: dict) -> None:
+        try:
+            await ws.send(json.dumps(message, ensure_ascii=False))
+        except (ConnectionClosed, OSError):
+            pass
+
+    async def _send_latest(self, message: dict) -> None:
+        if not self.connections:
+            return
+        await self._send(self.connections[-1], message)
+
+    async def send_event(
+        self,
+        event_type: str,
+        data: dict,
+        *,
+        run_id: str = "run_1",
+        session: str = "cli/default",
+        subscription: str = SUBSCRIPTION,
+        with_cursor: bool = True,
+    ) -> dict:
+        params: dict[str, Any] = {
+            "subscription": subscription,
+            "type": event_type,
+            "time": "2026-12-12T04:00:00Z",
+            "agent": "assistant",
+            "session": session,
+            "run_id": run_id,
+            "data": data,
+        }
+        if with_cursor:
+            params["cursor"] = self.next_cursor
+            self.next_cursor += 1
+            self.events.append({"params": params})
+        if self.subscribes:
+            await self._send_latest(
+                {"jsonrpc": "2.0", "method": "event", "params": params}
+            )
+        return params
+
+    async def resend_event(self, params: dict) -> None:
+        await self._send_latest({"jsonrpc": "2.0", "method": "event", "params": params})
+
+    async def close_latest(self) -> None:
+        if self.connections:
+            await self.connections[-1].close(code=1011, reason="test disconnect")
+
+    async def call_hook(self, params: dict, timeout: float = 5) -> dict:
+        ws = self.connections[-1]
+        req_id = self.next_core_id
+        self.next_core_id += 1
+        future = asyncio.get_running_loop().create_future()
+        self.pending_core[req_id] = (ws, future)
+        await ws.send(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "hook.call",
+                    "params": params,
+                }
+            )
+        )
+        return await asyncio.wait_for(future, timeout)
+
+
+class ClientTests(unittest.TestCase):
+    @async_test()
+    async def test_handshake_deltas_completed_and_ack(self) -> None:
+        core = FakeCore(plugin="cli")
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        try:
+            subscription = await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            self.assertEqual(subscription["name"], SUBSCRIPTION)
+            self.assertEqual(core.handshakes[0]["versions"], [1])
+            self.assertEqual(core.handshakes[0]["hooks"], [])
+            self.assertEqual(client.plugin, "cli")
+            await core.send_event(
+                "message.delta",
+                {"message_id": "m1", "turn": 1, "text": "Hel"},
+                with_cursor=False,
+            )
+            await core.send_event(
+                "message.delta",
+                {"message_id": "m1", "turn": 1, "text": "lo"},
+                with_cursor=False,
+            )
+            await core.send_event(
+                "message.completed", {"message_id": "m1", "turn": 1, "text": "Hello"}
+            )
+            name, cursor = await asyncio.wait_for(core.ack_queue.get(), 5)
+            self.assertEqual((name, cursor), (SUBSCRIPTION, 1))
+            self.assertEqual(out.getvalue(), "Hello\n")
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_missing_deltas_use_completed_and_escape_controls(self) -> None:
+        core = FakeCore()
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        try:
+            await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            await core.send_event(
+                "message.completed",
+                {"message_id": "m1", "turn": 1, "text": "Hello\x1b[2J"},
+            )
+            await asyncio.wait_for(core.ack_queue.get(), 5)
+            self.assertEqual(out.getvalue(), "Hello\\x1b[2J\n")
+            self.assertNotIn("\x1b", out.getvalue())
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_other_sessions_and_a_restarted_answer(self) -> None:
+        chat = Chat(None, "assistant", "default", out=(out := io.StringIO()))
+
+        async def event(kind, session="cli/default", cursor=None, **data) -> None:
+            event = {"type": kind, "session": session, "run_id": "r", "data": data}
+            if cursor is not None:
+                event["cursor"] = cursor
+            await chat.on_event(event)
+
+        await event("run.started", cursor=1)
+        await event("message.delta", "cli/other", message_id="x", text="secret")
+        await event("message.completed", "cli/other", 2, message_id="x", text="secret")
+        await event("message.delta", message_id="m1", text="Hel")
+        # Core was restarted: the model is asked again, under a new message id.
+        await event("message.delta", message_id="m2", text="Hello")
+        await event("message.completed", cursor=3, message_id="m2", text="Hello!")
+        self.assertEqual(out.getvalue(), "Hel\nHello!\n")
+
+    @async_test()
+    async def test_duplicate_events_are_printed_once(self) -> None:
+        core = FakeCore()
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        try:
+            await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            event = await core.send_event(
+                "message.completed", {"message_id": "m1", "turn": 1, "text": "Hello"}
+            )
+            await asyncio.wait_for(core.ack_queue.get(), 5)
+            await core.resend_event(event)
+            name, cursor = await asyncio.wait_for(core.ack_queue.get(), 5)
+            self.assertEqual((name, cursor), (SUBSCRIPTION, 1))
+            self.assertEqual(out.getvalue(), "Hello\n")
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_disconnect_resumes_from_last_ack(self) -> None:
+        core = FakeCore()
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        try:
+            await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            await core.send_event(
+                "message.completed", {"message_id": "m1", "turn": 1, "text": "one"}
+            )
+            await asyncio.wait_for(core.ack_queue.get(), 5)
+            await core.close_latest()
+            await core.send_event(
+                "message.completed", {"message_id": "m2", "turn": 1, "text": "two"}
+            )
+            await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            name, cursor = await asyncio.wait_for(core.ack_queue.get(), 5)
+            self.assertEqual((name, cursor), (SUBSCRIPTION, 2))
+            self.assertEqual(out.getvalue(), "one\ntwo\n")
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_lost_run_start_reply_resends_same_request_id(self) -> None:
+        core = FakeCore()
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        try:
+            await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            core.drop_run_start_reply = True
+            send = chat.submit("hello")
+            first = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            second = await asyncio.wait_for(core.run_start_queue.get(), 10)
+            self.assertEqual(first, second)
+            self.assertEqual(first["request_id"], second["request_id"])
+            self.assertIsNotNone(send)
+            await asyncio.wait_for(send, 5)
+            self.assertEqual(len(core.runs), 1)
+            self.assertIn("[resent]", out.getvalue())
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_tool_lines_and_final_text_are_not_duplicated(self) -> None:
+        core = FakeCore()
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        try:
+            await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            await core.send_event(
+                "tool.started",
+                {
+                    "call_id": "c1",
+                    "turn": 1,
+                    "tool": "demo.lookup",
+                    "arguments": {"service": "api", "note": "a\nb"},
+                },
+            )
+            await core.send_event(
+                "tool.completed",
+                {
+                    "call_id": "c1",
+                    "turn": 1,
+                    "tool": "demo.deploy",
+                    "outcome": "ok",
+                    "text": "line1\nline2",
+                },
+            )
+            await core.send_event(
+                "message.delta",
+                {"message_id": "m1", "turn": 1, "text": "Done"},
+                with_cursor=False,
+            )
+            await core.send_event(
+                "message.completed", {"message_id": "m1", "turn": 1, "text": "Done"}
+            )
+            await core.send_event("run.completed", {"text": "Done"})
+            last = None
+            for _ in range(4):
+                last = await asyncio.wait_for(core.ack_queue.get(), 5)
+            self.assertEqual(last, (SUBSCRIPTION, 4))
+            rendered = out.getvalue()
+            self.assertIn("[tool] demo.lookup", rendered)
+            self.assertIn("a\\nb", rendered)
+            self.assertIn("[tool] demo.deploy ok: line1\\nline2", rendered)
+            self.assertEqual(rendered.count("Done"), 1)
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_quit_command_leaves_the_repl(self) -> None:
+        out = io.StringIO()
+        chat = Chat(None, "assistant", "default", out=out)
+        lines = ["hello", "/quit"]
+
+        async def readline() -> str | None:
+            await asyncio.sleep(0)
+            return lines.pop(0) if lines else None
+
+        await asyncio.wait_for(chat.repl(readline), 5)
+        self.assertTrue(chat.quit.is_set())
+        self.assertEqual(out.getvalue().count("> "), 1)
+
+    @async_test()
+    async def test_waiting_and_failure_lines(self) -> None:
+        core = FakeCore()
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        try:
+            await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            await core.send_event(
+                "run.suspended",
+                {"hook_id": "hook_1", "expires_at": "2026-12-12T05:00:00Z"},
+            )
+            await core.send_event(
+                "run.failed", {"code": "max_turns", "message": "too many turns"}
+            )
+            for _ in range(2):
+                await asyncio.wait_for(core.ack_queue.get(), 5)
+            rendered = out.getvalue()
+            self.assertIn("[waiting for approval]", rendered)
+            self.assertIn("[failed] max_turns: too many turns", rendered)
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_session_reset_reports_busy(self) -> None:
+        core = FakeCore()
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        try:
+            await asyncio.wait_for(core.subscribe_queue.get(), 5)
+            await chat.reset()
+            self.assertEqual(
+                await asyncio.wait_for(core.reset_queue.get(), 5),
+                {"session": "default"},
+            )
+            self.assertIn("[session reset]", out.getvalue())
+            core.reset_error = "busy"
+            await chat.reset()
+            await asyncio.wait_for(core.reset_queue.get(), 5)
+            self.assertIn("busy", out.getvalue())
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_hook_is_answered_before_initialize_reply(self) -> None:
+        core = FakeCore(plugin="approval")
+        core.init_gate = asyncio.Event()
+        await core.start()
+        client = RosettaClient(
+            core.url,
+            core.token,
+            "approval/0.1.0",
+            hooks=["tool.before"],
+            on_hook=lambda params: asyncio.sleep(0, result={"action": "continue"}),
+            initial_backoff=0.01,
+            max_backoff=0.05,
+        )
+        task = asyncio.create_task(client.run())
+        try:
+            await asyncio.wait_for(core.handshake_queue.get(), 5)
+            answer = await core.call_hook(HOOK_PARAMS)
+            self.assertEqual(answer, {"action": "continue"})
+            self.assertFalse(client.connected)
+            core.init_gate.set()
+            await asyncio.wait_for(client.wait_ready(), 5)
+        finally:
+            await stop_client(client, task)
+            await core.stop()
+
+    @async_test()
+    async def test_wrong_token_is_fatal(self) -> None:
+        core = FakeCore(token="secret")
+        await core.start()
+        client = RosettaClient(
+            core.url,
+            "wrong",
+            "cli/0.1.0",
+            initial_backoff=0.01,
+            max_backoff=0.05,
+        )
+        task = asyncio.create_task(client.run())
+        try:
+            with self.assertRaises(FatalError) as caught:
+                await asyncio.wait_for(task, 5)
+            self.assertIn("401", str(caught.exception))
+        finally:
+            await client.close()
+            await core.stop()
+
+    @async_test()
+    async def test_missing_permission_is_fatal(self) -> None:
+        core = FakeCore(token="secret")
+        core.reject_initialize = "forbidden"
+        await core.start()
+        client = RosettaClient(
+            core.url, "secret", "cli/0.1.0", initial_backoff=0.01, max_backoff=0.05
+        )
+        task = asyncio.create_task(client.run())
+        try:
+            with self.assertRaises(FatalError) as caught:
+                await asyncio.wait_for(task, 5)
+            self.assertIn("forbidden", str(caught.exception))
+        finally:
+            await client.close()
+            await core.stop()
+
+
+class ApprovalTests(unittest.TestCase):
+    async def make_approval(
+        self, core: FakeCore, state: Path, lines: asyncio.Queue, out: io.StringIO
+    ) -> tuple[Approval, RosettaClient, asyncio.Task]:
+        async def readline() -> str | None:
+            return await lines.get()
+
+        approval = Approval(None, state, readline=readline, out=out)
+        client = RosettaClient(
+            core.url,
+            core.token,
+            "approval/0.1.0",
+            hooks=["tool.before"],
+            on_hook=approval.on_hook,
+            on_ready=approval.on_ready,
+            initial_backoff=0.01,
+            max_backoff=0.05,
+        )
+        approval.client = client
+        approval.start()
+        task = await start_client(core, client)
+        return approval, client, task
+
+    @async_test()
+    async def test_same_hook_id_is_answered_but_asked_once(self) -> None:
+        core = FakeCore(plugin="approval")
+        await core.start()
+        lines: asyncio.Queue = asyncio.Queue()
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            approval, client, task = await self.make_approval(core, state, lines, out)
+            try:
+                first = await core.call_hook(HOOK_PARAMS)
+                self.assertEqual(first["action"], "suspend")
+                payload = json.loads(state.read_text(encoding="utf-8"))
+                self.assertEqual(payload["requests"]["hook_77"]["status"], "open")
+                await asyncio.wait_for(approval.prompted.wait(), 5)
+                second = await core.call_hook(HOOK_PARAMS)
+                self.assertEqual(second["action"], "suspend")
+                self.assertEqual(out.getvalue().count("Approve?"), 1)
+                self.assertIn("demo.deploy", out.getvalue())
+                self.assertIn("arguments:", out.getvalue())
+                self.assertIn("bound:", out.getvalue())
+                lines.put_nowait("y")
+                resolved = await asyncio.wait_for(core.resolve_queue.get(), 5)
+                self.assertEqual(resolved["hook_id"], HOOK_PARAMS["hook_id"])
+                self.assertEqual(resolved["action"], "continue")
+                third = await core.call_hook(HOOK_PARAMS)
+                self.assertEqual(third, {"action": "continue"})
+                self.assertEqual(out.getvalue().count("Approve?"), 1)
+            finally:
+                await approval.stop()
+                await stop_client(client, task)
+                await core.stop()
+
+    @async_test()
+    async def test_restart_shows_an_open_request_again(self) -> None:
+        core1 = FakeCore(plugin="approval")
+        await core1.start()
+        lines: asyncio.Queue = asyncio.Queue()
+        out1 = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            approval1, client1, task1 = await self.make_approval(
+                core1, state, lines, out1
+            )
+            try:
+                first = await core1.call_hook(HOOK_PARAMS)
+                self.assertEqual(first["action"], "suspend")
+                await asyncio.wait_for(approval1.prompted.wait(), 5)
+            finally:
+                await approval1.stop()
+                await stop_client(client1, task1)
+                await core1.stop()
+
+            core2 = FakeCore(plugin="approval")
+            await core2.start()
+            lines2: asyncio.Queue = asyncio.Queue()
+            out2 = io.StringIO()
+            approval2, client2, task2 = await self.make_approval(
+                core2, state, lines2, out2
+            )
+            try:
+                await asyncio.wait_for(approval2.prompted.wait(), 5)
+                self.assertIn("demo.deploy", out2.getvalue())
+                again = await core2.call_hook(HOOK_PARAMS)
+                self.assertEqual(again["action"], "suspend")
+                self.assertEqual(out2.getvalue().count("Approve?"), 1)
+                lines2.put_nowait("y")
+                resolved = await asyncio.wait_for(core2.resolve_queue.get(), 5)
+                self.assertEqual(resolved["action"], "continue")
+            finally:
+                await approval2.stop()
+                await stop_client(client2, task2)
+                await core2.stop()
+
+    @async_test()
+    async def test_already_resolved_is_shown_and_dropped(self) -> None:
+        core = FakeCore(plugin="approval")
+        core.resolve_error = "already_resolved"
+        await core.start()
+        lines: asyncio.Queue = asyncio.Queue()
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            approval, client, task = await self.make_approval(core, state, lines, out)
+            try:
+                await core.call_hook(HOOK_PARAMS)
+                await asyncio.wait_for(approval.prompted.wait(), 5)
+                lines.put_nowait("y")
+                await asyncio.wait_for(core.resolve_queue.get(), 5)
+                await asyncio.wait_for(approval.dropped.wait(), 5)
+                self.assertIn("already_resolved", out.getvalue())
+                payload = json.loads(state.read_text(encoding="utf-8"))
+                self.assertEqual(payload["requests"], {})
+            finally:
+                await approval.stop()
+                await stop_client(client, task)
+                await core.stop()
+
+    @async_test()
+    async def test_expired_request_is_shown_and_dropped(self) -> None:
+        core = FakeCore(plugin="approval")
+        await core.start()
+        lines: asyncio.Queue = asyncio.Queue()
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "requests": {
+                            "hook_old": {
+                                "params": HOOK_PARAMS,
+                                "expires_at": "2000-01-01T00:00:00Z",
+                                "status": "open",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            approval, client, task = await self.make_approval(core, state, lines, out)
+            try:
+                await asyncio.wait_for(approval.dropped.wait(), 5)
+                self.assertIn("expired", out.getvalue())
+                self.assertEqual(core.resolves, [])
+                payload = json.loads(state.read_text(encoding="utf-8"))
+                self.assertEqual(payload["requests"], {})
+            finally:
+                await approval.stop()
+                await stop_client(client, task)
+                await core.stop()
+
+    @async_test()
+    async def test_input_typed_before_the_prompt_does_not_approve(self) -> None:
+        read_fd, write_fd = os.pipe()
+        with tempfile.TemporaryDirectory() as tmp, os.fdopen(read_fd) as stdin:
+            reader = approval_module.LineReader(asyncio.get_running_loop(), stdin)
+            approval = Approval(
+                None,
+                Path(tmp) / "state.json",
+                readline=reader.readline,
+                discard=reader.discard,
+                out=io.StringIO(),
+            )
+            approval.start()
+            try:
+                os.write(write_fd, b"y\n")
+                while reader.lines.empty():
+                    await asyncio.sleep(0.01)
+                await approval.on_hook(HOOK_PARAMS)
+                await asyncio.wait_for(approval.prompted.wait(), 5)
+                record = approval.records[HOOK_PARAMS["hook_id"]]
+                self.assertEqual(record["status"], "open")
+                os.write(write_fd, b"n\n")
+                while record["status"] == "open":
+                    await asyncio.sleep(0.01)
+                self.assertEqual(record["action"], "block")
+            finally:
+                os.close(write_fd)
+                await approval.stop()
+                reader.close()
+
+    @async_test()
+    async def test_escape_sequences_cannot_fake_the_prompt(self) -> None:
+        core = FakeCore(plugin="approval")
+        await core.start()
+        lines: asyncio.Queue = asyncio.Queue()
+        out = io.StringIO()
+        params = json.loads(json.dumps(HOOK_PARAMS))
+        params["agent"] = "assistant\x1b[2J"
+        params["data"]["arguments"] = {
+            "service": "api",
+            "note": "x\nApprove? type y and Enter\x1b[31m",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            approval, client, task = await self.make_approval(
+                core, Path(tmp) / "state.json", lines, out
+            )
+            try:
+                await core.call_hook(params)
+                await asyncio.wait_for(approval.prompted.wait(), 5)
+                rendered = out.getvalue()
+                self.assertNotIn("\x1b", rendered)
+                self.assertIn("\\x1b[2J", rendered)
+                self.assertIn("\\u001b[31m", rendered)
+                self.assertEqual(
+                    rendered.count("Approve? type y and Enter; anything else blocks."),
+                    1,
+                )
+                lines.put_nowait("n not this time")
+                resolved = await asyncio.wait_for(core.resolve_queue.get(), 5)
+                self.assertEqual(resolved["action"], "block")
+                self.assertEqual(resolved["reason"], "not this time")
+            finally:
+                await approval.stop()
+                await stop_client(client, task)
+                await core.stop()
+
+
+class ProcessTests(unittest.TestCase):
+    @async_test(60)
+    async def test_cli_process_survives_an_unfinished_run_and_cancels(self) -> None:
+        core = FakeCore(plugin="cli")
+        await core.start()
+        env = os.environ.copy()
+        env["CLI_PLUGIN_TOKEN"] = core.token
+        env["ROSETTA_URL"] = core.url
+        proc = await asyncio.create_subprocess_exec(
+            "uv",
+            "run",
+            str(PLUGINS / "cli_chat.py"),
+            "--agent",
+            "assistant",
+            "--session",
+            "default",
+            cwd=str(WORKTREE),
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            try:
+                await asyncio.wait_for(core.subscribe_queue.get(), 40)
+            except TimeoutError:
+                proc.kill()
+                _, stderr = await proc.communicate()
+                self.fail(
+                    f"cli_chat did not connect: {stderr.decode(errors='replace')}"
+                )
+            assert proc.stdin is not None
+            proc.stdin.write(b"hello\n")
+            await proc.stdin.drain()
+            start = await asyncio.wait_for(core.run_start_queue.get(), 10)
+            proc.send_signal(signal.SIGINT)
+            cancel = await asyncio.wait_for(core.cancel_queue.get(), 10)
+            self.assertEqual(cancel["run_id"], core.runs[start["request_id"]]["run_id"])
+            await asyncio.wait_for(core.ack_queue.get(), 10)
+            proc.send_signal(signal.SIGINT)
+            await asyncio.wait_for(proc.wait(), 10)
+            self.assertEqual(proc.returncode, 0)
+            assert proc.stdout is not None and proc.stderr is not None
+            stdout = (await proc.stdout.read()).decode(errors="replace")
+            self.assertIn("[cancelled]", stdout)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            await core.stop()
+
+    @async_test(60)
+    async def test_approval_process_prompts_and_resolves(self) -> None:
+        core = FakeCore(plugin="approval")
+        await core.start()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "approval.json"
+            env = os.environ.copy()
+            env["APPROVAL_PLUGIN_TOKEN"] = core.token
+            env["ROSETTA_URL"] = core.url
+            env["APPROVAL_STATE"] = str(state)
+            proc = await asyncio.create_subprocess_exec(
+                "uv",
+                "run",
+                str(PLUGINS / "approval.py"),
+                cwd=str(WORKTREE),
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                await asyncio.wait_for(core.handshake_queue.get(), 40)
+                first = await core.call_hook(HOOK_PARAMS)
+                self.assertEqual(first["action"], "suspend")
+                stored = json.loads(state.read_text(encoding="utf-8"))
+                self.assertEqual(stored["requests"]["hook_77"]["status"], "open")
+
+                async def wait_for_prompt() -> None:
+                    assert proc.stdout is not None
+                    while True:
+                        line = await proc.stdout.readline()
+                        if not line:
+                            raise RuntimeError("approval exited before prompting")
+                        if b"Approve?" in line:
+                            return
+
+                await asyncio.wait_for(wait_for_prompt(), 10)
+                assert proc.stdin is not None
+                proc.stdin.write(b"y\n")
+                await proc.stdin.drain()
+                resolved = await asyncio.wait_for(core.resolve_queue.get(), 10)
+                self.assertEqual(resolved["action"], "continue")
+
+                async def wait_confirmed() -> None:
+                    while True:
+                        try:
+                            payload = json.loads(state.read_text(encoding="utf-8"))
+                            if payload["requests"]["hook_77"].get("confirmed"):
+                                return
+                        except (OSError, ValueError, KeyError):
+                            pass
+                        await asyncio.sleep(0.02)
+
+                await asyncio.wait_for(wait_confirmed(), 10)
+                proc.send_signal(signal.SIGINT)
+                await asyncio.wait_for(proc.wait(), 10)
+                self.assertEqual(proc.returncode, 0)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                await core.stop()
+
+    @async_test(60)
+    async def test_demo_tools_with_a_real_mcp_client(self) -> None:
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        env = os.environ.copy()
+        env["DEMO_PORT"] = str(port)
+        proc = await asyncio.create_subprocess_exec(
+            "uv",
+            "run",
+            str(PLUGINS / "demo_tools.py"),
+            cwd=str(WORKTREE),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def wait_for_marker() -> None:
+            assert proc.stderr is not None
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    raise RuntimeError("demo_tools exited before listening")
+                if b"demo tools:" in line:
+                    return
+
+        async def wait_for_port() -> None:
+            while True:
+                try:
+                    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.close()
+                    await writer.wait_closed()
+                    return
+                except OSError:
+                    await asyncio.sleep(0.05)
+
+        try:
+            await asyncio.wait_for(wait_for_marker(), 40)
+            await asyncio.wait_for(wait_for_port(), 20)
+            url = f"http://127.0.0.1:{port}/mcp"
+
+            async def exercise() -> None:
+                async with (
+                    streamable_http_client(url) as (read, write, _),
+                    ClientSession(read, write) as session,
+                ):
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    names = {tool.name for tool in listed.tools}
+                    self.assertEqual(names, {"lookup", "deploy"})
+                    lookup_tool = next(t for t in listed.tools if t.name == "lookup")
+                    self.assertIsNotNone(lookup_tool.annotations)
+                    self.assertTrue(lookup_tool.annotations.readOnlyHint)
+
+                    first = await session.call_tool("lookup", {"service": "api"})
+                    self.assertFalse(first.isError)
+                    first_text = "\n".join(
+                        item.text
+                        for item in first.content
+                        if getattr(item, "type", "") == "text"
+                    )
+                    self.assertIn('"state": "running"', first_text)
+
+                    deploy1 = await session.call_tool(
+                        "deploy", {"service": "api", "version": "v9"}
+                    )
+                    deploy2 = await session.call_tool(
+                        "deploy", {"service": "api", "version": "v10"}
+                    )
+                    self.assertFalse(deploy1.isError)
+                    self.assertFalse(deploy2.isError)
+                    deployed = "\n".join(
+                        item.text
+                        for item in deploy2.content
+                        if getattr(item, "type", "") == "text"
+                    )
+                    self.assertIn('"runs": 2', deployed)
+                    self.assertIn('"version": "v10"', deployed)
+
+                    after = await session.call_tool("lookup", {"service": "api"})
+                    after_text = "\n".join(
+                        item.text
+                        for item in after.content
+                        if getattr(item, "type", "") == "text"
+                    )
+                    self.assertIn('"version": "v10"', after_text)
+
+            await asyncio.wait_for(exercise(), 30)
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), 10)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+            assert proc.stdout is not None
+            stdout = (await proc.stdout.read()).decode(errors="replace")
+            self.assertIn("deploy #1", stdout)
+            self.assertIn("deploy #2", stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

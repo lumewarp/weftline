@@ -61,12 +61,15 @@ Plugin 送出的第一個請求必須是 `initialize`：
 }
 ```
 
-沒有共同版本，或要求了未授權的 hook，core 會回錯誤並關閉連線。
+Token 無效時，WebSocket 升級會直接以 HTTP `401` 失敗。沒有共同版本，或要求了未授權的 hook，core 會回錯誤並關閉連線。必須在連線後 10 秒內完成交握；不需要 hook 時可省略 `hooks`。
 
 ### 連線規則
 
 - Core **依收到的順序**處理同一條連線的請求，所以先送的 `run.start` 一定排在前面。雙方仍可同時有多個等待回覆的請求。
-- 同一個 token 可以有多條連線。同一個訂閱名稱或同一個 hook 時間點只屬於**最後登記的連線**，舊的那條會收到 `superseded` 通知。這讓 plugin 更新時能平順交接。
+- 同一個 token 可以有多條連線。同一個訂閱名稱或同一個 hook 時間點只屬於**最後登記的連線**，舊的那條會收到 `superseded` 通知，`params` 為 `{ "subscription": "…" }` 或 `{ "hook": "tool.before" }`。只有那一項被接手，連線本身仍可使用。這讓 plugin 更新時能平順交接。
+- Core 送來的請求可能比 `initialize` 的回覆先到，事件也可能比 `run.start` 的回覆先到。Plugin 等待回覆時，仍要處理收到的其他訊息。
+- 收到不認識的請求（有 `id`）時回 `-32601`，不認識的通知則忽略。
+- Core 每 30 秒送一次 WebSocket ping。90 秒沒有任何回應的連線會被關閉。
 - 設定裡有某個 hook，但連線時沒有登記，視為該 hook 的 plugin 離線。
 - 不支援 JSON-RPC batch。
 
@@ -105,7 +108,7 @@ Core **寫入資料庫後才回覆**。收到回覆就代表這個 run 不會遺
 | `request_id` | 必填，同一 plugin 內唯一。重送會回傳原本的 run，`duplicate` 為 `true`。相同 ID 但內容不同則回 `conflict` |
 | `input` | 一律視為**不可信**內容。目前只支援 `text` |
 | `context` | Core 自動加上命名空間，成為 `discord.user_id`。Plugin 寫不到別人的命名空間。值只能是字串、整數或布林值，不能是 `null`、小數或巢狀資料 |
-| `metadata` | 原樣附在該 run 的事件上，只給發起的 plugin。模型和其他 plugin 都看不到 |
+| `metadata` | 原樣附在該 run 已寫入資料庫的事件上，只給發起的 plugin。`message.delta` 不含這個欄位，請用 `run_id` 對應。模型和其他 plugin 都看不到 |
 | `when_busy` | `queue`：排隊（預設）。`reject`：回 `busy`。`steer`（插入進行中的 run）保留 |
 
 檢查順序固定為：格式與權限 → `request_id` → `busy` → 排隊上限。所以已經接受過的請求，重送時一定得到原本的 run，不會因為現在很忙而被拒絕。比對內容時使用 plugin 原本送出的值。被拒絕的請求不會占用 `request_id`。
@@ -139,6 +142,8 @@ Session 屬於建立它的 plugin，這是 core 保證的界線，沒有設定�
 | `run.cancel { run_id }` | 取消，回覆目前狀態。已經結束的 run 不變 |
 | `run.get { run_id }` | 查詢目前狀態與最終結果 |
 | `session.reset { session }` | 之後的 run 不再看到先前的歷史。有尚未結束的 run 時回 `busy` |
+
+`session` 一律填自己取的名稱，不含 plugin 前綴。`run.cancel` 回覆 `{ run_id, status }`；`session.reset` 回覆 `{}`。
 
 取消排隊中或暫停中的 run 會立刻生效。取消執行中的 run 會先進入 `cancelling`：通知 LLM 和工具停止，等工具結束或寬限時間（預設 10 秒）到了才真正結束。在那之前不會開始同一個 session 的下一個 run，避免兩者同時操作同一份資料。
 
@@ -190,7 +195,8 @@ Core 以通知送出事件：
 ### 送達保證
 
 - 訂閱以 plugin 加 `name` 識別，建立時就存下起點，之後進度存在 core。重新訂閱時 `filter` 必須相同，否則回 `conflict`；要更改請先 `events.unsubscribe { name }`。
-- Plugin 處理完後送 `events.ack { "name": "replies", "cursor": 1042 }`，代表**這個位置以前的全部處理完了**。較舊的 ack 會被忽略，超過已送出位置的回 `invalid`。
+- Plugin 處理完後送 `events.ack { "name": "replies", "cursor": 1042 }`，代表**這個位置以前的全部處理完了**。較舊的 ack 會被忽略，超過**這條連線**已送出位置的回 `invalid`，所以重新連線後，要等收到該事件才能 ack。
+- `events.subscribe` 回覆 `{ name, cursor }`，`cursor` 是目前的起點。`events.ack` 和 `events.unsubscribe` 回覆 `{}`。
 - 重新連線後，從最後一次 ack 的下一筆繼續。**每個事件至少送達一次，可能重複**，plugin 要用 `cursor` 去重。
 - 同一個 session 的事件保證依序送達。
 - 新的訂閱預設從當下開始，可用 `"from": "earliest"` 從最早保留的事件讀起。
@@ -203,7 +209,7 @@ Core 以通知送出事件：
 | `run.suspended` `run.resumed` | 因 hook 暫停與恢復 |
 | `run.completed` `run.failed` `run.cancelled` | 終點，每個 run 恰有一個 |
 | `message.delta` | 逐字輸出。**不寫入資料庫、沒有 `cursor`、斷線不補送**。補送完舊事件後才會開始送 |
-| `message.completed` | 完整訊息。以此為準，覆蓋 `message_id` 相同的 delta |
+| `message.completed` | 完整訊息。以此為準，覆蓋 `message_id` 相同的 delta。Core 重啟後會重新詢問模型，並使用新的 `message_id`；先前只收到 delta 的訊息不會再完成 |
 | `tool.started` | 已寫入紀錄，即將執行 |
 | `tool.completed` | `outcome` 為 `ok`、`error`、`blocked`、`cancelled` 或 `unknown` |
 
@@ -275,7 +281,9 @@ Hook 會讓 run 停下來等回應，所以只在這些時間點提供：
 | `{ "action": "continue" }` | 兩者 | 繼續 |
 | `{ "action": "modify", "data": { } }` | `mutate` | 以新內容取代 |
 | `{ "action": "block", "reason": "…" }` | `gate` | 擋下。在 `tool.before`，理由會告訴模型，run 繼續；在 `run.before`，run 以 `blocked_by_hook` 失敗 |
-| `{ "action": "suspend", "expires_at": "…" }` | `gate` | 暫停，稍後再決定 |
+| `{ "action": "suspend", "expires_at": "…" }` | `gate` | 暫停，稍後再決定。`expires_at` 為 RFC 3339 時間 |
+
+`timeout_ms` 只限制這次回應。回應 `suspend` 之後，期限改由 `expires_at` 決定。
 
 ### `run.before` 能補入什麼
 
@@ -316,6 +324,7 @@ Hook 會讓 run 停下來等回應，所以只在這些時間點提供：
 }
 ```
 
+- 成功時回覆 `{}`。
 - 決定只能是 `continue` 或 `block`。第一個決定有效，之後的回 `already_resolved`。
 - 超過 `expires_at` 視為 `block`，core 停機期間過期的也一樣。期限不能超過設定的 `max_suspend`（預設 24 小時），超過則視為 hook 失敗。
 - `hook.resolve` 可以比 `suspend` 的回應先到，一樣有效。

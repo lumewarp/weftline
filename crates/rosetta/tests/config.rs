@@ -416,14 +416,14 @@ fn environment_escape_defaults_and_empty_values() {
         Path::new("."),
         r#"
 server:
-  listen: "$${HOST}:$PORT"
+  listen: "$${HOST}$PORT:8788"
   database: ${DB:-rosetta.sqlite}
   max_suspend: ${EMPTY:-24h}
 "#,
         &[("PORT", "8788"), ("EMPTY", "")],
     )
     .unwrap();
-    assert_eq!(settings.server.listen, "${HOST}:$PORT");
+    assert_eq!(settings.server.listen, "${HOST}$PORT:8788");
     assert_eq!(settings.server.database, PathBuf::from("rosetta.sqlite"));
     assert_eq!(settings.server.max_suspend, Duration::from_secs(86_400));
 
@@ -1301,4 +1301,21 @@ fn shipped_example_loads() {
         &BTreeSet::from([tool("demo.deploy")])
     );
     assert!(!agent.prompt.is_empty());
+}
+
+#[test]
+fn listen_must_have_a_host_and_a_port() {
+    for listen in ["localhost:8787", "[::1]:0", "0.0.0.0:9000"] {
+        parse_text(&format!("server: {{ listen: \"{listen}\" }}")).unwrap();
+    }
+    for listen in [
+        "8787",
+        "localhost",
+        ":8787",
+        "localhost:http",
+        "localhost:70000",
+    ] {
+        let error = err_text(&format!("server: {{ listen: \"{listen}\" }}"));
+        assert!(error.contains("server.listen"), "{listen}: {error}");
+    }
 }

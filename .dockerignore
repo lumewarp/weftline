@@ -1,0 +1,9 @@
+.git
+.gitignore
+.omh
+target
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+.DS_Store
+.env
