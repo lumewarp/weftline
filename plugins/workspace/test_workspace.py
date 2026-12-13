@@ -367,7 +367,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.exit_code, 0)
             # Stop it via idle
             state = mgr._sessions[vm_name(sid_main)]
-            state.last_used = 0.0
+            state.last_used = -1e9
             await mgr._idle_once()
             self.assertEqual(len(mgr._slot_holders), 0)
 
@@ -574,7 +574,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             for i in range(3):
                 st = mgr._sessions.get(name)
                 if st is not None:
-                    st.last_used = 0.0
+                    st.last_used = -1e9
                 res, _ = await asyncio.gather(
                     mgr.run(sid, f"cat /work/r && echo -{i}"),
                     mgr._idle_once(),
@@ -584,7 +584,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
 
             # Stop the VM, backdate its activity marker, and race expiry against run()
             st = mgr._sessions[name]
-            st.last_used = 0.0
+            st.last_used = -1e9
             await mgr._idle_once()
             marker = mgr._activity_dir / name
             old_ts = time.time() - 10.0
