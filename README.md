@@ -79,6 +79,15 @@ uv run plugins/approval/approval.py
 uv run plugins/cli/cli_chat.py --agent assistant
 ```
 
+Inside [Herdr](https://herdr.dev), one command starts all of this plus a workspace, skills, and context in a new tab (needs Docker and `jq`):
+
+```bash
+make up            # workspace-slim; `make up WS=vm` uses the KVM microVM
+make down          # stops everything and closes the tab
+```
+
+`make` lists the other targets, such as `make core` for a single service.
+
 Once core logs `listening on http://127.0.0.1:8787` and the CLI shows `>`, try:
 
 - `Check the status of billing` — invokes `demo.lookup`
