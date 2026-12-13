@@ -1,8 +1,9 @@
 # A small working setup. Export LLM_BASE_URL, LLM_API_KEY, LLM_DEFAULT_MODEL,
 # CLI_PLUGIN_TOKEN, APPROVAL_PLUGIN_TOKEN, and CONTEXT_PLUGIN_TOKEN before
 # starting rosetta. Plugin tokens are yours to choose: `openssl rand -hex 24`
-# makes a good one. The workspace tool server, skills server, and context
-# plugin are optional at run time; core starts without them.
+# makes a good one. The workspace and workspace-slim tool servers, the skills
+# server, and the context plugin are optional at run time; core starts without
+# them.
 server:
   listen: 127.0.0.1:8787
   database: rosetta.sqlite
@@ -19,7 +20,7 @@ plugins:
   cli:
     token: ${CLI_PLUGIN_TOKEN}
     allow: [trigger, subscribe]
-    agents: [assistant]
+    agents: [assistant, assistant-slim]
   approval:
     token: ${APPROVAL_PLUGIN_TOKEN}
     allow: [subscribe, "hook:tool.before"]
@@ -33,10 +34,13 @@ plugins:
 tools:
   demo:
     url: http://127.0.0.1:8000/mcp
-  # See README section 5. WORKSPACE_TOKEN is optional, but when set it must
-  # match the value given to the workspace server container.
+  # See README sections 5 and 6. WORKSPACE_TOKEN is optional, but when set it
+  # must match the value given to the workspace server container.
   workspace:
     url: http://127.0.0.1:8001/mcp
+    token: ${WORKSPACE_TOKEN:-}
+  workspace-slim:
+    url: http://127.0.0.1:8003/mcp
     token: ${WORKSPACE_TOKEN:-}
   skills:
     url: http://127.0.0.1:8002/mcp
@@ -83,6 +87,49 @@ agents:
         match: [demo.deploy]
         timeout: 5s
         on_failure: block
+  # Do not give one agent both workspaces: each has its own /work, and the
+  # model cannot tell which files are in which one.
+  assistant-slim:
+    model: main
+    prompt: prompts/assistant-slim.md
+    tools:
+      demo.lookup:
+        replay: safe
+      demo.deploy:
+        replay: unsafe
+      workspace-slim.run:
+        replay: unsafe
+        timeout: 330s
+        bind:
+          session_id: core.session_id
+      workspace-slim.import:
+        replay: safe
+        timeout: 180s
+        bind:
+          session_id: core.session_id
+      workspace-slim.export:
+        replay: safe
+        timeout: 180s
+        bind:
+          session_id: core.session_id
+      workspace-slim.view:
+        replay: safe
+        timeout: 120s
+        bind:
+          session_id: core.session_id
+      skills.view:
+        replay: safe
+    hooks:
+      - plugin: context
+        point: run.before
+        mode: mutate
+        timeout: 5s
+      - plugin: approval
+        point: tool.before
+        mode: gate
+        match: [demo.deploy]
+        timeout: 5s
+        on_failure: block
 
 limits:
   llm:
@@ -93,4 +140,6 @@ limits:
     demo:
       concurrency: 2
     workspace:
+      concurrency: 4
+    workspace-slim:
       concurrency: 4

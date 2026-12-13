@@ -1291,6 +1291,15 @@ fn shipped_example_loads() {
             .contains(&HookPoint::ToolBefore)
     );
     assert_eq!(settings.tools["demo"].url, "http://127.0.0.1:8000/mcp");
+    assert_eq!(
+        settings.tools["workspace-slim"].url,
+        "http://127.0.0.1:8003/mcp"
+    );
+    assert_eq!(
+        settings.plugins["cli"].agents,
+        BTreeSet::from(["assistant".to_owned(), "assistant-slim".to_owned()])
+    );
+    assert_eq!(settings.limits.tool_concurrency["workspace-slim"], 4);
 
     let agent = &settings.agents["assistant"];
     assert_eq!(agent.tools[&tool("demo.lookup")].replay, Replay::Safe);
@@ -1308,6 +1317,49 @@ fn shipped_example_loads() {
         &BTreeSet::from([tool("demo.deploy")])
     );
     assert!(!agent.prompt.is_empty());
+    assert!(!agent.tools.contains_key(&tool("workspace-slim.run")));
+
+    let slim = &settings.agents["assistant-slim"];
+    assert!(slim.prompt.contains("workspace-slim__run"));
+    assert_eq!(slim.tools[&tool("demo.lookup")].replay, Replay::Safe);
+    assert_eq!(slim.tools[&tool("demo.deploy")].replay, Replay::Unsafe);
+    assert_eq!(
+        slim.tools[&tool("workspace-slim.run")].replay,
+        Replay::Unsafe
+    );
+    assert_eq!(
+        slim.tools[&tool("workspace-slim.run")].timeout,
+        Some(Duration::from_secs(330))
+    );
+    assert_eq!(
+        slim.tools[&tool("workspace-slim.run")].bind["session_id"],
+        Bind::SessionId
+    );
+    assert_eq!(
+        slim.tools[&tool("workspace-slim.view")].timeout,
+        Some(Duration::from_secs(120))
+    );
+    assert_eq!(
+        slim.tools[&tool("workspace-slim.import")].timeout,
+        Some(Duration::from_secs(180))
+    );
+    assert_eq!(
+        slim.tools[&tool("workspace-slim.export")].timeout,
+        Some(Duration::from_secs(180))
+    );
+    assert_eq!(slim.tools[&tool("skills.view")].replay, Replay::Safe);
+    assert_eq!(slim.hooks.len(), 2);
+    assert_eq!(slim.hooks[0].plugin, "context");
+    assert_eq!(slim.hooks[0].point, HookPoint::RunBefore);
+    assert_eq!(slim.hooks[0].mode, HookMode::Mutate);
+    assert_eq!(slim.hooks[1].plugin, "approval");
+    assert_eq!(slim.hooks[1].point, HookPoint::ToolBefore);
+    assert_eq!(slim.hooks[1].mode, HookMode::Gate);
+    assert_eq!(
+        slim.hooks[1].match_tools.as_ref().unwrap(),
+        &BTreeSet::from([tool("demo.deploy")])
+    );
+    assert!(!slim.tools.contains_key(&tool("workspace.run")));
 }
 
 #[test]
