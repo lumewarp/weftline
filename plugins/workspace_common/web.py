@@ -72,7 +72,7 @@ def extract_call_id(ctx: Context | None) -> str | None:
     meta = ctx.request_context.meta
     if meta is None:
         return None
-    val = meta.model_dump().get("rosetta/call_id")
+    val = meta.model_dump().get("weftline/call_id")
     return val if isinstance(val, str) and val else None
 
 

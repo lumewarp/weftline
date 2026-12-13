@@ -1,12 +1,12 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rosetta-plugin", "websockets>=15,<18"]
+# dependencies = ["weftline-plugin", "websockets>=15,<18"]
 #
 # [tool.uv.sources]
-# rosetta-plugin = { path = "../client", editable = true }
+# weftline-plugin = { path = "../client", editable = true }
 # ///
-"""Tests for rosetta_files.py and CLI /upload & /download commands.
+"""Tests for weftline_files.py and CLI /upload & /download commands.
 
 Run directly with:
     uv run plugins/tests/test_cli_files.py
@@ -36,14 +36,14 @@ from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs, quote, urlsplit
 
-from rosetta_files import (
+from weftline_files import (
     FileClient,
     FileHttpError,
     FileTransferError,
     format_size,
     sanitize_filename,
 )
-from rosetta_plugin import RosettaClient
+from weftline_plugin import WeftlineClient
 
 PLUGINS = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PLUGINS / "cli"), str(PLUGINS / "tests")]
@@ -467,7 +467,7 @@ class FileClientTests(unittest.TestCase):
             with self.assertRaisesRegex(FileTransferError, "Permission denied"):
                 await client.download(fid, locked)
             full = mock.Mock(side_effect=OSError(errno.ENOSPC, "No space left"))
-            with mock.patch("rosetta_files.tempfile.mkstemp", full):
+            with mock.patch("weftline_files.tempfile.mkstemp", full):
                 with self.assertRaisesRegex(FileTransferError, "No space left"):
                     await client.download(fid, tmp)
             with self.assertRaises(FileTransferError):
@@ -481,7 +481,7 @@ class FileClientTests(unittest.TestCase):
 
             # A disk without hard links: still never overwrites.
             no_links = mock.Mock(side_effect=OSError(errno.EPERM, "no links"))
-            with mock.patch("rosetta_files.os.link", no_links):
+            with mock.patch("weftline_files.os.link", no_links):
                 got = await client.download(fid, Path(tmp) / "new.txt")
                 self.assertEqual(got.path.read_bytes(), b"content")
 
@@ -493,7 +493,7 @@ class FileClientTests(unittest.TestCase):
                 with self.assertRaisesRegex(FileTransferError, "already exists"):
                     await client.download(fid, Path(tmp) / "race.txt")
             self.assertEqual((Path(tmp) / "race.txt").read_bytes(), b"mine")
-            left = [p.name for p in Path(tmp).glob(".rosetta-dl-*")]
+            left = [p.name for p in Path(tmp).glob(".weftline-dl-*")]
             self.assertEqual(left, [])
 
     def test_sanitize_filename_edge_cases(self) -> None:
@@ -585,7 +585,7 @@ class CliFilesTests(unittest.TestCase):
                 chat = Chat(
                     None, "assistant", "default", out=out, file_client=file_client
                 )
-                client = RosettaClient(
+                client = WeftlineClient(
                     core.url,
                     core.token,
                     "cli/0.1.0",
@@ -659,7 +659,7 @@ class CliFilesTests(unittest.TestCase):
                 chat = Chat(
                     None, "assistant", "default", out=out, file_client=file_client
                 )
-                client = RosettaClient(
+                client = WeftlineClient(
                     core.url,
                     core.token,
                     "cli/0.1.0",

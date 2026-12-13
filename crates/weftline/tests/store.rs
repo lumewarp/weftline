@@ -1,0 +1,1901 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::Barrier;
+use weftline::ports::{
+    CancelRun, CreateRun, OpenSubscription, ResetSession, ResolveHook, Store, StoreError,
+    SuspendHook,
+};
+use weftline::settings::{PerContextLimit, Replay};
+use weftline::store::SqliteStore;
+use weftline::types::{
+    CallId, ChatReply, Context, ContextKey, ContextValue, Cursor, EventFilter, EventType,
+    FailureCode, HookDecision, HookId, HookMode, HookPoint, HookSlot, HookState, Injections,
+    InputPart, JsonObject, MessageId, ModelToolCall, NamedText, NewRun, QualifiedTool, Run,
+    RunError, RunId, RunStatus, SessionKey, SubscribeFrom, ToolCallStatus, ToolOutcome, ToolResult,
+    WhenBusy,
+};
+
+async fn open_temp_store() -> (TempDir, SqliteStore) {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("weftline.db");
+    let store = SqliteStore::open(&path).await.expect("open store");
+    (dir, store)
+}
+
+fn new_run(plugin: &str, agent: &str, session: Option<&str>, request_id: &str) -> NewRun {
+    NewRun {
+        plugin: plugin.to_owned(),
+        agent: agent.to_owned(),
+        session: session.map(str::to_owned),
+        request_id: request_id.to_owned(),
+        fingerprint: format!("fp:{plugin}:{agent}:{session:?}:{request_id}"),
+        input: vec![InputPart::Text {
+            text: format!("hello {request_id}"),
+        }],
+        context: Context::new(),
+        metadata: None,
+        when_busy: WhenBusy::Queue,
+    }
+}
+
+async fn create_ok(store: &SqliteStore, req: NewRun) -> Run {
+    match store.create_run(req, 200, &[]).await.expect("create_run") {
+        CreateRun::Created(run) => run,
+        other => panic!("expected Created, got {other:?}"),
+    }
+}
+
+fn json_obj(val: Value) -> JsonObject {
+    val.as_object().expect("json object").clone()
+}
+
+#[tokio::test]
+async fn create_run_idempotency_conflict_busy_and_queue_limits() {
+    let (_dir, store) = open_temp_store().await;
+
+    // 1. Create a queued run with queue_max = 1.
+    let mut r1 = new_run("discord", "bot", Some("s1"), "req-1");
+    r1.fingerprint = "fp-A".into();
+    let created = match store.create_run(r1.clone(), 1, &[]).await.unwrap() {
+        CreateRun::Created(run) => run,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(created.status, RunStatus::Queued);
+    assert_eq!(created.session.to_string(), "discord/s1");
+
+    // 2. Same request_id + equal fingerprint returns Duplicate EVEN WHEN queue is full!
+    let dup = store.create_run(r1.clone(), 1, &[]).await.unwrap();
+    assert_eq!(
+        dup,
+        CreateRun::Duplicate {
+            run_id: created.id.clone(),
+            status: RunStatus::Queued,
+        }
+    );
+
+    // 3. Same request_id + different fingerprint returns Conflict.
+    let mut conflict_req = r1.clone();
+    conflict_req.fingerprint = "fp-B".into();
+    assert_eq!(
+        store.create_run(conflict_req, 1, &[]).await.unwrap(),
+        CreateRun::Conflict
+    );
+
+    // 4. Busy rejection does NOT record request_id.
+    let mut busy_req = new_run("discord", "bot", Some("s1"), "req-busy");
+    busy_req.when_busy = WhenBusy::Reject;
+    assert_eq!(
+        store.create_run(busy_req.clone(), 10, &[]).await.unwrap(),
+        CreateRun::Busy
+    );
+
+    // 5. Overloaded (queue_max = 1) does NOT record request_id.
+    let overloaded_req = new_run("discord", "bot", Some("s2"), "req-overloaded");
+    assert_eq!(
+        store
+            .create_run(overloaded_req.clone(), 1, &[])
+            .await
+            .unwrap(),
+        CreateRun::Overloaded
+    );
+
+    // 6. Both rejected request_ids can be reused once conditions allow!
+    store.begin_run(&created.id).await.unwrap();
+    store.complete_run(&created.id).await.unwrap();
+
+    // Now s1 is idle and queue is empty: both previously rejected request_ids succeed.
+    assert!(matches!(
+        store.create_run(busy_req, 10, &[]).await.unwrap(),
+        CreateRun::Created(_)
+    ));
+    assert!(matches!(
+        store.create_run(overloaded_req, 10, &[]).await.unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // 7. Same request_id across different plugins is independent.
+    let other_plugin = new_run("slack", "bot", Some("s1"), "req-1");
+    assert!(matches!(
+        store.create_run(other_plugin, 10, &[]).await.unwrap(),
+        CreateRun::Created(_)
+    ));
+}
+
+#[tokio::test]
+async fn create_run_auto_session_does_not_collide_with_plugin_sessions() {
+    let (_dir, store) = open_temp_store().await;
+
+    let r1 = create_ok(&store, new_run("discord", "bot", None, "a1")).await;
+    let r2 = create_ok(&store, new_run("discord", "bot", None, "a2")).await;
+    let r3 = create_ok(&store, new_run("discord", "bot", Some("manual"), "a3")).await;
+
+    assert_ne!(r1.session, r2.session);
+    assert_ne!(r1.session, r3.session);
+    assert_ne!(r2.session, r3.session);
+    assert_eq!(r3.session.name, "manual");
+}
+
+#[tokio::test]
+async fn per_context_queued_limit_counts_only_matching_value() {
+    let (_dir, store) = open_temp_store().await;
+    let user_key = ContextKey::new("discord", "user_id");
+    let limits = vec![PerContextLimit {
+        key: user_key.clone(),
+        running: 1,
+        queued: 2,
+    }];
+
+    let make_user_run = |req_id: &str, user: Option<&str>| {
+        let mut r = new_run("discord", "bot", None, req_id);
+        if let Some(u) = user {
+            r.context
+                .insert(user_key.clone(), ContextValue::Text(u.to_owned()));
+        }
+        r
+    };
+
+    // Two queued runs for user "7" succeed.
+    let u7_a = match store
+        .create_run(make_user_run("u7-1", Some("7")), 100, &limits)
+        .await
+        .unwrap()
+    {
+        CreateRun::Created(r) => r,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert!(matches!(
+        store
+            .create_run(make_user_run("u7-2", Some("7")), 100, &limits)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // Third queued run for user "7" is Overloaded.
+    assert_eq!(
+        store
+            .create_run(make_user_run("u7-3", Some("7")), 100, &limits)
+            .await
+            .unwrap(),
+        CreateRun::Overloaded
+    );
+
+    // Different user "8" is NOT blocked.
+    assert!(matches!(
+        store
+            .create_run(make_user_run("u8-1", Some("8")), 100, &limits)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // Run without the context key is NOT blocked.
+    assert!(matches!(
+        store
+            .create_run(make_user_run("no-user", None), 100, &limits)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // Moving one of user "7"'s runs out of `queued` frees a queued slot.
+    store.begin_run(&u7_a.id).await.unwrap();
+    assert!(matches!(
+        store
+            .create_run(make_user_run("u7-3", Some("7")), 100, &limits)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+}
+
+#[tokio::test]
+async fn full_agent_loop_lifecycle_events_and_stale_state() {
+    let (_dir, store) = open_temp_store().await;
+
+    let mut req = new_run("discord", "music-bot", Some("ch-1"), "req-loop");
+    req.context.insert(
+        ContextKey::new("discord", "user_id"),
+        ContextValue::Text("secret-user-7".into()),
+    );
+    req.metadata = Some(json!({ "reply_to": "msg-99" }));
+
+    let run = create_ok(&store, req).await;
+
+    // Methods requiring `running` return StaleState while `queued`.
+    assert!(matches!(
+        store.freeze_injections(&run.id, &Injections::default()).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+    assert!(matches!(
+        store.finish_before(&run.id).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+    assert!(matches!(
+        store
+            .record_reply(&run.id, 1, &MessageId::generate(), &ChatReply::default())
+            .await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+    assert!(matches!(
+        store.complete_run(&run.id).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+    assert!(matches!(
+        store
+            .fail_run(
+                &run.id,
+                &RunError {
+                    code: FailureCode::Internal,
+                    message: "boom".into()
+                }
+            )
+            .await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+    assert!(matches!(
+        store.finish_cancel(&run.id).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+
+    // Unknown IDs give NotFound.
+    let bogus_run = RunId::generate();
+    let bogus_call = CallId::generate();
+    assert!(matches!(
+        store.begin_run(&bogus_run).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.load_run(&bogus_run).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .freeze_injections(&bogus_run, &Injections::default())
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.finish_before(&bogus_run).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .record_reply(&bogus_run, 1, &MessageId::generate(), &ChatReply::default())
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .freeze_arguments(&bogus_call, &JsonObject::new(), &JsonObject::new())
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .start_tool(
+                &bogus_call,
+                &QualifiedTool::parse("music.play").unwrap(),
+                Replay::Unsafe
+            )
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .finish_tool(
+                &bogus_call,
+                "music.play",
+                &ToolResult::text(ToolOutcome::Ok, "ok"),
+            )
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.complete_run(&bogus_run).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .fail_run(
+                &bogus_run,
+                &RunError {
+                    code: FailureCode::Internal,
+                    message: "x".into()
+                }
+            )
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.finish_cancel(&bogus_run).await,
+        Err(StoreError::NotFound)
+    ));
+
+    // Begin run: queued -> running.
+    store.begin_run(&run.id).await.unwrap();
+    // Calling begin_run again while running -> StaleState.
+    assert!(matches!(
+        store.begin_run(&run.id).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+
+    // Transaction 2a: freeze_injections keeps first value if called twice.
+    let inj1 = Injections {
+        instructions: vec![NamedText {
+            name: "soul".into(),
+            text: "be brief".into(),
+        }],
+        background: vec![NamedText {
+            name: "mem".into(),
+            text: "likes jazz".into(),
+        }],
+    };
+    let inj2 = Injections {
+        instructions: vec![NamedText {
+            name: "other".into(),
+            text: "ignored".into(),
+        }],
+        background: vec![],
+    };
+    store.freeze_injections(&run.id, &inj1).await.unwrap();
+    store.freeze_injections(&run.id, &inj2).await.unwrap();
+
+    // Transaction 2b: finish_before.
+    store.finish_before(&run.id).await.unwrap();
+
+    let state = store.load_run(&run.id).await.unwrap();
+    assert_eq!(state.injections, Some(inj1.clone()));
+    assert!(state.before_done);
+
+    // Transaction 3: record_reply with text and two tool calls.
+    let msg1 = MessageId::generate();
+    let reply1 = ChatReply {
+        text: Some("Searching...".into()),
+        reasoning: Some("need to play music".into()),
+        calls: vec![
+            ModelToolCall {
+                id: "provider-1".into(),
+                name: "music__play".into(),
+                arguments: r#"{"song":"blue"}"#.into(),
+            },
+            ModelToolCall {
+                id: "provider-2".into(),
+                name: "bad__tool".into(),
+                arguments: "not-json".into(),
+            },
+        ],
+        usage: None,
+    };
+    let turn1 = store
+        .record_reply(&run.id, 1, &msg1, &reply1)
+        .await
+        .unwrap();
+    assert_eq!(turn1.calls.len(), 2);
+    let call1 = &turn1.calls[0].id;
+    let call2 = &turn1.calls[1].id;
+    assert_ne!(call1, call2);
+
+    // Cannot complete_run while calls are unfinished.
+    assert!(matches!(
+        store.complete_run(&run.id).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+
+    // Cannot start_tool before freeze_arguments.
+    let music_play = QualifiedTool::parse("music.play").unwrap();
+    assert!(matches!(
+        store.start_tool(call1, &music_play, Replay::Unsafe).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+
+    // Transaction 4a: freeze_arguments keeps first value if called twice.
+    let args1 = json_obj(json!({ "song": "blue" }));
+    let args2 = json_obj(json!({ "song": "red" }));
+    assert_eq!(
+        store
+            .freeze_arguments(call1, &args1, &JsonObject::new())
+            .await
+            .unwrap(),
+        args1
+    );
+    assert_eq!(
+        store
+            .freeze_arguments(call1, &args2, &JsonObject::new())
+            .await
+            .unwrap(),
+        args1
+    );
+
+    // Transaction 4b: start_tool.
+    store
+        .start_tool(call1, &music_play, Replay::Unsafe)
+        .await
+        .unwrap();
+    // Second start_tool -> StaleState; freeze_arguments on Started -> StaleState.
+    assert!(matches!(
+        store.start_tool(call1, &music_play, Replay::Unsafe).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+    assert!(matches!(
+        store.freeze_arguments(call1, &args2, &JsonObject::new()).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+
+    // Transaction 5: finish_tool on Started call1 and Pending call2 (e.g. blocked/invalid).
+    let res1 = ToolResult::text(ToolOutcome::Ok, "playing blue");
+    store.finish_tool(call1, "music.play", &res1).await.unwrap();
+    // Finishing already-done call -> StaleState.
+    assert!(matches!(
+        store.finish_tool(call1, "music.play", &res1).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+
+    let res2 = ToolResult::text(ToolOutcome::Error, "unknown tool");
+    store.finish_tool(call2, "bad__tool", &res2).await.unwrap();
+
+    // Turn 2: final reply with text and no tool calls.
+    let msg2 = MessageId::generate();
+    let reply2 = ChatReply {
+        text: Some("All done!".into()),
+        reasoning: None,
+        calls: vec![],
+        usage: None,
+    };
+    store
+        .record_reply(&run.id, 2, &msg2, &reply2)
+        .await
+        .unwrap();
+
+    // Complete run.
+    store.complete_run(&run.id).await.unwrap();
+    // No further transitions after terminal state.
+    assert!(matches!(
+        store.complete_run(&run.id).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+    assert!(matches!(
+        store.begin_run(&run.id).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+
+    // Verify get_run for owner vs another plugin.
+    let view = store.get_run("discord", &run.id).await.unwrap().unwrap();
+    assert_eq!(view.status, RunStatus::Completed);
+    assert_eq!(view.text.as_deref(), Some("All done!"));
+    assert_eq!(view.error, None);
+    assert_eq!(view.session, "discord/ch-1");
+    assert_eq!(store.get_run("other", &run.id).await.unwrap(), None);
+
+    // Verify public event payloads and metadata visibility.
+    let own_events = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: vec![],
+                agents: None,
+                types: None,
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    let kinds: Vec<EventType> = own_events.events.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            EventType::RunQueued,
+            EventType::RunStarted,
+            EventType::MessageCompleted,
+            EventType::ToolStarted,
+            EventType::ToolCompleted,
+            EventType::ToolCompleted,
+            EventType::MessageCompleted,
+            EventType::RunCompleted,
+        ]
+    );
+    for ev in &own_events.events {
+        assert_eq!(ev.metadata, Some(json!({ "reply_to": "msg-99" })));
+        let serialized = serde_json::to_string(&ev.data).unwrap();
+        assert!(!serialized.contains("secret-user-7"));
+        assert!(!serialized.contains("be brief"));
+        assert!(!serialized.contains("likes jazz"));
+    }
+    assert_eq!(
+        own_events.events[2].data,
+        json!({ "message_id": msg1, "turn": 1, "text": "Searching..." })
+    );
+    assert_eq!(
+        own_events.events[3].data,
+        json!({ "call_id": call1, "turn": 1, "tool": "music.play", "arguments": { "song": "blue" } })
+    );
+    assert_eq!(
+        own_events.events[4].data,
+        json!({ "call_id": call1, "turn": 1, "tool": "music.play", "outcome": "ok", "text": "playing blue" })
+    );
+    assert_eq!(own_events.events[7].data, json!({ "text": "All done!" }));
+
+    // Observer plugin sees events for observed agent, WITHOUT metadata.
+    let obs_events = store
+        .read_events(
+            "auditor",
+            &EventFilter {
+                own: false,
+                observe: vec!["music-bot".into()],
+                agents: None,
+                types: None,
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs_events.events.len(), own_events.events.len());
+    for ev in &obs_events.events {
+        assert_eq!(ev.metadata, None);
+    }
+}
+
+#[tokio::test]
+async fn history_and_reset_session() {
+    let (_dir, store) = open_temp_store().await;
+    let session = SessionKey {
+        plugin: "discord".into(),
+        name: "room-1".into(),
+    };
+
+    // Unknown session -> NotFound.
+    assert_eq!(
+        store.reset_session(&session).await.unwrap(),
+        ResetSession::NotFound
+    );
+
+    // Create and finish 3 runs in room-1.
+    let mut runs = Vec::new();
+    for i in 1..=3 {
+        let r = create_ok(
+            &store,
+            new_run("discord", "bot", Some("room-1"), &format!("h-{i}")),
+        )
+        .await;
+        // Session is busy while unfinished.
+        assert_eq!(
+            store.reset_session(&session).await.unwrap(),
+            ResetSession::Busy
+        );
+        store.begin_run(&r.id).await.unwrap();
+        store
+            .record_reply(
+                &r.id,
+                1,
+                &MessageId::generate(),
+                &ChatReply {
+                    text: Some(format!("reply-{i}")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        store.complete_run(&r.id).await.unwrap();
+        runs.push(r);
+    }
+
+    // Create a 4th run and check history with limit = 2: newest 2, oldest first.
+    let r4 = create_ok(&store, new_run("discord", "bot", Some("room-1"), "h-4")).await;
+    let hist = store.history(&r4, 2).await.unwrap();
+    assert_eq!(hist.len(), 2);
+    assert_eq!(hist[0].turns[0].text.as_deref(), Some("reply-2"));
+    assert_eq!(hist[1].turns[0].text.as_deref(), Some("reply-3"));
+    assert!(store.history(&r4, 0).await.unwrap().is_empty());
+
+    // Finish r4, reset session, create r5: r5 sees no earlier history.
+    store.begin_run(&r4.id).await.unwrap();
+    store.complete_run(&r4.id).await.unwrap();
+    assert_eq!(
+        store.reset_session(&session).await.unwrap(),
+        ResetSession::Done
+    );
+
+    let r5 = create_ok(&store, new_run("discord", "bot", Some("room-1"), "h-5")).await;
+    assert!(store.history(&r5, 10).await.unwrap().is_empty());
+    store.begin_run(&r5.id).await.unwrap();
+    store.complete_run(&r5.id).await.unwrap();
+
+    let r6 = create_ok(&store, new_run("discord", "bot", Some("room-1"), "h-6")).await;
+    let hist_after_reset = store.history(&r6, 10).await.unwrap();
+    assert_eq!(hist_after_reset.len(), 1);
+    assert_eq!(
+        hist_after_reset[0].input,
+        vec![InputPart::Text {
+            text: "hello h-5".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_create_run_watch_cursor_in_order() {
+    let (_dir, store) = open_temp_store().await;
+    let store = Arc::new(store);
+    let total = 50usize;
+
+    let mut rx = store.watch_cursor();
+    let reader_store = Arc::clone(&store);
+    let reader = tokio::spawn(async move {
+        let filter = EventFilter {
+            own: true,
+            observe: vec![],
+            agents: None,
+            types: Some(vec![EventType::RunQueued]),
+        };
+        let mut after: Cursor = 0;
+        let mut seen = Vec::with_capacity(total);
+
+        loop {
+            let batch = reader_store
+                .read_events("bench", &filter, after, 7)
+                .await
+                .unwrap();
+            for ev in batch.events {
+                seen.push(ev.cursor);
+            }
+            after = batch.scanned_to;
+            if seen.len() == total {
+                break;
+            }
+            if *rx.borrow_and_update() <= after && rx.changed().await.is_err() {
+                break;
+            }
+        }
+        seen
+    });
+
+    let barrier = Arc::new(Barrier::new(total));
+    let mut writers = Vec::with_capacity(total);
+    for i in 0..total {
+        let s = Arc::clone(&store);
+        let b = Arc::clone(&barrier);
+        writers.push(tokio::spawn(async move {
+            b.wait().await;
+            let req = new_run("bench", "bot", None, &format!("c-{i}"));
+            match s.create_run(req, 100, &[]).await.unwrap() {
+                CreateRun::Created(_) => {}
+                other => panic!("expected Created, got {other:?}"),
+            }
+        }));
+    }
+
+    for w in writers {
+        w.await.unwrap();
+    }
+    let seen = reader.await.unwrap();
+    assert_eq!(seen.len(), total);
+    let unique: BTreeSet<Cursor> = seen.iter().copied().collect();
+    assert_eq!(unique.len(), total);
+    for pair in seen.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "cursors not strictly increasing: {seen:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hook_resolve_before_suspend_and_racing_resolves() {
+    let (_dir, store) = open_temp_store().await;
+    let store = Arc::new(store);
+
+    let run = create_ok(&store, new_run("discord", "bot", Some("s1"), "hk-1")).await;
+    store.begin_run(&run.id).await.unwrap();
+
+    let slot = HookSlot {
+        run_id: run.id.clone(),
+        call_id: None,
+        plugin: "approval".into(),
+        point: HookPoint::RunBefore,
+        mode: HookMode::Gate,
+    };
+
+    // open_hook is idempotent.
+    let rec1 = store.open_hook(&slot).await.unwrap();
+    let rec2 = store.open_hook(&slot).await.unwrap();
+    assert_eq!(rec1.id, rec2.id);
+    assert_eq!(rec1.state, HookState::Calling);
+
+    // Another plugin gets NotFound on resolve_hook.
+    assert_eq!(
+        store
+            .resolve_hook(
+                "intruder",
+                &rec1.id,
+                &HookDecision::Continue,
+                None,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+        ResolveHook::NotFound
+    );
+
+    // Two racing resolves while Calling: exactly one wins (Recorded), the other gets AlreadyResolved.
+    let barrier = Arc::new(Barrier::new(2));
+    let decision_a = HookDecision::Block {
+        reason: "denied".into(),
+    };
+    let decision_b = HookDecision::Continue;
+
+    let s1 = Arc::clone(&store);
+    let b1 = Arc::clone(&barrier);
+    let hid1 = rec1.id.clone();
+    let da = decision_a.clone();
+    let t1 = tokio::spawn(async move {
+        b1.wait().await;
+        s1.resolve_hook("approval", &hid1, &da, Some("alice"), Utc::now())
+            .await
+            .unwrap()
+    });
+
+    let s2 = Arc::clone(&store);
+    let b2 = Arc::clone(&barrier);
+    let hid2 = rec1.id.clone();
+    let db = decision_b.clone();
+    let t2 = tokio::spawn(async move {
+        b2.wait().await;
+        s2.resolve_hook("approval", &hid2, &db, Some("bob"), Utc::now())
+            .await
+            .unwrap()
+    });
+
+    let (r1, r2) = (t1.await.unwrap(), t2.await.unwrap());
+    let winner_decision = match (r1, r2) {
+        (ResolveHook::Recorded, ResolveHook::AlreadyResolved) => decision_a,
+        (ResolveHook::AlreadyResolved, ResolveHook::Recorded) => decision_b,
+        other => panic!("expected exactly one Recorded and one AlreadyResolved, got {other:?}"),
+    };
+
+    // suspend_hook after resolve returns AlreadyResolved with the winning decision.
+    assert_eq!(
+        store
+            .suspend_hook(&rec1.id, Utc::now() + Duration::minutes(5))
+            .await
+            .unwrap(),
+        SuspendHook::AlreadyResolved(winner_decision.clone())
+    );
+
+    // settle_hook returns the earlier decision (does not overwrite it).
+    let fallback = HookDecision::Block {
+        reason: "fallback".into(),
+    };
+    assert_eq!(
+        store.settle_hook(&rec1.id, &fallback).await.unwrap(),
+        winner_decision
+    );
+}
+
+#[tokio::test]
+async fn hook_expiry_and_resolve_at_or_after_expiry() {
+    let (_dir, store) = open_temp_store().await;
+    let run = create_ok(&store, new_run("discord", "bot", Some("s-exp"), "exp-1")).await;
+    store.begin_run(&run.id).await.unwrap();
+
+    let slot = HookSlot {
+        run_id: run.id.clone(),
+        call_id: None,
+        plugin: "approval".into(),
+        point: HookPoint::RunBefore,
+        mode: HookMode::Gate,
+    };
+    let rec = store.open_hook(&slot).await.unwrap();
+
+    let expires_at = Utc::now() + Duration::seconds(60);
+    assert_eq!(store.next_expiry().await.unwrap(), None);
+    assert_eq!(
+        store.suspend_hook(&rec.id, expires_at).await.unwrap(),
+        SuspendHook::Suspended
+    );
+    assert_eq!(store.next_expiry().await.unwrap(), Some(expires_at));
+
+    // Resolve AT expiry: returns AlreadyResolved and changes nothing.
+    assert_eq!(
+        store
+            .resolve_hook(
+                "approval",
+                &rec.id,
+                &HookDecision::Continue,
+                None,
+                expires_at
+            )
+            .await
+            .unwrap(),
+        ResolveHook::AlreadyResolved
+    );
+    // Resolve AFTER expiry: returns AlreadyResolved and changes nothing.
+    assert_eq!(
+        store
+            .resolve_hook(
+                "approval",
+                &rec.id,
+                &HookDecision::Continue,
+                None,
+                expires_at + Duration::seconds(1)
+            )
+            .await
+            .unwrap(),
+        ResolveHook::AlreadyResolved
+    );
+
+    // Run is still suspended and next_expiry still set.
+    assert_eq!(
+        store.load_run(&run.id).await.unwrap().run.status,
+        RunStatus::Suspended
+    );
+    assert_eq!(store.next_expiry().await.unwrap(), Some(expires_at));
+
+    // expire_hooks before expiry does nothing.
+    assert!(
+        store
+            .expire_hooks(expires_at - Duration::nanoseconds(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // expire_hooks at expiry blocks it once and moves run to resuming.
+    assert_eq!(
+        store.expire_hooks(expires_at).await.unwrap(),
+        vec![run.id.clone()]
+    );
+    assert_eq!(store.next_expiry().await.unwrap(), None);
+    assert_eq!(
+        store.load_run(&run.id).await.unwrap().run.status,
+        RunStatus::Resuming
+    );
+
+    // Second expire_hooks is a no-op.
+    assert!(
+        store
+            .expire_hooks(expires_at + Duration::seconds(5))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Begin resumed run -> emits run.resumed, and open_hook returns Resolved(Block).
+    store.begin_run(&run.id).await.unwrap();
+    let after = store.open_hook(&slot).await.unwrap();
+    assert!(matches!(
+        after.state,
+        HookState::Resolved(HookDecision::Block { .. })
+    ));
+}
+
+#[tokio::test]
+async fn cancel_in_every_state_and_every_tool_call_has_result() {
+    let (_dir, store) = open_temp_store().await;
+
+    // 1. Cancel in `queued`.
+    let r_queued = create_ok(&store, new_run("discord", "bot", None, "c-queued")).await;
+    // Another plugin gets NotFound.
+    assert_eq!(
+        store.request_cancel("other", &r_queued.id).await.unwrap(),
+        CancelRun::NotFound
+    );
+    assert_eq!(
+        store.request_cancel("discord", &r_queued.id).await.unwrap(),
+        CancelRun::Cancelled
+    );
+    // Cancel again on terminal Cancelled -> AlreadyFinished(Cancelled).
+    assert_eq!(
+        store.request_cancel("discord", &r_queued.id).await.unwrap(),
+        CancelRun::AlreadyFinished(RunStatus::Cancelled)
+    );
+
+    // 2. Cancel in `running` with one Started call and one Pending call.
+    let r_running = create_ok(&store, new_run("discord", "bot", None, "c-running")).await;
+    store.begin_run(&r_running.id).await.unwrap();
+    let turn = store
+        .record_reply(
+            &r_running.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![
+                    ModelToolCall {
+                        id: "p1".into(),
+                        name: "a__one".into(),
+                        arguments: "{}".into(),
+                    },
+                    ModelToolCall {
+                        id: "p2".into(),
+                        name: "a__two".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .freeze_arguments(&turn.calls[0].id, &JsonObject::new(), &JsonObject::new())
+        .await
+        .unwrap();
+    store
+        .start_tool(
+            &turn.calls[0].id,
+            &QualifiedTool::parse("a.one").unwrap(),
+            Replay::Unsafe,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .request_cancel("discord", &r_running.id)
+            .await
+            .unwrap(),
+        CancelRun::Cancelling
+    );
+    // Calling request_cancel again while Cancelling stays Cancelling.
+    assert_eq!(
+        store
+            .request_cancel("discord", &r_running.id)
+            .await
+            .unwrap(),
+        CancelRun::Cancelling
+    );
+    store.finish_cancel(&r_running.id).await.unwrap();
+
+    let state = store.load_run(&r_running.id).await.unwrap();
+    assert_eq!(state.run.status, RunStatus::Cancelled);
+    assert_eq!(state.turns[0].calls[0].status, ToolCallStatus::Done);
+    assert_eq!(
+        state.turns[0].calls[0].result.as_ref().unwrap().outcome,
+        ToolOutcome::Unknown
+    );
+    assert_eq!(state.turns[0].calls[1].status, ToolCallStatus::Done);
+    assert_eq!(
+        state.turns[0].calls[1].result.as_ref().unwrap().outcome,
+        ToolOutcome::Cancelled
+    );
+
+    // 3. Cancel in `suspended` with a Pending tool call and open hook.
+    let r_susp = create_ok(&store, new_run("discord", "bot", None, "c-susp")).await;
+    store.begin_run(&r_susp.id).await.unwrap();
+    let t_susp = store
+        .record_reply(
+            &r_susp.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                calls: vec![ModelToolCall {
+                    id: "p1".into(),
+                    name: "k8s__restart".into(),
+                    arguments: "{}".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let hook = store
+        .open_hook(&HookSlot {
+            run_id: r_susp.id.clone(),
+            call_id: Some(t_susp.calls[0].id.clone()),
+            plugin: "approval".into(),
+            point: HookPoint::ToolBefore,
+            mode: HookMode::Gate,
+        })
+        .await
+        .unwrap();
+    store
+        .suspend_hook(&hook.id, Utc::now() + Duration::minutes(10))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.request_cancel("discord", &r_susp.id).await.unwrap(),
+        CancelRun::Cancelled
+    );
+    // Open hook was closed -> resolve_hook returns AlreadyResolved.
+    assert_eq!(
+        store
+            .resolve_hook(
+                "approval",
+                &hook.id,
+                &HookDecision::Continue,
+                None,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+        ResolveHook::AlreadyResolved
+    );
+    let susp_state = store.load_run(&r_susp.id).await.unwrap();
+    assert_eq!(susp_state.turns[0].calls[0].status, ToolCallStatus::Done);
+    assert_eq!(
+        susp_state.turns[0].calls[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .outcome,
+        ToolOutcome::Cancelled
+    );
+
+    // 4. Cancel in `resuming` with a Pending tool call.
+    let r_res = create_ok(&store, new_run("discord", "bot", None, "c-res")).await;
+    store.begin_run(&r_res.id).await.unwrap();
+    let t_res = store
+        .record_reply(
+            &r_res.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                calls: vec![ModelToolCall {
+                    id: "p1".into(),
+                    name: "k8s__restart".into(),
+                    arguments: "{}".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let hook_res = store
+        .open_hook(&HookSlot {
+            run_id: r_res.id.clone(),
+            call_id: Some(t_res.calls[0].id.clone()),
+            plugin: "approval".into(),
+            point: HookPoint::ToolBefore,
+            mode: HookMode::Gate,
+        })
+        .await
+        .unwrap();
+    store
+        .suspend_hook(&hook_res.id, Utc::now() + Duration::minutes(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .resolve_hook(
+                "approval",
+                &hook_res.id,
+                &HookDecision::Continue,
+                None,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+        ResolveHook::Resuming(r_res.id.clone())
+    );
+    assert_eq!(
+        store.request_cancel("discord", &r_res.id).await.unwrap(),
+        CancelRun::Cancelled
+    );
+    let res_state = store.load_run(&r_res.id).await.unwrap();
+    assert_eq!(res_state.turns[0].calls[0].status, ToolCallStatus::Done);
+    assert_eq!(
+        res_state.turns[0].calls[0].result.as_ref().unwrap().outcome,
+        ToolOutcome::Cancelled
+    );
+
+    // 5. Cancel in terminal `completed` and `failed`.
+    let r_done = create_ok(&store, new_run("discord", "bot", None, "c-done")).await;
+    store.begin_run(&r_done.id).await.unwrap();
+    store.complete_run(&r_done.id).await.unwrap();
+    assert_eq!(
+        store.request_cancel("discord", &r_done.id).await.unwrap(),
+        CancelRun::AlreadyFinished(RunStatus::Completed)
+    );
+
+    let r_fail = create_ok(&store, new_run("discord", "bot", None, "c-fail")).await;
+    store.begin_run(&r_fail.id).await.unwrap();
+    store
+        .fail_run(
+            &r_fail.id,
+            &RunError {
+                code: FailureCode::MaxTurns,
+                message: "too many turns".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.request_cancel("discord", &r_fail.id).await.unwrap(),
+        CancelRun::AlreadyFinished(RunStatus::Failed)
+    );
+}
+
+#[tokio::test]
+async fn read_events_scanned_to_and_subscriptions() {
+    let (_dir, store) = open_temp_store().await;
+
+    // Create 5 runs from plugin A and 1 from plugin B.
+    for i in 1..=5 {
+        create_ok(
+            &store,
+            new_run("plugin-a", "agent-a", None, &format!("a-{i}")),
+        )
+        .await;
+    }
+    let rb = create_ok(&store, new_run("plugin-b", "agent-b", None, "b-1")).await;
+    store.begin_run(&rb.id).await.unwrap();
+    store.complete_run(&rb.id).await.unwrap();
+
+    // Narrow filter for plugin-b with limit 1:
+    // Matching cursors are 6 (run.queued), 7 (run.started), 8 (run.completed).
+    let filter_b = EventFilter {
+        own: true,
+        observe: vec![],
+        agents: None,
+        types: None,
+    };
+    let b1 = store
+        .read_events("plugin-b", &filter_b, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(b1.events.len(), 1);
+    assert_eq!(b1.events[0].kind, EventType::RunQueued);
+    assert_eq!(b1.scanned_to, b1.events[0].cursor); // Did NOT skip cursor 7!
+
+    let b2 = store
+        .read_events("plugin-b", &filter_b, b1.scanned_to, 10)
+        .await
+        .unwrap();
+    assert_eq!(b2.events.len(), 2);
+    assert_eq!(b2.events[0].kind, EventType::RunStarted);
+    assert_eq!(b2.events[1].kind, EventType::RunCompleted);
+    assert_eq!(b2.scanned_to, b2.events[1].cursor);
+
+    // Non-matching filter moves scanned_to all the way to the log's end.
+    let non_matching = store
+        .read_events(
+            "plugin-c",
+            &EventFilter {
+                own: true,
+                observe: vec![],
+                agents: None,
+                types: None,
+            },
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(non_matching.events.is_empty());
+    assert_eq!(non_matching.scanned_to, b2.scanned_to);
+
+    // Subscriptions: Earliest vs Now, Conflict, Ack monotonic, Delete.
+    assert_eq!(
+        store
+            .open_subscription("plugin-b", "sub1", "filter-v1", SubscribeFrom::Earliest)
+            .await
+            .unwrap(),
+        OpenSubscription::Open { acked: 0 }
+    );
+    assert_eq!(
+        store
+            .open_subscription("plugin-b", "sub2", "filter-v1", SubscribeFrom::Now)
+            .await
+            .unwrap(),
+        OpenSubscription::Open {
+            acked: b2.scanned_to
+        }
+    );
+    assert_eq!(
+        store
+            .open_subscription("plugin-b", "sub1", "filter-v2", SubscribeFrom::Earliest)
+            .await
+            .unwrap(),
+        OpenSubscription::Conflict
+    );
+
+    store.ack("plugin-b", "sub1", 5).await.unwrap();
+    // Older cursor is ignored.
+    store.ack("plugin-b", "sub1", 2).await.unwrap();
+    assert_eq!(
+        store
+            .open_subscription("plugin-b", "sub1", "filter-v1", SubscribeFrom::Now)
+            .await
+            .unwrap(),
+        OpenSubscription::Open { acked: 5 }
+    );
+
+    // Other plugin gets NotFound on ack and delete.
+    assert!(matches!(
+        store.ack("plugin-a", "sub1", 6).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store.delete_subscription("plugin-a", "sub1").await,
+        Err(StoreError::NotFound)
+    ));
+
+    // Delete allows reopening with a different filter.
+    store.delete_subscription("plugin-b", "sub1").await.unwrap();
+    assert_eq!(
+        store
+            .open_subscription("plugin-b", "sub1", "filter-v2", SubscribeFrom::Earliest)
+            .await
+            .unwrap(),
+        OpenSubscription::Open { acked: 0 }
+    );
+}
+
+#[tokio::test]
+async fn reopen_after_drop_without_closing_preserves_everything() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("persist.db");
+
+    let (run1_id, run2_id, call_id, hook_id, expires_at, last_cursor) = {
+        let store = SqliteStore::open(&path).await.unwrap();
+
+        let mut req1 = new_run("discord", "bot", Some("s1"), "p-1");
+        req1.metadata = Some(json!({ "k": "v" }));
+        let r1 = create_ok(&store, req1).await;
+        store.begin_run(&r1.id).await.unwrap();
+        let t1 = store
+            .record_reply(
+                &r1.id,
+                1,
+                &MessageId::generate(),
+                &ChatReply {
+                    text: Some("hi".into()),
+                    reasoning: Some("thought".into()),
+                    calls: vec![ModelToolCall {
+                        id: "c".into(),
+                        name: "m__p".into(),
+                        arguments: "{}".into(),
+                    }],
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+        let cid = t1.calls[0].id.clone();
+        store
+            .freeze_arguments(&cid, &json_obj(json!({ "x": 1 })), &JsonObject::new())
+            .await
+            .unwrap();
+        let hk = store
+            .open_hook(&HookSlot {
+                run_id: r1.id.clone(),
+                call_id: Some(cid.clone()),
+                plugin: "approval".into(),
+                point: HookPoint::ToolBefore,
+                mode: HookMode::Gate,
+            })
+            .await
+            .unwrap();
+        let exp = Utc::now() + Duration::minutes(30);
+        store.suspend_hook(&hk.id, exp).await.unwrap();
+
+        let r2 = create_ok(&store, new_run("discord", "bot", Some("s2"), "p-2")).await;
+        store
+            .open_subscription("discord", "main", "f", SubscribeFrom::Earliest)
+            .await
+            .unwrap();
+        let cur = *store.watch_cursor().borrow();
+        store.ack("discord", "main", cur).await.unwrap();
+
+        // Drop `store` directly without closing pools!
+        (r1.id, r2.id, cid, hk.id, exp, cur)
+    };
+
+    let reopened = SqliteStore::open(&path).await.unwrap();
+    assert_eq!(*reopened.watch_cursor().borrow(), last_cursor);
+
+    let unfinished = reopened.unfinished_runs().await.unwrap();
+    assert_eq!(unfinished.len(), 2);
+    assert_eq!(unfinished[0].id, run1_id);
+    assert_eq!(unfinished[0].status, RunStatus::Suspended);
+    assert_eq!(unfinished[1].id, run2_id);
+    assert_eq!(unfinished[1].status, RunStatus::Queued);
+
+    let st = reopened.load_run(&run1_id).await.unwrap();
+    assert_eq!(st.turns.len(), 1);
+    assert_eq!(st.turns[0].calls[0].id, call_id);
+    assert_eq!(
+        st.turns[0].calls[0].frozen_arguments,
+        Some(json_obj(json!({ "x": 1 })))
+    );
+    assert_eq!(reopened.next_expiry().await.unwrap(), Some(expires_at));
+    assert_eq!(
+        reopened
+            .resolve_hook(
+                "approval",
+                &hook_id,
+                &HookDecision::Continue,
+                None,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+        ResolveHook::Resuming(run1_id.clone())
+    );
+    assert_eq!(
+        reopened
+            .open_subscription("discord", "main", "f", SubscribeFrom::Earliest)
+            .await
+            .unwrap(),
+        OpenSubscription::Open { acked: last_cursor }
+    );
+
+    // Ensure duplicate request_id still recognized after reopen.
+    let dup = reopened
+        .create_run(new_run("discord", "bot", Some("s1"), "p-1"), 100, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        dup,
+        CreateRun::Duplicate {
+            run_id: run1_id,
+            status: RunStatus::Resuming,
+        }
+    );
+}
+
+#[tokio::test]
+async fn hook_not_found_and_stale_state_cases() {
+    let (_dir, store) = open_temp_store().await;
+
+    let bogus_run = RunId::generate();
+    let bogus_hook = HookId::generate();
+
+    // open_hook on unknown run -> NotFound.
+    assert!(matches!(
+        store
+            .open_hook(&HookSlot {
+                run_id: bogus_run,
+                call_id: None,
+                plugin: "approval".into(),
+                point: HookPoint::RunBefore,
+                mode: HookMode::Gate,
+            })
+            .await,
+        Err(StoreError::NotFound)
+    ));
+
+    // suspend_hook / settle_hook on unknown hook -> NotFound.
+    assert!(matches!(
+        store
+            .suspend_hook(&bogus_hook, Utc::now() + Duration::seconds(30))
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        store
+            .settle_hook(&bogus_hook, &HookDecision::Continue)
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(
+        store
+            .resolve_hook(
+                "approval",
+                &bogus_hook,
+                &HookDecision::Continue,
+                None,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+        ResolveHook::NotFound
+    );
+
+    // open_hook on queued run -> StaleState.
+    let run = create_ok(&store, new_run("discord", "bot", None, "hk-err")).await;
+    let slot = HookSlot {
+        run_id: run.id.clone(),
+        call_id: None,
+        plugin: "approval".into(),
+        point: HookPoint::RunBefore,
+        mode: HookMode::Gate,
+    };
+    assert!(matches!(
+        store.open_hook(&slot).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+
+    store.begin_run(&run.id).await.unwrap();
+
+    // open_hook with bogus call_id -> NotFound.
+    assert!(matches!(
+        store
+            .open_hook(&HookSlot {
+                run_id: run.id.clone(),
+                call_id: Some(CallId::generate()),
+                plugin: "approval".into(),
+                point: HookPoint::ToolBefore,
+                mode: HookMode::Gate,
+            })
+            .await,
+        Err(StoreError::NotFound)
+    ));
+
+    let rec = store.open_hook(&slot).await.unwrap();
+    store
+        .suspend_hook(&rec.id, Utc::now() + Duration::seconds(60))
+        .await
+        .unwrap();
+
+    // suspend_hook / settle_hook on already suspended run/hook -> StaleState.
+    assert!(matches!(
+        store
+            .suspend_hook(&rec.id, Utc::now() + Duration::seconds(120))
+            .await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+    assert!(matches!(
+        store.settle_hook(&rec.id, &HookDecision::Continue).await,
+        Err(StoreError::StaleState(id)) if id == run.id
+    ));
+}
+
+#[tokio::test]
+async fn fail_run_and_finish_tool_while_cancelling_and_null_final_text() {
+    let (_dir, store) = open_temp_store().await;
+
+    // 1. fail_run finalizes Pending -> Cancelled, Started -> Unknown, and emits run.failed.
+    let r_fail = create_ok(&store, new_run("discord", "bot", None, "f-1")).await;
+    store.begin_run(&r_fail.id).await.unwrap();
+    let turn = store
+        .record_reply(
+            &r_fail.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![
+                    ModelToolCall {
+                        id: "1".into(),
+                        name: "svc__a".into(),
+                        arguments: "{}".into(),
+                    },
+                    ModelToolCall {
+                        id: "2".into(),
+                        name: "svc__b".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .freeze_arguments(&turn.calls[0].id, &JsonObject::new(), &JsonObject::new())
+        .await
+        .unwrap();
+    store
+        .start_tool(
+            &turn.calls[0].id,
+            &QualifiedTool::parse("svc.a").unwrap(),
+            Replay::Unsafe,
+        )
+        .await
+        .unwrap();
+
+    let err = RunError {
+        code: FailureCode::LlmError,
+        message: "upstream 500".into(),
+    };
+    store.fail_run(&r_fail.id, &err).await.unwrap();
+
+    let view = store.get_run("discord", &r_fail.id).await.unwrap().unwrap();
+    assert_eq!(view.status, RunStatus::Failed);
+    assert_eq!(view.text, None);
+    assert_eq!(view.error, Some(err));
+
+    let st = store.load_run(&r_fail.id).await.unwrap();
+    assert_eq!(
+        st.turns[0].calls[0].result.as_ref().unwrap().outcome,
+        ToolOutcome::Unknown
+    );
+    assert_eq!(
+        st.turns[0].calls[1].result.as_ref().unwrap().outcome,
+        ToolOutcome::Cancelled
+    );
+
+    let evs = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: vec![],
+                agents: None,
+                types: None,
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    // record_reply had text: None so no message.completed was emitted.
+    let kinds: Vec<EventType> = evs.events.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            EventType::RunQueued,
+            EventType::RunStarted,
+            EventType::ToolStarted,
+            EventType::ToolCompleted,
+            EventType::RunFailed,
+        ]
+    );
+    let completed = &evs.events[3].data;
+    assert_eq!(completed["call_id"], evs.events[2].data["call_id"]);
+    assert_eq!(completed["turn"], json!(1));
+    assert_eq!(completed["tool"], json!("svc.a"));
+    assert_eq!(completed["outcome"], json!("unknown"));
+    assert_eq!(
+        evs.events[4].data,
+        json!({ "code": "llm_error", "message": "upstream 500" })
+    );
+
+    // 2. finish_tool succeeds while Cancelling.
+    let r_canc = create_ok(&store, new_run("discord", "bot", None, "f-2")).await;
+    store.begin_run(&r_canc.id).await.unwrap();
+    let t_canc = store
+        .record_reply(
+            &r_canc.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                calls: vec![ModelToolCall {
+                    id: "1".into(),
+                    name: "svc__a".into(),
+                    arguments: "{}".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .freeze_arguments(&t_canc.calls[0].id, &JsonObject::new(), &JsonObject::new())
+        .await
+        .unwrap();
+    store
+        .start_tool(
+            &t_canc.calls[0].id,
+            &QualifiedTool::parse("svc.a").unwrap(),
+            Replay::Unsafe,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.request_cancel("discord", &r_canc.id).await.unwrap(),
+        CancelRun::Cancelling
+    );
+    store
+        .finish_tool(
+            &t_canc.calls[0].id,
+            "svc.a",
+            &ToolResult::text(ToolOutcome::Ok, "finished in grace"),
+        )
+        .await
+        .unwrap();
+    store.finish_cancel(&r_canc.id).await.unwrap();
+    let canc_st = store.load_run(&r_canc.id).await.unwrap();
+    assert_eq!(
+        canc_st.turns[0].calls[0].result.as_ref().unwrap().outcome,
+        ToolOutcome::Ok
+    );
+
+    // 3. complete_run with no text emits {"text": null}.
+    let r_empty = create_ok(&store, new_run("discord", "bot", None, "f-3")).await;
+    store.begin_run(&r_empty.id).await.unwrap();
+    store.complete_run(&r_empty.id).await.unwrap();
+    let done_evs = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: vec![],
+                agents: None,
+                types: Some(vec![EventType::RunCompleted]),
+            },
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done_evs.events.len(), 1);
+    assert_eq!(done_evs.events[0].data, json!({ "text": null }));
+}
+
+#[tokio::test]
+async fn tool_result_images_persist_enforce_limits_and_stay_out_of_load_run_and_events() {
+    use weftline::types::ToolImage;
+
+    let (_dir, store) = open_temp_store().await;
+    let run = create_ok(&store, new_run("discord", "bot", Some("s-img"), "img-1")).await;
+    store.begin_run(&run.id).await.unwrap();
+    store.finish_before(&run.id).await.unwrap();
+
+    // Turn 1: two calls, 2 images + 1 image.
+    let t1 = store
+        .record_reply(
+            &run.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![
+                    ModelToolCall {
+                        id: "p1".into(),
+                        name: "svc__a".into(),
+                        arguments: "{}".into(),
+                    },
+                    ModelToolCall {
+                        id: "p2".into(),
+                        name: "svc__b".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let img_a1 = ToolImage {
+        mime_type: "image/png".into(),
+        data: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 1],
+    };
+    let img_a2 = ToolImage {
+        mime_type: "image/jpeg".into(),
+        data: vec![0xFF, 0xD8, 0xFF, 2, 2, 2],
+    };
+    let img_b1 = ToolImage {
+        mime_type: "image/webp".into(),
+        data: b"RIFFxxxxWEBP3333".to_vec(),
+    };
+
+    store
+        .finish_tool(
+            &t1.calls[0].id,
+            "svc.a",
+            &ToolResult {
+                outcome: ToolOutcome::Ok,
+                text: "[image image/png]\n[image image/jpeg]".into(),
+                images: vec![img_a1.clone(), img_a2.clone()],
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .finish_tool(
+            &t1.calls[1].id,
+            "svc.b",
+            &ToolResult {
+                outcome: ToolOutcome::Ok,
+                text: "[image image/webp]".into(),
+                images: vec![img_b1.clone()],
+            },
+        )
+        .await
+        .unwrap();
+
+    // `load_run` never reads image bytes into memory.
+    let loaded = store.load_run(&run.id).await.unwrap();
+    assert!(
+        loaded.turns[0].calls[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .images
+            .is_empty()
+    );
+    assert!(
+        loaded.turns[0].calls[1]
+            .result
+            .as_ref()
+            .unwrap()
+            .images
+            .is_empty()
+    );
+
+    // `tool.completed` events never contain image bytes.
+    let evs = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: vec![],
+                agents: None,
+                types: Some(vec![EventType::ToolCompleted]),
+            },
+            0,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(evs.events.len(), 2);
+    for ev in &evs.events {
+        let obj = ev.data.as_object().unwrap();
+        assert!(!obj.contains_key("images"));
+        assert!(!obj.contains_key("data"));
+    }
+
+    // Loading all 3 images returns them in call & position order.
+    let all = store.load_run_images(&run.id, 10, 1024).await.unwrap();
+    assert_eq!(all.omitted, 0);
+    assert_eq!(
+        all.by_call[&t1.calls[0].id],
+        vec![img_a1.clone(), img_a2.clone()]
+    );
+    assert_eq!(all.by_call[&t1.calls[1].id], vec![img_b1.clone()]);
+
+    // Count limit keeps the newest 2 (img_a2 and img_b1) and reports 1 omitted.
+    let capped_count = store.load_run_images(&run.id, 2, 1024).await.unwrap();
+    assert_eq!(capped_count.omitted, 1);
+    assert_eq!(capped_count.by_call[&t1.calls[0].id], vec![img_a2.clone()]);
+    assert_eq!(capped_count.by_call[&t1.calls[1].id], vec![img_b1.clone()]);
+
+    // Byte limit keeps the newest suffix fitting in 22 bytes (img_b1=16 + img_a2=6 = 22).
+    let capped_bytes = store.load_run_images(&run.id, 10, 22).await.unwrap();
+    assert_eq!(capped_bytes.omitted, 1);
+    assert_eq!(capped_bytes.by_call[&t1.calls[0].id], vec![img_a2]);
+    assert_eq!(capped_bytes.by_call[&t1.calls[1].id], vec![img_b1]);
+}
+
+#[tokio::test]
+async fn old_database_with_0001_and_0002_upgrades_to_0003() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use weftline::types::ToolImage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy.sqlite");
+    let old_migrations_dir = dir.path().join("old_migrations");
+    std::fs::create_dir_all(&old_migrations_dir).unwrap();
+
+    // Copy ONLY 0001 and 0002 into a temporary migrations folder to simulate an old version.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in ["0001_init.sql", "0002_frozen_call_settings.sql"] {
+        std::fs::copy(
+            manifest_dir.join("migrations").join(file),
+            old_migrations_dir.join(file),
+        )
+        .unwrap();
+    }
+
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    let migrator = sqlx::migrate::Migrator::new(old_migrations_dir)
+        .await
+        .unwrap();
+    migrator.run(&pool).await.unwrap();
+
+    // Seed data written by the old version (a completed run with a done tool call).
+    sqlx::query(
+        "INSERT INTO sessions (plugin, name, reset_after_seq) VALUES ('discord', 'old-s', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id, plugin, agent, session_name, request_id, fingerprint, \
+                           input_json, context_json, status, before_done, final_text) \
+         VALUES ('run_old', 'discord', 'bot', 'old-s', 'req_old', 'fp_old', \
+                 '[{\"type\":\"text\",\"text\":\"hi\"}]', '{}', 'completed', 1, 'hello')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO turns (run_id, turn_number, message_id, text) \
+         VALUES ('run_old', 1, 'msg_old', 'hello')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, run_id, turn_number, position, wire_name, raw_arguments, \
+                                 status, result_outcome, result_text) \
+         VALUES ('call_old', 'run_old', 1, 0, 'svc__op', '{}', 'done', 'ok', '[image image/png omitted]')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Opening with the new SqliteStore must apply 0003 cleanly and preserve existing data.
+    let store = SqliteStore::open(&db_path).await.unwrap();
+    let old_state = store.load_run(&RunId("run_old".into())).await.unwrap();
+    assert_eq!(old_state.turns.len(), 1);
+    assert_eq!(
+        old_state.turns[0].calls[0].result.as_ref().unwrap().text,
+        "[image image/png omitted]"
+    );
+    let old_images = store
+        .load_run_images(&RunId("run_old".into()), 10, 1024)
+        .await
+        .unwrap();
+    assert!(old_images.by_call.is_empty());
+
+    // New runs on the upgraded database can store and load images.
+    let new = create_ok(&store, new_run("discord", "bot", Some("old-s"), "req_new")).await;
+    store.begin_run(&new.id).await.unwrap();
+    store.finish_before(&new.id).await.unwrap();
+    let t = store
+        .record_reply(
+            &new.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![ModelToolCall {
+                    id: "p1".into(),
+                    name: "svc__op".into(),
+                    arguments: "{}".into(),
+                }],
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    let png = ToolImage {
+        mime_type: "image/png".into(),
+        data: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 42],
+    };
+    store
+        .finish_tool(
+            &t.calls[0].id,
+            "svc.op",
+            &ToolResult {
+                outcome: ToolOutcome::Ok,
+                text: "[image image/png]".into(),
+                images: vec![png.clone()],
+            },
+        )
+        .await
+        .unwrap();
+
+    let loaded_images = store.load_run_images(&new.id, 10, 1024).await.unwrap();
+    assert_eq!(loaded_images.by_call[&t.calls[0].id], vec![png]);
+
+    // History still includes the old run cleanly.
+    let history = store.history(&new, 10).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].turns[0].calls[0].id.as_str(), "call_old");
+}

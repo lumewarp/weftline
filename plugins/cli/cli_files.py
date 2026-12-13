@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 
-from rosetta_files import (
+from weftline_files import (
     DEFAULT_WORKSPACE_URL,
     FileClient,
     FileTransferError,

@@ -1,6 +1,6 @@
 """Runtime test suite for workspace-slim.
 
-Runs inside the rosetta-workspace-slim container with:
+Runs inside the weftline-workspace-slim container with:
   --read-only --cap-drop ALL --security-opt no-new-privileges
   --tmpfs /data:rw,nosuid,nodev,uid=1000,gid=1000,mode=700
 
@@ -161,7 +161,7 @@ class IsolationTests(unittest.TestCase):
         unix_sock.bind(unix_path)
         unix_sock.listen(5)
 
-        abstract_name = f"rosetta-rt-{os.getpid()}-{time.time_ns()}"
+        abstract_name = f"weftline-rt-{os.getpid()}-{time.time_ns()}"
         abs_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         abs_sock.bind(b"\x00" + abstract_name.encode("ascii"))
         abs_sock.listen(5)

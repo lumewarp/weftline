@@ -1,17 +1,17 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rosetta-plugin", "websockets>=15,<18"]
+# dependencies = ["weftline-plugin", "websockets>=15,<18"]
 #
 # [tool.uv.sources]
-# rosetta-plugin = { path = "../client", editable = true }
+# weftline-plugin = { path = "../client", editable = true }
 # ///
-"""End-to-end and isolation tests for the workspace microVM plugin through Rosetta core.
+"""End-to-end and isolation tests for the workspace microVM plugin through Weftline core.
 
 Build the workspace image and core binary first:
 
     ./plugins/workspace/build.sh
-    cargo build --release -p rosetta
+    cargo build --release -p weftline
 
 Run the suite:
 
@@ -43,10 +43,10 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from rosetta_plugin import ConnectionLost, FatalError, RosettaClient
+from weftline_plugin import ConnectionLost, FatalError, WeftlineClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-IMAGE_NAME = os.environ.get("WORKSPACE_E2E_IMAGE", "rosetta-workspace")
+IMAGE_NAME = os.environ.get("WORKSPACE_E2E_IMAGE", "weftline-workspace")
 CLI_TOKEN = "e2e-cli-token-0123456789"
 WS_TOKEN = "e2e-ws-token-0123456789"
 WS_FILES_TOKEN = "e2e-ws-files-token-0123456789"
@@ -85,13 +85,13 @@ atexit.register(_docker_cleanup_all)
 
 
 def _find_core_binary() -> Path | None:
-    override = os.environ.get("ROSETTA_BIN")
+    override = os.environ.get("WEFTLINE_BIN")
     if override:
         p = Path(override)
         return p if p.is_file() and os.access(p, os.X_OK) else None
     for candidate in (
-        REPO_ROOT / "target" / "release" / "rosetta",
-        REPO_ROOT / "target" / "debug" / "rosetta",
+        REPO_ROOT / "target" / "release" / "weftline",
+        REPO_ROOT / "target" / "debug" / "weftline",
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
@@ -128,7 +128,7 @@ def _check_prereqs() -> tuple[str | None, Path | None, int | None]:
     core_bin = _find_core_binary()
     if core_bin is None:
         return (
-            "rosetta binary is missing (run cargo build --release -p rosetta)",
+            "weftline binary is missing (run cargo build --release -p weftline)",
             None,
             None,
         )
@@ -355,7 +355,7 @@ class FakeLlm:
 
 
 class WorkspaceContainer:
-    """Manages a hardened `rosetta-workspace` container and its `/msb` volume."""
+    """Manages a hardened `weftline-workspace` container and its `/msb` volume."""
 
     def __init__(
         self,
@@ -365,8 +365,8 @@ class WorkspaceContainer:
         files_token: str | None = WS_FILES_TOKEN,
     ) -> None:
         self.kvm_gid = kvm_gid
-        self.name = f"rosetta-ws-e2e-{tag}"
-        self.volume = f"rosetta-ws-e2e-msb-{tag}"
+        self.name = f"weftline-ws-e2e-{tag}"
+        self.volume = f"weftline-ws-e2e-msb-{tag}"
         self.port = _free_port()
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.url = f"{self.base_url}/mcp"
@@ -492,7 +492,7 @@ class WorkspaceContainer:
 
 
 class CoreProcess:
-    """Manages a real `rosetta` core subprocess with a persistent SQLite database."""
+    """Manages a real `weftline` core subprocess with a persistent SQLite database."""
 
     def __init__(
         self,
@@ -504,10 +504,10 @@ class CoreProcess:
         include_file_tools: bool = False,
     ) -> None:
         self.core_bin = core_bin
-        self._tmpdir = tempfile.TemporaryDirectory(prefix="rosetta-ws-e2e-")
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="weftline-ws-e2e-")
         self.dir = Path(self._tmpdir.name)
         (self.dir / "prompt.md").write_text("You are a test agent.\n", encoding="utf-8")
-        self.config_path = self.dir / "rosetta.yaml"
+        self.config_path = self.dir / "weftline.yaml"
         vision_line = "    vision: true\n" if vision else ""
         extra_tools = (
             """      workspace.import:
@@ -533,7 +533,7 @@ class CoreProcess:
             f"""
 server:
   listen: "127.0.0.1:0"
-  database: rosetta.sqlite
+  database: weftline.sqlite
 
 models:
   main:
@@ -606,14 +606,14 @@ limits:
             )
             if not raw:
                 raise RuntimeError(
-                    f"rosetta exited early (code={await self.proc.wait()}):\n{self.stderr()}"
+                    f"weftline exited early (code={await self.proc.wait()}):\n{self.stderr()}"
                 )
             text = raw.decode("utf-8", errors="replace").strip()
             if text.startswith("listening on http://"):
                 addr = text.removeprefix("listening on http://")
                 self.ws_url = f"ws://{addr}/plugin/v1"
                 return
-        raise RuntimeError(f"timed out waiting for rosetta:\n{self.stderr()}")
+        raise RuntimeError(f"timed out waiting for weftline:\n{self.stderr()}")
 
     def stderr(self) -> str:
         return "".join(self._stderr_lines)
@@ -645,7 +645,7 @@ limits:
 
 
 class EventCollector:
-    """Collects Rosetta events for a subscribed RosettaClient."""
+    """Collects Weftline events for a subscribed WeftlineClient."""
 
     def __init__(
         self, ws_url: str, *, sub_name: str = "e2e", from_: str | None = None
@@ -653,7 +653,7 @@ class EventCollector:
         self.events: list[dict[str, Any]] = []
         self._arrived = asyncio.Event()
         self.sub_name = sub_name
-        self.client = RosettaClient(
+        self.client = WeftlineClient(
             ws_url,
             CLI_TOKEN,
             "e2e-test/0.1.0",

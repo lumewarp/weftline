@@ -1,10 +1,10 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rosetta-plugin", "websockets>=15,<18", "mcp>=1.30,<2"]
+# dependencies = ["weftline-plugin", "websockets>=15,<18", "mcp>=1.30,<2"]
 #
 # [tool.uv.sources]
-# rosetta-plugin = { path = "../client", editable = true }
+# weftline-plugin = { path = "../client", editable = true }
 # ///
 """Tests for the example plugins, run with:
 
@@ -31,7 +31,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from rosetta_plugin import ConnectionLost, FatalError, RosettaClient, RosettaError
+from weftline_plugin import ConnectionLost, FatalError, WeftlineClient, WeftlineError
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
@@ -78,13 +78,13 @@ def async_test(timeout: float = 20) -> Callable:
     return decorate
 
 
-async def start_client(core: FakeCore, client: RosettaClient) -> asyncio.Task:
+async def start_client(core: FakeCore, client: WeftlineClient) -> asyncio.Task:
     task = asyncio.create_task(client.run())
     await asyncio.wait_for(client.wait_ready(), 5)
     return task
 
 
-async def stop_client(client: RosettaClient, task: asyncio.Task) -> None:
+async def stop_client(client: WeftlineClient, task: asyncio.Task) -> None:
     await client.close()
     with contextlib.suppress(
         FatalError, ConnectionLost, asyncio.CancelledError, TimeoutError
@@ -92,10 +92,10 @@ async def stop_client(client: RosettaClient, task: asyncio.Task) -> None:
         await asyncio.wait_for(task, 5)
 
 
-def make_chat(core: FakeCore) -> tuple[Chat, RosettaClient, io.StringIO]:
+def make_chat(core: FakeCore) -> tuple[Chat, WeftlineClient, io.StringIO]:
     out = io.StringIO()
     chat = Chat(None, "assistant", "default", out=out)
-    client = RosettaClient(
+    client = WeftlineClient(
         core.url,
         core.token,
         "cli/0.1.0",
@@ -237,7 +237,7 @@ class FakeCore:
                 error = message["error"]
                 data = error.get("data") if isinstance(error, dict) else None
                 code = data.get("code") if isinstance(data, dict) else "jsonrpc"
-                future.set_exception(RosettaError(code, str(error.get("message"))))
+                future.set_exception(WeftlineError(code, str(error.get("message"))))
             else:
                 future.set_result(message.get("result"))
 
@@ -714,7 +714,7 @@ class ClientTests(unittest.TestCase):
         core = FakeCore(plugin="approval")
         core.init_gate = asyncio.Event()
         await core.start()
-        client = RosettaClient(
+        client = WeftlineClient(
             core.url,
             core.token,
             "approval/0.1.0",
@@ -739,7 +739,7 @@ class ClientTests(unittest.TestCase):
     async def test_wrong_token_is_fatal(self) -> None:
         core = FakeCore(token="secret")
         await core.start()
-        client = RosettaClient(
+        client = WeftlineClient(
             core.url,
             "wrong",
             "cli/0.1.0",
@@ -760,7 +760,7 @@ class ClientTests(unittest.TestCase):
         core = FakeCore(token="secret")
         core.reject_initialize = "forbidden"
         await core.start()
-        client = RosettaClient(
+        client = WeftlineClient(
             core.url, "secret", "cli/0.1.0", initial_backoff=0.01, max_backoff=0.05
         )
         task = asyncio.create_task(client.run())
@@ -776,12 +776,12 @@ class ClientTests(unittest.TestCase):
 class ApprovalTests(unittest.TestCase):
     async def make_approval(
         self, core: FakeCore, state: Path, lines: asyncio.Queue, out: io.StringIO
-    ) -> tuple[Approval, RosettaClient, asyncio.Task]:
+    ) -> tuple[Approval, WeftlineClient, asyncio.Task]:
         async def readline() -> str | None:
             return await lines.get()
 
         approval = Approval(None, state, readline=readline, out=out)
-        client = RosettaClient(
+        client = WeftlineClient(
             core.url,
             core.token,
             "approval/0.1.0",
@@ -1049,7 +1049,7 @@ class ProcessTests(unittest.TestCase):
         await core.start()
         env = os.environ.copy()
         env["CLI_PLUGIN_TOKEN"] = core.token
-        env["ROSETTA_URL"] = core.url
+        env["WEFTLINE_URL"] = core.url
         proc = await asyncio.create_subprocess_exec(
             "uv",
             "run",
@@ -1101,7 +1101,7 @@ class ProcessTests(unittest.TestCase):
             state = Path(tmp) / "approval.json"
             env = os.environ.copy()
             env["APPROVAL_PLUGIN_TOKEN"] = core.token
-            env["ROSETTA_URL"] = core.url
+            env["WEFTLINE_URL"] = core.url
             env["APPROVAL_STATE"] = str(state)
             proc = await asyncio.create_subprocess_exec(
                 "uv",

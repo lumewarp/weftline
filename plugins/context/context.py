@@ -1,12 +1,12 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rosetta-plugin"]
+# dependencies = ["weftline-plugin"]
 #
 # [tool.uv.sources]
-# rosetta-plugin = { path = "../client", editable = true }
+# weftline-plugin = { path = "../client", editable = true }
 # ///
-"""Add SOUL.md and USER.md before each Rosetta run.
+"""Add SOUL.md and USER.md before each Weftline run.
 
 CONTEXT_PLUGIN_TOKEN=... uv run plugins/context/context.py
 """
@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from rosetta_plugin import FatalError, RosettaClient
+from weftline_plugin import FatalError, WeftlineClient
 
 DEFAULT_URL = "ws://127.0.0.1:8787/plugin/v1"
 DEFAULT_DIR = Path(__file__).resolve().parents[2] / "examples/config/context"
@@ -214,7 +214,7 @@ async def amain() -> int:
         log(f"error: {exc}")
         return 1
 
-    url = os.environ.get("ROSETTA_URL", DEFAULT_URL)
+    url = os.environ.get("WEFTLINE_URL", DEFAULT_URL)
     log(f"reading SOUL.md and USER.md from {base_dir}")
 
     async def on_hook(params: dict[str, Any]) -> dict[str, Any]:
@@ -222,7 +222,7 @@ async def amain() -> int:
             return {"action": "continue"}
         return await asyncio.to_thread(build_reply, base_dir, user_keys, params)
 
-    client = RosettaClient(
+    client = WeftlineClient(
         url,
         token,
         "context/0.1.0",

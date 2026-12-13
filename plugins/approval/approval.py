@@ -1,17 +1,17 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rosetta-plugin"]
+# dependencies = ["weftline-plugin"]
 #
 # [tool.uv.sources]
-# rosetta-plugin = { path = "../client", editable = true }
+# weftline-plugin = { path = "../client", editable = true }
 # ///
-"""Approve Rosetta `tool.before` hooks at a terminal.
+"""Approve Weftline `tool.before` hooks at a terminal.
 
     APPROVAL_PLUGIN_TOKEN=... uv run plugins/approval/approval.py
 
-ROSETTA_URL defaults to ws://127.0.0.1:8787/plugin/v1. Open requests are
-kept in APPROVAL_STATE (default .rosetta-approval.json) before the plugin
+WEFTLINE_URL defaults to ws://127.0.0.1:8787/plugin/v1. Open requests are
+kept in APPROVAL_STATE (default .weftline-approval.json) before the plugin
 answers `suspend`, so a restart does not forget them.
 """
 
@@ -32,10 +32,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TextIO
 
-from rosetta_plugin import ConnectionLost, FatalError, RosettaClient, RosettaError
+from weftline_plugin import ConnectionLost, FatalError, WeftlineClient, WeftlineError
 
 STATE_VERSION = 1
-DEFAULT_STATE = ".rosetta-approval.json"
+DEFAULT_STATE = ".weftline-approval.json"
 DEFAULT_URL = "ws://127.0.0.1:8787/plugin/v1"
 SUSPEND_SECONDS = 60 * 60
 
@@ -134,7 +134,7 @@ class LineReader:
 class Approval:
     def __init__(
         self,
-        client: RosettaClient | None,
+        client: WeftlineClient | None,
         state_path: Path,
         *,
         readline: Callable[[], Awaitable[str | None]],
@@ -179,7 +179,7 @@ class Approval:
     async def on_hook(self, params: dict) -> dict:
         hook_id = params.get("hook_id")
         if not isinstance(hook_id, str) or not hook_id:
-            raise RosettaError("invalid", "hook.call has no hook_id")
+            raise WeftlineError("invalid", "hook.call has no hook_id")
         record = self.records.get(hook_id)
         if record is not None:
             if record.get("status") == "resolved":
@@ -321,7 +321,7 @@ class Approval:
                 record["confirmed"] = True
                 self._save()
                 self._print(f"[approval] {safe_line(hook_id)}: {record['action']}")
-            except RosettaError as exc:
+            except WeftlineError as exc:
                 if exc.code in ("already_resolved", "not_found"):
                     self._print(f"[approval] {safe_line(hook_id)}: {exc.code}; dropped")
                     self._drop(hook_id)
@@ -359,7 +359,7 @@ class Approval:
         requests = payload.get("requests") if isinstance(payload, dict) else None
         if not isinstance(requests, dict):
             raise SystemExit(
-                f"approval state {self.state_path} is not a Rosetta state file"
+                f"approval state {self.state_path} is not a Weftline state file"
             )
         return {str(k): v for k, v in requests.items() if isinstance(v, dict)}
 
@@ -391,7 +391,7 @@ async def amain(args: argparse.Namespace) -> int:
     if not token:
         print("error: APPROVAL_PLUGIN_TOKEN is not set", file=sys.stderr)
         return 2
-    url = os.environ.get("ROSETTA_URL", DEFAULT_URL)
+    url = os.environ.get("WEFTLINE_URL", DEFAULT_URL)
     state_path = Path(os.environ.get("APPROVAL_STATE", DEFAULT_STATE))
     loop = asyncio.get_running_loop()
     reader = LineReader(loop)
@@ -402,7 +402,7 @@ async def amain(args: argparse.Namespace) -> int:
         discard=reader.discard,
         by=os.environ.get("APPROVAL_BY", "terminal"),
     )
-    client = RosettaClient(
+    client = WeftlineClient(
         url,
         token,
         "approval/0.1.0",
@@ -449,7 +449,7 @@ async def amain(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Approve Rosetta tool calls")
+    parser = argparse.ArgumentParser(description="Approve Weftline tool calls")
     args = parser.parse_args()
     try:
         return asyncio.run(amain(args))

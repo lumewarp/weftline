@@ -1,16 +1,16 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rosetta-plugin"]
+# dependencies = ["weftline-plugin"]
 #
 # [tool.uv.sources]
-# rosetta-plugin = { path = "../client", editable = true }
+# weftline-plugin = { path = "../client", editable = true }
 # ///
-"""Chat with a Rosetta agent in a terminal.
+"""Chat with a Weftline agent in a terminal.
 
     CLI_PLUGIN_TOKEN=... uv run plugins/cli/cli_chat.py --agent assistant --session default
 
-ROSETTA_URL defaults to ws://127.0.0.1:8787/plugin/v1. Set WORKSPACE_FILES_TOKEN
+WEFTLINE_URL defaults to ws://127.0.0.1:8787/plugin/v1. Set WORKSPACE_FILES_TOKEN
 (and optionally WORKSPACE_URL, default http://127.0.0.1:8001) to enable /upload
 and /download. Ctrl-C cancels an active file transfer, or cancels the active
 run, or quits when neither is running. /reset clears the session history,
@@ -39,8 +39,8 @@ from cli_files import (
     handle_download,
     handle_upload,
 )
-from rosetta_files import FileClient, UploadedFile
-from rosetta_plugin import ConnectionLost, FatalError, RosettaClient, RosettaError
+from weftline_files import FileClient, UploadedFile
+from weftline_plugin import ConnectionLost, FatalError, WeftlineClient, WeftlineError
 from terminal import LineReader, Screen, json_line, one_line, safe_text
 
 FILTER = {"origin": "self", "types": ["run.*", "message.*", "tool.*"]}
@@ -50,7 +50,7 @@ DEFAULT_URL = "ws://127.0.0.1:8787/plugin/v1"
 class Chat:
     def __init__(
         self,
-        client: RosettaClient | None,
+        client: WeftlineClient | None,
         agent: str,
         session: str,
         out: TextIO = sys.stdout,
@@ -184,7 +184,7 @@ class Chat:
             )
         except (ConnectionLost, TimeoutError):
             self.screen.line("[reset failed] not connected")
-        except RosettaError as exc:
+        except WeftlineError as exc:
             self.screen.line(f"[reset failed] {exc.code}: {exc.message}")
         else:
             self.screen.line("[session reset]")
@@ -346,7 +346,7 @@ class Chat:
                 except TimeoutError:
                     self.screen.line("[no reply from core; retrying]")
                     continue
-                except RosettaError as exc:
+                except WeftlineError as exc:
                     self.pending.pop(request_id, None)
                     restored = self.pending_attachments.pop(request_id, [])
                     if restored:
@@ -380,7 +380,7 @@ class Chat:
             await self.client.request("run.cancel", {"run_id": run_id}, timeout=15)
         except (ConnectionLost, TimeoutError):
             self.screen.line("[cancel not sent; core is unreachable]")
-        except RosettaError as exc:
+        except WeftlineError as exc:
             self.screen.line(f"[cancel failed] {exc.code}: {exc.message}")
         else:
             self.screen.line("[cancelling]")
@@ -392,7 +392,7 @@ class Chat:
             await self.client.ack(self.subscription, cursor)
         except (ConnectionLost, TimeoutError):
             pass
-        except RosettaError as exc:
+        except WeftlineError as exc:
             if exc.code in ("invalid", "not_found"):
                 return  # an event from before a reconnect; core sends it again
             self.screen.line(f"[ack failed] {exc.code}: {exc.message}")
@@ -419,9 +419,9 @@ async def amain(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    url = os.environ.get("ROSETTA_URL", DEFAULT_URL)
+    url = os.environ.get("WEFTLINE_URL", DEFAULT_URL)
     chat = Chat(None, args.agent, args.session, file_client=file_client, user=args.user)
-    client = RosettaClient(
+    client = WeftlineClient(
         url, token, "cli/0.1.0", on_event=chat.on_event, request_timeout=30
     )
     chat.client = client
@@ -483,7 +483,7 @@ def _default_user() -> str:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Chat with a Rosetta agent")
+    parser = argparse.ArgumentParser(description="Chat with a Weftline agent")
     parser.add_argument("--agent", default="assistant")
     parser.add_argument("--session", default="default")
     parser.add_argument("--user", default=_default_user())

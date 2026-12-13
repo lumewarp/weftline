@@ -1,16 +1,16 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rosetta-plugin"]
+# dependencies = ["weftline-plugin"]
 #
 # [tool.uv.sources]
-# rosetta-plugin = { path = "../client", editable = true }
+# weftline-plugin = { path = "../client", editable = true }
 # ///
-"""End-to-end tests for skills + context plugins with the real Rosetta core.
+"""End-to-end tests for skills + context plugins with the real Weftline core.
 
     uv run plugins/tests/test_knowledge_e2e.py
 
-Uses ROSETTA_BIN if set, otherwise target/debug/rosetta. Skips cleanly if the
+Uses WEFTLINE_BIN if set, otherwise target/debug/weftline. Skips cleanly if the
 binary is missing.
 """
 
@@ -30,7 +30,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from rosetta_plugin import ConnectionLost, FatalError, RosettaClient
+from weftline_plugin import ConnectionLost, FatalError, WeftlineClient
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SKILLS_SCRIPT = REPO_ROOT / "plugins" / "skills" / "skills.py"
@@ -41,11 +41,11 @@ CONTEXT_TOKEN = "e2e-context-token-0123456789"
 
 
 def find_core_binary() -> Path | None:
-    override = os.environ.get("ROSETTA_BIN")
+    override = os.environ.get("WEFTLINE_BIN")
     if override:
         p = Path(override)
         return p if p.is_file() and os.access(p, os.X_OK) else None
-    default = REPO_ROOT / "target" / "debug" / "rosetta"
+    default = REPO_ROOT / "target" / "debug" / "weftline"
     return default if default.is_file() and os.access(default, os.X_OK) else None
 
 
@@ -281,7 +281,7 @@ class ContextProcess:
         env = os.environ.copy()
         env["CONTEXT_PLUGIN_TOKEN"] = CONTEXT_TOKEN
         env["CONTEXT_DIR"] = str(self.context_dir)
-        env["ROSETTA_URL"] = self.ws_url
+        env["WEFTLINE_URL"] = self.ws_url
         self.proc = await asyncio.create_subprocess_exec(
             "uv",
             "run",
@@ -336,12 +336,12 @@ class CoreProcess:
         self.work_dir = work_dir
         self.prompt_text = "AGENT_PROMPT_MARKER: You are an assistant."
         (work_dir / "prompt.md").write_text(self.prompt_text + "\n", encoding="utf-8")
-        self.config_path = work_dir / "rosetta.yaml"
+        self.config_path = work_dir / "weftline.yaml"
         self.config_path.write_text(
             f"""
 server:
   listen: "127.0.0.1:0"
-  database: rosetta.sqlite
+  database: weftline.sqlite
 
 models:
   main:
@@ -394,7 +394,7 @@ limits:
 
     async def start(self) -> None:
         env = os.environ.copy()
-        env["RUST_LOG"] = "info,rosetta=debug,rmcp=off"
+        env["RUST_LOG"] = "info,weftline=debug,rmcp=off"
         self.proc = await asyncio.create_subprocess_exec(
             str(self.core_bin),
             "--config",
@@ -430,7 +430,7 @@ limits:
                     self.ws_url = f"ws://{m.group(1)}/plugin/v1"
                     return
             raise RuntimeError(
-                f"rosetta exited early ({await self.proc.wait()}):\n{''.join(self.stderr_lines)}"
+                f"weftline exited early ({await self.proc.wait()}):\n{''.join(self.stderr_lines)}"
             )
 
         await asyncio.wait_for(wait_listening(), 20)
@@ -443,11 +443,11 @@ limits:
 
 
 class TestClient:
-    """Thin RosettaClient wrapper for triggering runs and waiting for completion."""
+    """Thin WeftlineClient wrapper for triggering runs and waiting for completion."""
 
     def __init__(self, ws_url: str) -> None:
         self._done: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._client = RosettaClient(
+        self._client = WeftlineClient(
             ws_url,
             CLI_TOKEN,
             "cli-e2e/0.1.0",
@@ -540,13 +540,13 @@ CORE_BIN = find_core_binary()
 
 @unittest.skipIf(
     CORE_BIN is None,
-    "rosetta binary not found (build target/debug/rosetta or set ROSETTA_BIN)",
+    "weftline binary not found (build target/debug/weftline or set WEFTLINE_BIN)",
 )
 class KnowledgeE2ETests(unittest.TestCase):
     @async_test(60)
     async def test_soul_user_skills_live_updates_and_isolation(self) -> None:
         assert CORE_BIN is not None
-        with tempfile.TemporaryDirectory(prefix="rosetta-know-e2e-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="weftline-know-e2e-") as tmp:
             base = Path(tmp)
             skills_dir = base / "skills"
             context_dir = base / "context"
@@ -691,7 +691,7 @@ class KnowledgeE2ETests(unittest.TestCase):
     @async_test(45)
     async def test_both_plugins_stopped_run_still_completes(self) -> None:
         assert CORE_BIN is not None
-        with tempfile.TemporaryDirectory(prefix="rosetta-know-offline-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="weftline-know-offline-") as tmp:
             core_dir = Path(tmp) / "core"
             core_dir.mkdir()
             unused_skills_port = free_port()
@@ -727,7 +727,7 @@ class KnowledgeE2ETests(unittest.TestCase):
     @async_test(60)
     async def test_context_plugin_killed_and_restarted_still_answers_hook(self) -> None:
         assert CORE_BIN is not None
-        with tempfile.TemporaryDirectory(prefix="rosetta-know-restart-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="weftline-know-restart-") as tmp:
             base = Path(tmp)
             context_dir = base / "context"
             core_dir = base / "core"

@@ -1,4 +1,4 @@
-"""Terminal input and output for cli_chat.py. Nothing here knows about Rosetta."""
+"""Terminal input and output for cli_chat.py. Nothing here knows about Weftline."""
 
 from __future__ import annotations
 

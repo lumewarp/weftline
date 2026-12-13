@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rosetta", "crates/testkit"]
+members = ["crates/weftline", "crates/testkit"]
 
 [workspace.package]
 version = "0.1.0"

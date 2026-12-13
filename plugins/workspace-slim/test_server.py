@@ -2,11 +2,11 @@
 
 Run inside the built container (after `./plugins/workspace-slim/build.sh`):
 
-    docker run --rm --name rosetta-workspace-slim-test \
+    docker run --rm --name weftline-workspace-slim-test \
       --cap-drop ALL --security-opt no-new-privileges \
       --read-only --tmpfs /tmp:rw,size=64m \
       --memory 5g --memory-swap 5g --pids-limit 512 --cpus 4 \
-      rosetta-workspace-slim python -m unittest -v /app/test_server.py
+      weftline-workspace-slim python -m unittest -v /app/test_server.py
 """
 
 from __future__ import annotations
@@ -540,7 +540,7 @@ class WorkspaceSlimServerTests(unittest.IsolatedAsyncioTestCase):
                                 "n + 1"
                             ),
                         },
-                        _meta={"rosetta/call_id": "dup-call-1"},
+                        _meta={"weftline/call_id": "dup-call-1"},
                     ),
                 )
                 first = await client.send_request(req, CallToolResult)

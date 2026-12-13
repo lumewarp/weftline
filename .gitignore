@@ -6,6 +6,6 @@
 *.sqlite-shm
 __pycache__/
 .venv/
-.rosetta-approval.json
+.weftline-approval.json
 examples/config/context/users/
 /container-config/

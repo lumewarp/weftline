@@ -321,7 +321,7 @@ class _FakeFileStore:
 
 class SandboxTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="rosetta-sandbox-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="weftline-sandbox-")
         self.root = Path(self._tmp.name)
         self.data_dir = self.root / "data"
         self.runner_path = self.root / "fake_runner.py"

@@ -2,13 +2,13 @@
 
 Run inside the built container (after `./plugins/workspace/build.sh`):
 
-    docker run --rm --name rosetta-workspace-test \
+    docker run --rm --name weftline-workspace-test \
       --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
       --cap-drop ALL --security-opt no-new-privileges \
       --read-only --tmpfs /tmp:rw,size=64m --tmpfs /run:rw,size=16m \
       --memory 4g --memory-swap 4g --pids-limit 512 --cpus 4 \
-      -v rosetta-workspace-test-msb:/msb \
-      rosetta-workspace python -m unittest -v /app/test_workspace.py
+      -v weftline-workspace-test-msb:/msb \
+      weftline-workspace python -m unittest -v /app/test_workspace.py
 """
 
 from __future__ import annotations
@@ -795,7 +795,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(res2.isError)
                 self.assertIn("c2", res2.content[0].text)
 
-                # Repeated rosetta/call_id runs nothing
+                # Repeated weftline/call_id runs nothing
                 req = CallToolRequest(
                     method="tools/call",
                     params=CallToolRequestParams(
@@ -804,7 +804,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
                             "session_id": sid1,
                             "command": "echo hit >> /work/hits && wc -l < /work/hits",
                         },
-                        _meta={"rosetta/call_id": "call-dedupe-1"},
+                        _meta={"weftline/call_id": "call-dedupe-1"},
                     ),
                 )
                 first = await c1.send_request(req, CallToolResult)
@@ -1626,14 +1626,14 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(imp_rep.isError, imp_rep.content[0].text)
                 self.assertIn("replaced", imp_rep.content[0].text)
 
-                # Replay with same rosetta/call_id succeeds for import/export
+                # Replay with same weftline/call_id succeeds for import/export
                 for _ in range(2):
                     req = CallToolRequest(
                         method="tools/call",
                         params=CallToolRequestParams(
                             name="export",
                             arguments={"session_id": sid, "path": "dir1/data.txt"},
-                            _meta={"rosetta/call_id": "replay-safe-id"},
+                            _meta={"weftline/call_id": "replay-safe-id"},
                         ),
                     )
                     rep_res = await client.send_request(req, CallToolResult)

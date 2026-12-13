@@ -1,10 +1,10 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rosetta-plugin", "websockets>=15,<18"]
+# dependencies = ["weftline-plugin", "websockets>=15,<18"]
 #
 # [tool.uv.sources]
-# rosetta-plugin = { path = "../client", editable = true }
+# weftline-plugin = { path = "../client", editable = true }
 # ///
 """Tests for the context plugin and CLI user context, run with:
 
@@ -27,7 +27,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from rosetta_plugin import RosettaClient
+from weftline_plugin import WeftlineClient
 from websockets.asyncio.server import serve
 
 PLUGINS = Path(__file__).resolve().parents[1]
@@ -95,7 +95,7 @@ async def start_context_plugin(
 ) -> asyncio.subprocess.Process:
     env = os.environ.copy()
     env["CONTEXT_PLUGIN_TOKEN"] = token
-    env["ROSETTA_URL"] = core.url
+    env["WEFTLINE_URL"] = core.url
     env["CONTEXT_DIR"] = str(context_dir)
     if user_keys is not None:
         env["CONTEXT_USER_KEYS"] = user_keys
@@ -582,7 +582,7 @@ class ContextPluginTests(unittest.TestCase):
             try:
                 env = os.environ.copy()
                 env["CONTEXT_PLUGIN_TOKEN"] = "wrong"
-                env["ROSETTA_URL"] = core.url
+                env["WEFTLINE_URL"] = core.url
                 env["CONTEXT_DIR"] = tmp
                 proc = await asyncio.create_subprocess_exec(
                     sys.executable,
@@ -605,7 +605,7 @@ class ContextPluginTests(unittest.TestCase):
         await core.start()
         out = io.StringIO()
         chat = Chat(None, "assistant", "default", out=out, user="alice")
-        client = RosettaClient(
+        client = WeftlineClient(
             core.url,
             core.token,
             "cli/0.1.0",
@@ -637,7 +637,7 @@ class ContextPluginTests(unittest.TestCase):
         await core.start()
         out = io.StringIO()
         chat = Chat(None, "assistant", "default", out=out, user="")
-        client = RosettaClient(
+        client = WeftlineClient(
             core.url,
             core.token,
             "cli/0.1.0",

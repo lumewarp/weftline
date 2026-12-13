@@ -79,7 +79,7 @@ async fn records_call_before_handler_and_captures_meta() {
         &mcp,
         "echo",
         json!({ "text": "hi" }),
-        json!({ "rosetta/run_id": "run-1", "rosetta/call_id": "call-1" }),
+        json!({ "weftline/run_id": "run-1", "weftline/call_id": "call-1" }),
     )
     .await;
     assert_eq!(result["result"]["content"][0]["text"], "echo: hi");
@@ -95,8 +95,8 @@ async fn records_call_before_handler_and_captures_meta() {
     );
     assert_eq!(call.run_id.as_deref(), Some("run-1"));
     assert_eq!(call.call_id.as_deref(), Some("call-1"));
-    assert_eq!(call.meta.get("rosetta/run_id"), Some(&json!("run-1")));
-    assert_eq!(call.meta.get("rosetta/call_id"), Some(&json!("call-1")));
+    assert_eq!(call.meta.get("weftline/run_id"), Some(&json!("run-1")));
+    assert_eq!(call.meta.get("weftline/call_id"), Some(&json!("call-1")));
     assert!(!call.cancelled);
     let finished = call.finished_at.expect("finished timestamp");
     assert!(finished >= call.started_at);
@@ -224,7 +224,7 @@ async fn stop_and_restart_on_the_same_port_keep_recordings() {
         &mcp,
         "echo",
         json!({ "text": "one" }),
-        json!({ "rosetta/call_id": "call-a" }),
+        json!({ "weftline/call_id": "call-a" }),
     )
     .await;
     assert_eq!(first["result"]["content"][0]["text"], "echo: one");
@@ -244,7 +244,7 @@ async fn stop_and_restart_on_the_same_port_keep_recordings() {
         &mcp,
         "echo",
         json!({ "text": "two" }),
-        json!({ "rosetta/call_id": "call-b" }),
+        json!({ "weftline/call_id": "call-b" }),
     )
     .await;
     assert_eq!(second["result"]["content"][0]["text"], "echo: two");

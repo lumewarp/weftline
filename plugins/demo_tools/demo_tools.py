@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["mcp>=1.30,<2"]
 # ///
-"""Demo MCP tools for examples/config/rosetta.yaml.
+"""Demo MCP tools for examples/config/weftline.yaml.
 
     uv run plugins/demo_tools/demo_tools.py
 

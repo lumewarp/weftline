@@ -160,9 +160,9 @@ pub struct Execution {
     pub tool: String,
     /// Arguments exactly as received.
     pub arguments: ToolArguments,
-    /// `rosetta/run_id` from the request `_meta`, when it was a string.
+    /// `weftline/run_id` from the request `_meta`, when it was a string.
     pub run_id: Option<String>,
-    /// `rosetta/call_id` from the request `_meta`, when it was a string.
+    /// `weftline/call_id` from the request `_meta`, when it was a string.
     pub call_id: Option<String>,
     /// The complete request `_meta` as received.
     pub meta: ToolArguments,
@@ -276,7 +276,7 @@ impl FakeMcp {
             .collect()
     }
 
-    /// Recorded executions carrying one `rosetta/call_id`.
+    /// Recorded executions carrying one `weftline/call_id`.
     pub fn executions(&self, call_id: &str) -> Vec<Execution> {
         self.calls()
             .into_iter()
@@ -479,11 +479,11 @@ impl ServerHandler for McpHandler {
         let arguments = request.arguments.unwrap_or_default();
         let meta = context.meta.0.0.clone();
         let run_id = meta
-            .get("rosetta/run_id")
+            .get("weftline/run_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
         let call_id = meta
-            .get("rosetta/call_id")
+            .get("weftline/call_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
         let index = self.inner.record(Execution {

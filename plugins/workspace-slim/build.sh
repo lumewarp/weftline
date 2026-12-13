@@ -3,7 +3,7 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGINS_DIR="$(dirname "$DIR")"
-IMAGE_NAME="${1:-rosetta-workspace-slim}"
+IMAGE_NAME="${1:-weftline-workspace-slim}"
 
 echo "Building $IMAGE_NAME (context=$PLUGINS_DIR)..." >&2
 docker build \
