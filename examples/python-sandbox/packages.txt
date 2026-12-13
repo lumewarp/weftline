@@ -1,6 +1,0 @@
-# 一行一個套件，可以指定版本。改完要重建 image
-pandas
-scipy
-matplotlib
-tabulate
-humanize==4.12.0

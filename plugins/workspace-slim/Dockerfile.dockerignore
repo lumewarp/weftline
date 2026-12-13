@@ -1,0 +1,10 @@
+# Build context is plugins/. Include only workspace-slim/ and workspace_common/.
+*
+!workspace-slim/
+!workspace-slim/**
+!workspace_common/
+!workspace_common/**
+
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
