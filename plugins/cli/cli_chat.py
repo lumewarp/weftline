@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import getpass
 import os
 import signal
 import sys
@@ -54,10 +55,12 @@ class Chat:
         session: str,
         out: TextIO = sys.stdout,
         file_client: FileClient | None = None,
+        user: str | None = None,
     ) -> None:
         self.client = client
         self.file_client = file_client
         self.agent, self.session = agent, session
+        self.user = user or None
         self.screen = Screen(out)
         self.quit = asyncio.Event()
         # One subscription per session, so two terminals can chat side by side.
@@ -162,6 +165,8 @@ class Chat:
             "input": [{"type": "text", "text": full_text}],
             "when_busy": "queue",
         }
+        if self.user:
+            params["context"] = {"user_id": self.user}
         self.pending[request_id] = params
         if attached:
             self.pending_attachments[request_id] = attached
@@ -415,7 +420,7 @@ async def amain(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     url = os.environ.get("ROSETTA_URL", DEFAULT_URL)
-    chat = Chat(None, args.agent, args.session, file_client=file_client)
+    chat = Chat(None, args.agent, args.session, file_client=file_client, user=args.user)
     client = RosettaClient(
         url, token, "cli/0.1.0", on_event=chat.on_event, request_timeout=30
     )
@@ -470,10 +475,18 @@ async def amain(args: argparse.Namespace) -> int:
     return code
 
 
+def _default_user() -> str:
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return ""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Chat with a Rosetta agent")
     parser.add_argument("--agent", default="assistant")
     parser.add_argument("--session", default="default")
+    parser.add_argument("--user", default=_default_user())
     args = parser.parse_args()
     try:
         return asyncio.run(amain(args))
