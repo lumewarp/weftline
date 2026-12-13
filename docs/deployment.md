@@ -2,7 +2,7 @@
 
 ## Running Core with Docker
 
-Build the image:
+Each release publishes `ghcr.io/lumewarp/weftline` for `linux/amd64`, tagged `X.Y.Z`, `X.Y`, and `latest`. Pre-releases only get their exact version. To build the image yourself instead:
 
 ```bash
 docker build -t weftline .
@@ -50,6 +50,22 @@ curl http://127.0.0.1:8787/healthz
 - **One core instance per SQLite database.** SQLite allows a single writer. In Kubernetes, use `replicas: 1` with `strategy.type: Recreate` (never `RollingUpdate`) so two core processes never write concurrently.
 - **Volume permissions.** Docker named volumes inherit `/data` ownership (`uid 10001`). If you use a host bind mount instead, ensure `uid 10001` has write access.
 - **Non-root container.** Core runs as `uid 10001`, not root.
+
+## Releasing
+
+Run this from a clean `main`. It sets the version in `Cargo.toml`, `Cargo.lock`, and the Python client, then commits and tags. Nothing is pushed:
+
+```bash
+scripts/release.sh 0.2.0
+```
+
+Pushing `main` and then the tag starts `.github/workflows/release.yml`. It checks the versions, runs the full CI, builds and tests the three images (`weftline`, `weftline-workspace`, `weftline-workspace-slim`), and only then publishes them and the GitHub release:
+
+```bash
+git push origin main && git push origin v0.2.0
+```
+
+`.github/workflows/images.yml` runs the same image builds and tests, without publishing, when their files change. The end-to-end suites of both workspaces are not part of CI; run `make test-e2e` before a release that changes `plugins/workspace*`.
 
 ## Logging
 

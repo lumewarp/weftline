@@ -29,5 +29,7 @@ COPY --chown=1000:1000 workspace/sandbox.py workspace/server.py workspace/test_w
 USER 1000:1000
 WORKDIR /app
 
+LABEL org.opencontainers.image.source=https://github.com/lumewarp/weftline
+
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "/app/server.py"]

@@ -37,7 +37,14 @@ To enable `view`, uncomment `vision: true` under `models.main` in [examples/conf
 
 ## Building Images
 
-Docker and internet access are required at build time; no registry access is needed at runtime.
+Each release publishes both images, so you can pull one instead of building it:
+
+```bash
+docker pull ghcr.io/lumewarp/weftline-workspace-slim:latest
+docker tag ghcr.io/lumewarp/weftline-workspace-slim:latest weftline-workspace-slim
+```
+
+To build from source, Docker and internet access are required at build time; no registry access is needed at runtime.
 
 ```bash
 ./plugins/workspace/build.sh

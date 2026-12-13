@@ -1,0 +1,102 @@
+name: release
+
+# Push a tag made by scripts/release.sh: vX.Y.Z, or vX.Y.Z-<pre> for a
+# pre-release. Nothing is published unless the versions match, CI passes and all
+# three images pass their tests.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag, versions and branch
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          scripts/release.sh --check "$version"
+          git fetch -q origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::${GITHUB_REF_NAME} points at a commit that is not on main"
+            exit 1
+          fi
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+
+  images:
+    needs: [prepare, ci]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/images.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+
+  release:
+    needs: [prepare, images]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Release notes
+        run: |
+          previous="$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_SHA}^" 2>/dev/null || true)"
+          {
+            echo '```sh'
+            for name in weftline weftline-workspace weftline-workspace-slim; do
+              echo "docker pull ghcr.io/${GITHUB_REPOSITORY_OWNER}/${name}:${VERSION}"
+            done
+            echo '```'
+            echo
+            echo "Python plugin client (\`pyproject.toml\`):"
+            echo
+            echo '```toml'
+            echo '[tool.uv.sources]'
+            echo "weftline-plugin = { git = \"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}\", subdirectory = \"plugins/client\", tag = \"${GITHUB_REF_NAME}\" }"
+            echo '```'
+            echo
+            echo "## Changes"
+            echo
+            if [[ -z "$previous" ]]; then
+              echo "First release."
+            else
+              git log --no-merges --format='- %s (%h)' "${previous}..${GITHUB_SHA}" \
+                | grep -v -E '^- Release v[0-9]' || echo "- No changes."
+              echo
+              echo "**Full diff**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${previous}...${GITHUB_REF_NAME}"
+            fi
+          } > notes.md
+          cat notes.md
+      - name: Create the GitHub release
+        run: |
+          flags=()
+          [[ "$PRERELEASE" == true ]] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "v${VERSION}" \
+            --notes-file notes.md "${flags[@]}"

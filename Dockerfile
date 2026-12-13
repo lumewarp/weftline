@@ -32,4 +32,6 @@ EXPOSE 8787
 
 USER 10001:10001
 
+LABEL org.opencontainers.image.source=https://github.com/lumewarp/weftline
+
 ENTRYPOINT ["/usr/local/bin/weftline"]

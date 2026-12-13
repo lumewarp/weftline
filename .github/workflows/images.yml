@@ -1,0 +1,105 @@
+name: images
+
+# Builds and tests the three images. The release workflow calls this with a
+# version, and only then are they published; every other run is a rehearsal.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.lock"
+      - "plugins/workspace/**"
+      - "plugins/workspace-slim/**"
+      - "plugins/workspace_common/**"
+      - "scripts/test-image.sh"
+      - ".github/workflows/images.yml"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.lock"
+      - "plugins/workspace/**"
+      - "plugins/workspace-slim/**"
+      - "plugins/workspace_common/**"
+      - "scripts/test-image.sh"
+      - ".github/workflows/images.yml"
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: "Publish the images as this version"
+        type: string
+        required: true
+
+# No `permissions` here: the caller grants `packages: write`, other runs use the
+# repository default.
+concurrency:
+  group: images-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ inputs.version == '' }}
+
+jobs:
+  image:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: weftline
+            build: docker build -t weftline .
+          - name: weftline-workspace
+            build: plugins/workspace/build.sh weftline-workspace
+          - name: weftline-workspace-slim
+            build: plugins/workspace-slim/build.sh weftline-workspace-slim
+    env:
+      NAME: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: ${{ matrix.build }}
+      - name: Test
+        run: scripts/test-image.sh "$NAME" "$NAME"
+      - name: Keep the image for publishing
+        if: inputs.version != ''
+        run: docker save "$NAME" | zstd -q -o "$NAME.tar.zst"
+      - uses: actions/upload-artifact@v4
+        if: inputs.version != ''
+        with:
+          name: image-${{ matrix.name }}
+          path: ${{ matrix.name }}.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  # One job after all three, so a release never has only some of its images.
+  publish:
+    needs: image
+    if: inputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ inputs.version }}
+      REGISTRY: ghcr.io/${{ github.repository_owner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Push
+        run: |
+          # A pre-release gets only its own version; X.Y and latest follow stable releases.
+          tags=("$VERSION")
+          [[ "$VERSION" == *-* ]] || tags+=("${VERSION%.*}" latest)
+          for name in weftline weftline-workspace weftline-workspace-slim; do
+            zstd -dc "$name.tar.zst" | docker load
+            for tag in "${tags[@]}"; do
+              docker tag "$name" "$REGISTRY/$name:$tag"
+              docker push -q "$REGISTRY/$name:$tag"
+            done
+          done

@@ -1,0 +1,45 @@
+name: ci
+
+# The release workflow calls this one too. The suites of the sandbox images run in
+# images.yml.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          # The plugins are single-file scripts; there is no lockfile to key a cache on.
+          enable-cache: false
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
+      # Without test-hooks, as released; test_knowledge_e2e.py runs this binary.
+      - run: cargo build --locked
+      - name: Plugin tests
+        run: |
+          for test in plugins cli_files skills context knowledge_e2e; do
+            echo "::group::test_${test}"
+            uv run "plugins/tests/test_${test}.py"
+            echo "::endgroup::"
+          done

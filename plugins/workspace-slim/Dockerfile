@@ -47,5 +47,7 @@ RUN chown -R 0:0 /app && chmod -R go-w,a+rX /app
 
 USER 1000:1000
 
+LABEL org.opencontainers.image.source=https://github.com/lumewarp/weftline
+
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "/app/server.py"]

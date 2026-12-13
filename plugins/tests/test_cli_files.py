@@ -464,8 +464,9 @@ class FileClientTests(unittest.TestCase):
             srv.files[fid] = ("a.txt", b"content")
             locked = Path(tmp) / "locked"
             locked.mkdir(mode=0o500)
-            with self.assertRaisesRegex(FileTransferError, "Permission denied"):
-                await client.download(fid, locked)
+            if os.geteuid() != 0:  # modes do not stop root, as in some CI containers
+                with self.assertRaisesRegex(FileTransferError, "Permission denied"):
+                    await client.download(fid, locked)
             full = mock.Mock(side_effect=OSError(errno.ENOSPC, "No space left"))
             with mock.patch("weftline_files.tempfile.mkstemp", full):
                 with self.assertRaisesRegex(FileTransferError, "No space left"):
