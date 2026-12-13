@@ -41,9 +41,9 @@ RUN deno cache /app/runner.ts \
     && chown -R 0:0 /deno-dir /app \
     && chmod -R go-w,a+rX /deno-dir /app
 
-# TODO(server task): copy server modules flat into /app:
-# COPY workspace_common/files.py workspace_common/web.py /app/
-# COPY workspace-slim/sandbox.py workspace-slim/server.py /app/
+COPY workspace_common/files.py workspace_common/web.py /app/
+COPY workspace-slim/sandbox.py workspace-slim/server.py workspace-slim/test_sandbox.py workspace-slim/test_server.py /app/
+RUN chown -R 0:0 /app && chmod -R go-w,a+rX /app
 
 USER 1000:1000
 
