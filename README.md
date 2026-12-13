@@ -23,8 +23,9 @@ Core 只有一個資料庫（SQLite），事件先寫入資料庫才對外回覆
 - MCP 工具，包含工具白名單、`bind`、`replay` 與 timeout。
 - Streaming LLM 回覆、tool calls、approval 暫停與恢復。
 - 全域 LLM 並行數、排隊上限與 per-context 限制。
-- `--check` 設定檢查、Docker image，以及 `cli`、`approval`、`demo tools` 與 `workspace` 四個範例 plugin。
+- `--check` 設定檢查、Docker image，以及 `cli`、`approval`、`demo tools`、`workspace`、`skills` 與 `context` 六個範例 plugin。
 - Workspace plugin：每個 session 一台 KVM microVM，可以跑 shell、Python 與 git，並支援檔案進出與看圖。
+- Skills 與 context plugin：唯讀的 skill 資料夾（目錄放在工具說明，變動免重啟），以及每個 run 開始前依 agent 與使用者補入 `SOUL.md` 與 `USER.md`。
 
 不在這一版（協定第 13 節）：
 
@@ -43,7 +44,7 @@ Core 只有一個資料庫（SQLite），事件先寫入資料庫才對外回覆
 - `uv`。範例 plugin 用 PEP 723 宣告 Python 相依套件，不需要先建 virtualenv。
 - 一個 OpenAI 相容的 endpoint，支援 streaming 與 tool calls。
 
-這一節在四個 terminal 跑：demo tools、core、approval、chat。建置、token 與環境變數先在同一個 terminal 做完。
+這一節先在四個 terminal 跑：demo tools、core、approval、chat；如果要一起用 skills 與 SOUL，再多開兩個選用 terminal 跑 `skills` 與 `context`。建置、token 與環境變數先在同一個 terminal 做完。
 
 ### 3.1 建置
 
@@ -59,7 +60,7 @@ cargo build --release
 openssl rand -hex 24
 ```
 
-下面 `.env` 會直接呼叫兩次，分別給 CLI 與 approval。Token 至少 16 個字元；plugin 的名稱由 token 決定，不是由 plugin 自稱。兩個 plugin 的 token 不能相同。
+下面 `.env` 會直接呼叫三次，分別給 CLI、approval 與 context。Token 至少 16 個字元；plugin 的名稱由 token 決定，不是由 plugin 自稱。兩個 plugin 的 token 不能相同。
 
 ### 3.3 環境變數
 
@@ -72,7 +73,15 @@ LLM_API_KEY=sk-your-key
 LLM_DEFAULT_MODEL=your-model
 CLI_PLUGIN_TOKEN=$(openssl rand -hex 24)
 APPROVAL_PLUGIN_TOKEN=$(openssl rand -hex 24)
+CONTEXT_PLUGIN_TOKEN=$(openssl rand -hex 24)
 EOF
+set -a; source .env; set +a
+```
+
+如果已經有舊的 `.env`，要補上 `CONTEXT_PLUGIN_TOKEN`，否則 core 會因缺少環境變數而拒絕啟動：
+
+```bash
+echo "CONTEXT_PLUGIN_TOKEN=$(openssl rand -hex 24)" >> .env
 set -a; source .env; set +a
 ```
 
@@ -124,7 +133,10 @@ listening on http://127.0.0.1:8787
 INFO rosetta::tools::client: connected to MCP tool server server=demo
 ```
 
-範例設定也有 `workspace`。沒有啟動第 5 節的 workspace server 時，core 還是會啟動，只是 log 會多一行 `MCP tool server unavailable; retrying server=workspace`；其他工具照常可用。
+範例設定也有 `workspace`、`skills` 與 `context`，這三個在執行時都是選用的：
+
+- 沒有啟動第 5 節的 workspace server 或第 6 節的 skills server 時，core 還是會啟動，只是 log 各多一行 `MCP tool server unavailable; retrying server=...`；其他工具照常可用。
+- 沒有啟動 `context` plugin 時，core 一樣會啟動，但每個 run 開始前會等 `run.before` hook 最多 5 秒逾時，接著在沒有 `SOUL.md` 與 `USER.md` 的情況下照常執行。
 
 Core 會建立 `examples/config/rosetta.sqlite`。`database` 和 `prompt` 的相對路徑都以設定檔所在目錄為準。
 
@@ -164,7 +176,33 @@ uv run plugins/cli/cli_chat.py --agent assistant --session default
 
 預期看到 `>`。直接輸入文字就會開始一個 run。
 
-Plugin 會自動重連，所以 approval 和 chat 比 core 晚啟動也可以。停止時在 chat 輸入 `/quit`，其他 terminal 按 Ctrl-C。Core 收到第一次 Ctrl-C 會開始關閉，並等執行中的 run 最多 10 秒；第二次 Ctrl-C 立刻離開。
+Plugin 會自動重連，所以 approval、context 與 chat 比 core 晚啟動也可以。停止時在 chat 輸入 `/quit`，其他 terminal 按 Ctrl-C。Core 收到第一次 Ctrl-C 會開始關閉，並等執行中的 run 最多 10 秒；第二次 Ctrl-C 立刻離開。
+
+### 3.8 Terminal 5（選用）：skills
+
+```bash
+uv run plugins/skills/skills.py
+```
+
+預期看到：
+
+```text
+skills: http://127.0.0.1:8002/mcp (1 skills)
+```
+
+### 3.9 Terminal 6（選用）：context
+
+記得先載入 `.env`（需要 `CONTEXT_PLUGIN_TOKEN`）：
+
+```bash
+uv run plugins/context/context.py
+```
+
+預期看到：
+
+```text
+context: reading SOUL.md and USER.md from .../examples/config/context
+```
 
 ## 4. 用真實 endpoint 手動測試
 
@@ -485,7 +523,146 @@ cargo build --release
 uv run plugins/workspace/test_e2e.py
 ```
 
-## 6. 寫自己的 plugin
+## 6. Skills 與 SOUL
+
+這兩個 plugin 分開處理兩種資料：
+
+- **`plugins/skills`**（MCP tool server）：一個唯讀的 skill 資料夾，提供 `skills.view` 工具。所有 skill 的名稱與簡介直接放在工具說明裡，模型在需要時再讀全文與附檔。
+- **`plugins/context`**（Rosetta `run.before` mutate hook）：每個 run 開始前從磁碟讀取 `SOUL.md`（語氣與行為準則）與該使用者的 `USER.md`（背景資訊），補進請求裡。
+
+兩者都不寫入磁碟，也不讓模型修改內容。
+
+### 6.1 Skills
+
+預設目錄是 `examples/config/skills`，結構如下（採用 agentskills.io 格式）：
+
+```text
+examples/config/skills/
+  cpu-report/
+    SKILL.md
+    scripts/
+      plot_cpu.py
+```
+
+一份最小的 `SKILL.md`：
+
+```markdown
+---
+name: cpu-report
+description: Turn a CPU utilization CSV file into a time-series chart (PNG) and a short summary using workspace tools.
+---
+
+# CPU Report
+
+1. Import the CSV into `/work` with `workspace__import`.
+2. Inspect the columns, run the script, and export the PNG with `workspace__export`.
+```
+
+規則與行為：
+
+- 只有 `SKILLS_DIR` 下第一層的資料夾會被當成 skill；以 `.` 開頭的項目與一般檔案會被忽略。
+- `name` 只能用 `a-z`、`0-9` 和 `-`（1–64 字元，不可開頭、結尾或連續 `--`），而且必須與資料夾同名；`description` 必須是非空字串，最多 1024 字元。其他 YAML 欄位允許但會忽略。
+- 缺少 `SKILL.md`、YAML 格式錯誤、名稱或簡介不合規、超過 60 KiB、非 UTF-8 或 symlink 指到目錄外的 skill 都會被跳過，不影響其他 skill；原因會印在 `skills.py` 的 stderr（同一原因只記一次）。
+- Server 每 2 秒掃描一次資料夾；新增、修改或刪除 skill 會送出 MCP `notifications/tools/list_changed`，core 會自動更新工具說明，**不需要重啟 core 或 skills server**。呼叫 `skills.view` 時每次都直接從磁碟讀檔。
+- `skills.view` 只回傳文字，不會自動把腳本送進 workspace VM；模型需要把腳本內容複製過去執行，所以附帶的腳本請保持精簡。
+- 如果不同 agent 需要看到不同的 skill 清單，各自跑一個 `skills.py`（設不同的 `SKILLS_DIR` 與 `SKILLS_PORT`），在 `rosetta.yaml` 分別掛成不同的 MCP server 即可。
+- **安全提醒**：模型會把 skill 的內容當成可信的指示來照做，因此只放你看過且信任的 skill。
+
+### 6.2 SOUL 與 USER
+
+預設目錄是 `examples/config/context`，結構如下：
+
+```text
+examples/config/context/
+  SOUL.md                          # 所有 agent 共用
+  agents/<agent>/SOUL.md           # 若存在，取代上面的共用 SOUL.md
+  users/<plugin>/<user_id>/USER.md # 依 plugin 與使用者分開存放
+```
+
+`examples/config/context/users/` 已加入 `.gitignore`，避免個人資料進入 git。
+
+- **`SOUL.md` 放進 `instructions`**（接在 agent prompt 後面），用來定義語氣、風格與一般準則。
+- **`USER.md` 放進 `background`**（標記為參考資料而非系統指示），因為未來可能由使用者自行維護，不能當成系統指令。
+- 每個 run 都會重新讀檔，修改後從下一個 run 生效，不需要重啟。
+
+使用者 ID 的傳遞路徑：
+
+1. CLI 送出 `run.start` 時會帶 `context: { "user_id": "<使用者>" }`，預設是系統登入名稱，可用 `--user <名稱>` 指定。Core 會幫它加上 plugin 命名空間，成為 `cli.user_id`。
+2. `rosetta.yaml` 的 `plugins.context.context` 列出允許 `context` plugin 讀取的欄位（例如 `[cli.user_id]`）。
+3. `context.py` 的 `CONTEXT_USER_KEYS`（預設 `cli.user_id`）決定要查哪些欄位，對應到 `users/<plugin>/<user_id>/USER.md`。
+
+之後接上 Discord 時，只要在 `rosetta.yaml` 把 `plugins.context.context` 改成 `[cli.user_id, discord.user_id]`，啟動 `context.py` 時加上：
+
+```bash
+CONTEXT_USER_KEYS=cli.user_id,discord.user_id uv run plugins/context/context.py
+```
+
+就會對應到 `users/discord/<user_id>/USER.md`。
+
+預設設定下，`run.before` 的 `mutate` hook 若逾時或斷線（`on_failure` 預設 `continue`），run 會在 5 秒後照常進行。如果要**強制要求**一定要載入 `SOUL.md`（context plugin 沒開就擋下 run），在 `rosetta.yaml` 的該條 hook 加上 `on_failure: block`：
+
+```yaml
+    hooks:
+      - plugin: context
+        point: run.before
+        mode: mutate
+        timeout: 5s
+        on_failure: block
+```
+
+### 6.3 上限與環境變數
+
+- **Skill 檔案上限**：單檔 60 KiB（超過或非 UTF-8 直接回錯誤，不回傳一半的內容，避免腳本被截斷）。
+- **Skill 目錄長度**：`skills.view` 的工具說明維持在 16,000 字元以內；超出時會平均縮短每個簡介，但保留所有 skill 名稱。
+- **SOUL / USER 檔案上限**：單檔 12 KiB（超過會在換行處截斷、註明並記 log）；單次 hook 回覆總計最多 30 KiB（低於 core 的 32 KiB `max_added_bytes` 上限）。
+
+| 環境變數 | 所屬 | 預設 | 說明 |
+|---|---|---|---|
+| `SKILLS_DIR` | `skills.py` | `examples/config/skills` | Skill 資料夾路徑 |
+| `SKILLS_PORT` | `skills.py` | `8002` | 監聽 port（固定綁 `127.0.0.1`） |
+| `CONTEXT_PLUGIN_TOKEN` | `context.py` | 必填 | 與 `rosetta.yaml` 中 `plugins.context.token` 一致 |
+| `CONTEXT_DIR` | `context.py` | `examples/config/context` | `SOUL.md` 與 `users/` 的根目錄 |
+| `CONTEXT_USER_KEYS` | `context.py` | `cli.user_id` | 逗號分隔的 `<plugin>.<key>` 清單 |
+| `ROSETTA_URL` | `context.py` | `ws://127.0.0.1:8787/plugin/v1` | Core 的 WebSocket 端點 |
+
+### 6.4 手動測試
+
+照第 3 節啟動 demo tools、core、approval、skills、context 與 chat（加上 `--user alice` 方便測試）：
+
+```bash
+uv run plugins/cli/cli_chat.py --agent assistant --session default --user alice
+```
+
+1. **測試 SOUL**：在 chat 問一個開放問題（例如「請簡單打個招呼」），預期回覆簡短直接，符合 `examples/config/context/SOUL.md` 的語氣。
+2. **測試 USER.md**：另開一個 terminal 建立 `alice` 的 `USER.md`：
+
+```bash
+mkdir -p examples/config/context/users/cli/alice
+cat > examples/config/context/users/cli/alice/USER.md <<'EOF'
+使用者是 Alice，偏好繁體中文與條列式回覆，常用 Python。
+EOF
+```
+
+再在 chat 問「你知道我的偏好嗎？」，預期模型能回答出 `USER.md` 裡的內容。
+
+3. **測試 skill 目錄**：在 chat 問「目前有哪些 skill 可以用？」，預期模型列出 `cpu-report`。
+4. **測試熱更新（免重啟）**：在 core 與 skills 持續執行的狀態下新增一個 skill：
+
+```bash
+mkdir -p examples/config/skills/hello-demo
+cat > examples/config/skills/hello-demo/SKILL.md <<'EOF'
+---
+name: hello-demo
+description: Reply with a short greeting and mention the word rosetta-skill-ok.
+---
+
+When asked to test the hello-demo skill, include the exact token `rosetta-skill-ok`.
+EOF
+```
+
+等約 2 秒後再問「現在有哪些 skill？請讀 hello-demo 並照做」，預期不用重啟任何程式就能看到 `hello-demo` 並呼叫 `skills__view`。測完後可刪除 `examples/config/skills/hello-demo`。
+
+## 7. 寫自己的 plugin
 
 Plugin 協定在 [docs/protocol.md](docs/protocol.md)。Python 的 client 在 [plugins/client](plugins/client)，它處理 WebSocket、JSON-RPC id、重連、事件與 hook 呼叫。每個 plugin 各有一個資料夾，在檔案開頭用 `[tool.uv.sources]` 引用這個 client。如果 plugin 不在這個 repo，把 `rosetta_plugin.py` 複製到旁邊也可以。
 
@@ -493,7 +670,7 @@ Plugin 協定在 [docs/protocol.md](docs/protocol.md)。Python 的 client 在 [p
 
 ```yaml
 plugins:
-  # 加在既有的 cli、approval 旁邊，縮排對齊
+  # 加在既有的 cli、approval、context 旁邊，縮排對齊
   hello:
     token: ${HELLO_PLUGIN_TOKEN}
     allow: [trigger, subscribe]
@@ -557,7 +734,7 @@ ROSETTA_URL=ws://127.0.0.1:8787/plugin/v1 uv run plugins/hello/hello.py
 - `message.delta` 沒有 `cursor`，也不寫入資料庫，斷線不補送。需要完整內容時用 `message.completed`。
 - 訂閱名稱一旦建立，`filter` 就固定了；要改 filter 必須先 `events.unsubscribe`，否則會回 `conflict`。
 
-## 7. 設定
+## 8. 設定
 
 設定檔路徑的順序是：`--config`、`$ROSETTA_CONFIG`、目前目錄的 `rosetta.yaml`。
 
@@ -675,7 +852,7 @@ bind:
 
 `per_context` 的每一項需要 `key`、`running`、`queued`，三個都必填。`key` 必須是某個 plugin 的 context key。
 
-## 8. Docker
+## 9. Docker
 
 建置 image：
 
@@ -726,7 +903,7 @@ curl http://127.0.0.1:8787/healthz
 - Named volume 會沿用 image 裡 `/data` 的擁有者（uid 10001）。如果改用 host 的 bind mount，目錄要讓 uid 10001 可寫。
 - Container 內的使用者是 uid 10001，不是 root。
 
-## 9. Crash 後保留什麼
+## 10. Crash 後保留什麼
 
 | 情況 | 重啟後 |
 |---|---|
@@ -750,7 +927,7 @@ curl http://127.0.0.1:8787/healthz
 
 SIGKILL 測過；停電沒有測，不要把它當成保證。
 
-## 10. 開發
+## 11. 開發
 
 測試指令：
 
@@ -759,6 +936,7 @@ cargo test --workspace --all-features
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 uv run plugins/tests/test_plugins.py
+uv run plugins/tests/test_knowledge_e2e.py
 ```
 
 `crates/rosetta/Cargo.toml` 有 `test-hooks` feature，會加入 `libc` 和 `ROSETTA_TEST_CRASH_AT` 的 crash point。`tests/crash.rs` 用它在每個資料庫交易的前後中斷真正的 binary；沒有 `--all-features` 就不會跑這些測試。它只給開發與測試用；release build 不要開，Dockerfile 也用預設 features。正式版本不應該包含這個 feature。
@@ -768,4 +946,4 @@ uv run plugins/tests/test_plugins.py
 - [docs/protocol.md](docs/protocol.md)：plugin 協定 v1，包含 trigger、subscribe、hook、錯誤碼與中斷處理。
 - [docs/sandbox.md](docs/sandbox.md)：workspace microVM 的做法、隔離邊界與限制。
 - [examples/config](examples/config)：本文件使用的範例設定。
-- [plugins](plugins)：Python client 與四個範例 plugin。
+- [plugins](plugins)：Python client 與六個範例 plugin。

@@ -1264,6 +1264,9 @@ class ProcessTests(unittest.TestCase):
 
 if __name__ == "__main__":
     sys.path.insert(0, str(PLUGINS / "tests"))
+    sys.modules.setdefault("test_plugins", sys.modules[__name__])
     from test_cli_files import CliFilesTests, FileClientTests  # noqa: F401
+    from test_context import ContextPluginTests  # noqa: F401
+    from test_skills import SkillsServerTests  # noqa: F401
 
     unittest.main(verbosity=2)
