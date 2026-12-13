@@ -654,11 +654,12 @@ Session 資料在 `/data/sessions/<sha256(session_id)>/work`，上傳暫存檔�
 | Python 記憶體 | 768 MiB | `WORKSPACE_PYTHON_MEMORY_MIB`；超過時 Python 得到 `MemoryError` |
 | 行程記憶體 | 1 GiB | `WORKSPACE_PROCESS_MEMORY_MIB`；超過時終止整個 process group |
 | 同時執行 | 4 個 | `WORKSPACE_MAX_PROCESSES`；排隊最多等 30 秒（`WORKSPACE_SLOT_WAIT_SECONDS`） |
-| `/work` 大小 | 1 GiB | `WORKSPACE_SESSION_MAX_BYTES`；超過時終止，檔案保留 |
+| `/work` 大小 | 1 GiB | `WORKSPACE_SESSION_MAX_BYTES`；超過時終止，檔案保留。之後只能刪檔，直到低於上限 |
 | `/work` 檔案數 | 10,000 | `WORKSPACE_SESSION_MAX_FILES`；超過時終止，檔案保留 |
 | stdout | 32 KiB | `WORKSPACE_STDOUT_CAP_BYTES`；截斷，程式繼續 |
 | stderr | 8 KiB | `WORKSPACE_STDERR_CAP_BYTES`；截斷，程式繼續 |
 | 輸出總量 | 50 MiB | `WORKSPACE_TOTAL_OUTPUT_CAP_BYTES`；超過時終止 |
+| 執行緒 | 64 個 | 固定值；超過時終止 |
 | 沙盒內單檔 | 256 MiB | 固定值；寫到超過時這次執行會中止並回報原因 |
 | `import` / `export` 期限 | 120 秒 | `WORKSPACE_FILE_TIMEOUT_SECONDS`；範例 core timeout 是 180 秒 |
 | `view` 期限 | 60 秒 | `WORKSPACE_VIEW_TIMEOUT_SECONDS`；範例 core timeout 是 120 秒 |

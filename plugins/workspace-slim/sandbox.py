@@ -26,13 +26,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 
-from files import sanitize_filename
+from files import _truncate_utf8, sanitize_filename
 
 T = TypeVar("T")
 
 MAX_CODE_BYTES = 100_000
 MAX_PATH_BYTES = 4096
 MAX_RESULT_JSON_BYTES = 256 * 1024
+# The runner cuts value and traceback at 16 KiB, but user code can replace it.
+MAX_RESULT_TEXT_BYTES = 16 * 1024
+MAX_PROCESS_THREADS = 64
+MAX_FILE_BYTES = 256 * 1024 * 1024
+# Enough for result.json. A session over its disk limit can only delete files.
+MAX_FILE_BYTES_OVER_LIMIT = MAX_RESULT_JSON_BYTES
 MAX_VIEW_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_VIEW_IMAGE_SIDE = 1568
 CHUNK_SIZE = 256 * 1024
@@ -75,6 +81,10 @@ class ExecTimeoutError(ExecutionKilledError):
 
 class MemoryLimitError(ExecutionKilledError):
     """Raised when process-group resident memory exceeds the configured limit."""
+
+
+class ThreadLimitError(ExecutionKilledError):
+    """Raised when the process group has too many threads."""
 
 
 class DiskLimitError(ExecutionKilledError):
@@ -445,6 +455,7 @@ class _OutputCapture:
 class _Call:
     task: asyncio.Task[Any] = field(init=False)
     preempted: bool = False
+    over_limit: bool = False
     capture: _OutputCapture = field(default_factory=_OutputCapture)
 
 
@@ -505,34 +516,51 @@ class _SlotPool:
         self._in_use = max(0, self._in_use - 1)
 
 
-def _read_pgid_rss_bytes(pgid: int) -> int:
-    """Sum resident set size (bytes) of all processes in process group `pgid`."""
-    total = 0
+def _scan_group(pgid: int) -> tuple[int, int, list[int]]:
+    """Return resident bytes, threads and pids of the process group `pgid`."""
+    rss = 0
+    threads = 0
+    pids: list[int] = []
     try:
-        with os.scandir("/proc") as it:
-            for entry in it:
-                name = entry.name
-                if not name.isdigit():
-                    continue
-                try:
-                    with open(f"/proc/{name}/stat", "rb") as fh:
-                        raw = fh.read()
-                except OSError:
-                    continue
-                rparen = raw.rfind(b")")
-                if rparen < 0:
-                    continue
-                fields = raw[rparen + 2 :].split()
-                if len(fields) <= 21:
-                    continue
-                try:
-                    if int(fields[2]) == pgid:
-                        total += int(fields[21]) * _PAGE_SIZE
-                except ValueError:
-                    continue
+        names = [name for name in os.listdir("/proc") if name.isdigit()]
     except OSError:
-        pass
-    return total
+        return 0, 0, []
+    for name in names:
+        try:
+            with open(f"/proc/{name}/stat", "rb") as fh:
+                fields = fh.read().rpartition(b")")[2].split()
+            if int(fields[2]) == pgid:
+                threads += int(fields[17])
+                rss += int(fields[21]) * _PAGE_SIZE
+                pids.append(int(name))
+        except (OSError, ValueError, IndexError):
+            continue
+    return rss, threads, pids
+
+
+def _scan_deleted_files(pids: list[int]) -> int:
+    """Sum the size of files that are deleted but still open in `pids`."""
+    sizes: dict[tuple[int, int], int] = {}
+    for pid in pids:
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                st = os.stat(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 0:
+                sizes[(st.st_dev, st.st_ino)] = st.st_size
+    return sum(sizes.values())
+
+
+def _clean_text(text: str) -> str:
+    """Make text from the sandbox safe to encode, and short."""
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    short = _truncate_utf8(text, MAX_RESULT_TEXT_BYTES)
+    return text if short == text else f"{short}\n... (truncated)"
 
 
 def _open_scan_dir(path: str) -> int:
@@ -1413,7 +1441,19 @@ class SandboxManager:
             payload = (json.dumps(req) + "\n").encode("utf-8")
 
             build_cmd, build_env = self._resolve_launch()
-            cmd = build_cmd(work_dir, run_dir, wasm_pages=self.config.wasm_pages)
+            call.over_limit = start_bytes > self.config.session_max_bytes
+            # Each kill comes a little late. Without the small file size, a session
+            # over its limit would grow by that much with every call.
+            cmd = build_cmd(
+                work_dir,
+                run_dir,
+                wasm_pages=self.config.wasm_pages,
+                fsize_bytes=(
+                    MAX_FILE_BYTES_OVER_LIMIT
+                    if call.over_limit and req["op"] == "run"
+                    else MAX_FILE_BYTES
+                ),
+            )
             env = build_env()
 
             await self._phase("starting_exec")
@@ -1451,12 +1491,20 @@ class SandboxManager:
                     await asyncio.sleep(self.config.monitor_interval_seconds)
                     if mproc.exited.is_set() or stop_monitor.is_set():
                         break
-                    rss = await asyncio.to_thread(_read_pgid_rss_bytes, mproc.pid)
+                    rss, threads, pids = await asyncio.to_thread(_scan_group, mproc.pid)
                     if rss > mem_limit_bytes:
                         mproc.kill_group()
                         kill_exc = MemoryLimitError(
                             f"Execution was terminated because process memory exceeded "
                             f"the {self.config.process_memory_mib} MiB limit.",
+                        )
+                        return
+
+                    if threads > MAX_PROCESS_THREADS:
+                        mproc.kill_group()
+                        kill_exc = ThreadLimitError(
+                            f"Execution was terminated because it used more than "
+                            f"{MAX_PROCESS_THREADS} threads.",
                         )
                         return
 
@@ -1519,6 +1567,9 @@ class SandboxManager:
                             max_seconds=0.2,
                             stop_event=stop_monitor,
                         )
+                        if not r_over:
+                            r_bytes += await asyncio.to_thread(_scan_deleted_files, pids)
+                            r_over = r_bytes > r_byte_lim
                         if stop_monitor.is_set():
                             return
                         if r_over:
@@ -1622,7 +1673,12 @@ class SandboxManager:
             raise
 
     @staticmethod
-    def _exit_error_message(rc: int) -> str:
+    def _exit_error_message(rc: int, *, over_limit: bool = False) -> str:
+        if over_limit:
+            return (
+                "Execution process ended without a valid result. /work is over its disk "
+                "limit, so files can only be deleted until there is room again."
+            )
         if rc < 0:
             sig_num = -rc
             try:
@@ -1685,7 +1741,7 @@ class SandboxManager:
                 await self._phase("reading_result")
                 if rc != 0:
                     raise ProcessCrashedError(
-                        self._exit_error_message(rc),
+                        self._exit_error_message(rc, over_limit=call.over_limit),
                         **capture.kwargs(),
                     )
                 try:
@@ -1696,7 +1752,7 @@ class SandboxManager:
                         MAX_RESULT_JSON_BYTES,
                     )
                     data = json.loads(raw.decode("utf-8"))
-                except (_UntrustedFileError, UnicodeDecodeError, json.JSONDecodeError):
+                except (_UntrustedFileError, ValueError, RecursionError):
                     raise ProcessCrashedError(
                         "Execution process exited with code 0 without producing a valid result.",
                         **capture.kwargs(),
@@ -1718,7 +1774,7 @@ class SandboxManager:
                         )
                     return RunResult(
                         ok=True,
-                        value=val,
+                        value=None if val is None else _clean_text(val),
                         error=None,
                         **cap_kw,
                     )
@@ -1738,8 +1794,10 @@ class SandboxManager:
                 return RunResult(
                     ok=False,
                     value=None,
-                    error=self._scrub_message(
-                        tb, work_dir=work_dir, run_dir=run_dir, sid_hash=sid_hash
+                    error=_clean_text(
+                        self._scrub_message(
+                            tb, work_dir=work_dir, run_dir=run_dir, sid_hash=sid_hash
+                        )
                     ),
                     **cap_kw,
                 )
@@ -1791,7 +1849,7 @@ class SandboxManager:
                 await self._phase("reading_result")
                 if rc != 0:
                     raise ProcessCrashedError(
-                        self._exit_error_message(rc),
+                        self._exit_error_message(rc, over_limit=call.over_limit),
                         **capture.kwargs(),
                     )
                 try:
@@ -1802,7 +1860,7 @@ class SandboxManager:
                         MAX_RESULT_JSON_BYTES,
                     )
                     data = json.loads(raw.decode("utf-8"))
-                except (_UntrustedFileError, UnicodeDecodeError, json.JSONDecodeError):
+                except (_UntrustedFileError, ValueError, RecursionError):
                     raise ProcessCrashedError(
                         "Image viewer ended without a valid result.",
                         **capture.kwargs(),
@@ -1821,16 +1879,19 @@ class SandboxManager:
                         and isinstance(err.get("type"), str)
                         and isinstance(err.get("message"), str)
                     ):
-                        msg = self._scrub_message(
-                            err["message"],
-                            work_dir=work_dir,
-                            run_dir=run_dir,
-                            sid_hash=sid_hash,
+                        msg = _clean_text(
+                            self._scrub_message(
+                                err["message"],
+                                work_dir=work_dir,
+                                run_dir=run_dir,
+                                sid_hash=sid_hash,
+                            )
                         )
+                        kind = _clean_text(err["type"])[:100]
                         if err["type"] == "ViewError":
                             raise ViewError(msg)
                         raise ProcessCrashedError(
-                            f"Image viewer failed ({err['type']}): {msg}",
+                            f"Image viewer failed ({kind}): {msg}",
                             **capture.kwargs(),
                         )
                     raise ProcessCrashedError(
@@ -1893,7 +1954,7 @@ class SandboxManager:
                     )
 
                 return ViewResult(
-                    path=out_path,
+                    path=_clean_text(out_path),
                     orig_width=orig_w,
                     orig_height=orig_h,
                     width=sent_w,

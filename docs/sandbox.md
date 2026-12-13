@@ -144,14 +144,14 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 |---|---|---|
 | Deno 權限 | 只給行程讀 `/site`、`/deno-dir`、session 的 `/work` 與這次的 run 目錄，寫 `/work` 與 run 目錄；沒有網路，也沒有 `--allow-run`。Python 的 `subprocess` 在 Pyodide 本來就不支援 | Deno 會跟著既有的 symlink 走出允許的目錄（重現過），所以不能只靠這層 |
 | Landlock | 把行程的檔案讀寫限制在列出的路徑；ABI 4 以後也限制 TCP bind/connect；ABI 6 以後限制 abstract Unix socket 與 signal | 舊 kernel 少幾項；pathname Unix socket 在 ABI 7 仍可連到允許範圍外的 listener |
-| seccomp | 只允許 `AF_UNIX` socket；擋 `connect`、`bind`、`ptrace`、`mount`、`unshare`、`setns`、`bpf`、`userfaultfd`、`io_uring_*`、`process_vm_readv/writev` 等 | 不是完整的系統呼叫白名單；新的 syscall 要更新 filter |
+| seccomp | 只允許 `AF_UNIX` socket；擋 `connect`、`bind`、`ptrace`、`mount`、`unshare`、`bpf`、`io_uring_*` 等；擋對別的行程送 signal、改資源限制與優先權；擋 System V 共享記憶體與訊息佇列；`chmod` 和改檔案時間回報成功但不執行 | 不是完整的系統呼叫白名單；新的 syscall 要更新 filter |
 
 這三層要一起用。Deno 的權限是最內層，負責一般路徑；Landlock 是 kernel 的檔案邊界；seccomp 補上 Landlock 在 ABI 7 還擋不住的 pathname Unix socket 與其他危險 syscall。Server 啟動時由 `launch.py` 實際跑一次自檢；Landlock 或 seccomp 不生效就拒絕啟動。
 
 ### 一次執行
 
 1. `sandbox.py` 為這次呼叫建立新的 run 目錄（0700），把 `{"op": "run", ...}` 寫進子行程的 stdin，並用 `start_new_session=True` 開一個新的 process group；cwd 是 session 的 `/work`。
-2. `jail.py` 關掉繼承的 fd，設定 `oom_score_adj=500`、關掉 core dump、`RLIMIT_FSIZE=256 MiB`，套上 Landlock 與 seccomp，再 exec Deno。
+2. `jail.py` 關掉繼承的 fd，設定 `oom_score_adj=500`、關掉 core dump、`RLIMIT_FSIZE=256 MiB`、最多開 512 個檔案，套上 Landlock 與 seccomp，再 exec Deno。
 3. `runner.ts` 刪掉 `localStorage`、`caches` 等瀏覽器儲存，把 session 的 `/work` 掛成 `/work`，把 `/site` 掛成 `/site`，設定 `sys.path`（`/work` 在前、`/site` 在後）、`MPLBACKEND=Agg`、`MPLCONFIGDIR=/site/.mplconfig`，然後用 Pyodide 執行 Python。
 4. 使用者程式的 stdout 與 stderr 直接走管線；最後一個運算式的值、traceback 或 `view` 的結果寫進 run 目錄的 `result.json`，最多 256 KiB。runner 不限制輸出，`sandbox.py` 才限制。
 5. `sandbox.py` 用 pidfd 等子行程結束，每 100 ms 讀一次 `/proc/<pid>/stat` 加總 process group 的 RSS，每 250 ms 掃一次 `/work` 與 run 目錄的用量。逾時、記憶體、磁碟、輸出上限或取消都會 kill 整個 process group。
@@ -177,11 +177,12 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 | Python 記憶體 | 768 MiB | `WORKSPACE_PYTHON_MEMORY_MIB`；超過時 Python 得到 `MemoryError` |
 | 行程記憶體 | 1 GiB | `WORKSPACE_PROCESS_MEMORY_MIB`；超過時終止整個 process group |
 | 同時執行 | 4 個 | `WORKSPACE_MAX_PROCESSES`；排隊最多等 30 秒（`WORKSPACE_SLOT_WAIT_SECONDS`） |
-| `/work` 大小 | 1 GiB | `WORKSPACE_SESSION_MAX_BYTES`；超過時終止，檔案保留 |
+| `/work` 大小 | 1 GiB | `WORKSPACE_SESSION_MAX_BYTES`；超過時終止，檔案保留。之後單檔上限降到 256 KiB，所以只能刪檔，直到低於上限。已刪除但還開著的檔案也算 |
 | `/work` 檔案數 | 10,000 | `WORKSPACE_SESSION_MAX_FILES`；超過時終止，檔案保留 |
 | stdout | 32 KiB | `WORKSPACE_STDOUT_CAP_BYTES`；截斷，程式繼續 |
 | stderr | 8 KiB | `WORKSPACE_STDERR_CAP_BYTES`；截斷，程式繼續 |
 | 輸出總量 | 50 MiB | `WORKSPACE_TOTAL_OUTPUT_CAP_BYTES`；超過時終止 |
+| 執行緒 | 64 個 | 固定值；超過時終止 |
 | 沙盒內單檔 | 256 MiB | 固定值（`RLIMIT_FSIZE`）；寫到超過時 Python 中止，回報原因 |
 | `import` / `export` 期限 | 120 秒 | `WORKSPACE_FILE_TIMEOUT_SECONDS` |
 | `view` 期限 | 60 秒 | `WORKSPACE_VIEW_TIMEOUT_SECONDS` |
@@ -217,6 +218,8 @@ Server 閒置約 59 MiB；4 個平行 pandas 執行時 server RSS 約 61 MiB，�
 ### 已知限制
 
 - **沒有 subprocess、multiprocessing 或 shell。** 只能跑 Python；需要 shell 的工作要用 `workspace`。
+- **檔案權限與時間不能改。** 所有 session 共用一個 uid，而 Landlock 不管權限和時間，所以 `os.chmod`、`os.utime` 沒有作用，但不會報錯，`shutil.copy` 照常可用。
+- **看得到別的檔案是否存在。** Landlock 不限制 `stat`。如果 Deno 的權限被突破，知道完整路徑的程式可以看到檔案大小與時間，但讀不到內容。
 - **沒有 symlink。** `os.symlink` 會讓 runner 停止；`/work` 的檔案進出也用 no-follow。
 - **套件固定在 image 裡。** 目前有 pandas、scipy、matplotlib、tabulate、Pillow 與 sqlite3；沒有 pip、沒有網路。要加套件，編輯 `plugins/workspace-slim/packages.txt`，加上套件與所有 transitive dependency 的精確 `name==version`，再重建 image。套件必須有 Pyodide 版本；`build.ts` 會檢查版本與 import。`torch` 這類沒有 Pyodide 版本的不能用。
 - **Python 3.14（Pyodide 314.0.8）。** 不是主機的 Python；C extension 只能用在 image 裡預先編譯好的套件。

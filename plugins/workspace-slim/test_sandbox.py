@@ -32,6 +32,8 @@ from sandbox import (  # noqa: E402
     ExecTimeoutError,
     FileOpError,
     ImportResult,
+    MAX_FILE_BYTES,
+    MAX_FILE_BYTES_OVER_LIMIT,
     MAX_RESULT_JSON_BYTES,
     MemoryLimitError,
     NoFreeSlotError,
@@ -40,6 +42,7 @@ from sandbox import (  # noqa: E402
     SandboxConfig,
     SandboxManager,
     SessionPreemptedError,
+    ThreadLimitError,
     ViewError,
     WorkspaceError,
     _ManagedProcess,
@@ -365,7 +368,8 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
     ) -> SandboxManager:
         cfg = config or self._make_config()
 
-        def _cmd(work_dir: Path, run_dir: Path, *, wasm_pages: int = 12288) -> list[str]:
+        def _cmd(work_dir: Path, run_dir: Path, *, wasm_pages: int, fsize_bytes: int) -> list[str]:
+            self.fsize_bytes = fsize_bytes
             return [sys.executable, "-I", str(self.runner_path)]
 
         def _env() -> dict[str, str]:
@@ -1092,6 +1096,64 @@ class SandboxTests(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     # 9. Untrusted result.json & exit errors
     # ------------------------------------------------------------------
+
+    async def test_forged_results_give_readable_errors(self) -> None:
+        mgr = self._make_manager()
+        await mgr.start()
+        forge = (
+            "import os\n"
+            "open(os.path.join(run_dir, 'result.json'), 'w').write({})\n"
+            "os._exit(0)"
+        )
+        for text in ("'[' * 200000", "'1' * 200000", "'{' * 10"):
+            with self.subTest(text), self.assertRaises(ProcessCrashedError):
+                await mgr.run("forge-s", forge.format(text))
+
+        res = await mgr.run(
+            "forge-s", forge.format("""'{"ok": true, "value": "' + 'x' * 200000 + '"}'""")
+        )
+        self.assertLess(len(res.value or ""), 17 * 1024)
+
+        # A lone surrogate is valid JSON, but cannot be sent as UTF-8.
+        for body in (
+            """'{"ok": true, "value": "\\\\ud800"}'""",
+            """'{"ok": false, "error": {"type": "E", "message": "m", "traceback": "\\\\ud800"}}'""",
+        ):
+            res = await mgr.run("forge-s", forge.format(body))
+            (res.value or res.error or "").encode("utf-8")
+
+    async def test_deleted_open_files_count_and_threads_are_limited(self) -> None:
+        mgr = self._make_manager(self._make_config(session_max_bytes=50_000))
+        await mgr.start()
+        with self.assertRaises(DiskLimitError):
+            await mgr.run(
+                "gone-s",
+                "import os, time\n"
+                "f = open('x', 'wb'); f.write(b'x' * 80_000); f.flush(); os.remove('x')\n"
+                "time.sleep(5)",
+            )
+        with self.assertRaises(ThreadLimitError):
+            await mgr.run(
+                "threads-s",
+                "import threading, time\n"
+                "for _ in range(80): threading.Thread(target=time.sleep, args=(5,), daemon=True).start()\n"
+                "time.sleep(5)",
+            )
+
+    async def test_session_over_its_limit_gets_a_small_file_size(self) -> None:
+        mgr = self._make_manager(self._make_config(session_max_bytes=50_000))
+        await mgr.start()
+        await mgr.run("over-s", "open('a', 'wb').write(b'x' * 40_000)")
+        self.assertEqual(self.fsize_bytes, MAX_FILE_BYTES)
+        with self.assertRaises(DiskLimitError):
+            await mgr.run("over-s", "open('b', 'wb').write(b'x' * 40_000)")
+        with self.assertRaises(ProcessCrashedError) as ctx:
+            await mgr.run("over-s", "import os; os._exit(1)")
+        self.assertEqual(self.fsize_bytes, MAX_FILE_BYTES_OVER_LIMIT)
+        self.assertIn("only be deleted", str(ctx.exception))
+        await mgr.run("over-s", "import os; os.remove('b')")
+        await mgr.run("over-s", "pass")
+        self.assertEqual(self.fsize_bytes, MAX_FILE_BYTES)
 
     async def test_untrusted_result_json_and_exit_errors(self) -> None:
         mgr = self._make_manager()

@@ -96,9 +96,10 @@ def build_command(
     run_dir: Path,
     *,
     wasm_pages: int = DEFAULT_WASM_PAGES,
+    fsize_bytes: int = DEFAULT_FSIZE_BYTES,
 ) -> list[str]:
     """Return the full jailed argv for a single sandbox execution."""
-    return _jail_prefix(work_dir, run_dir) + _deno_command(
+    return _jail_prefix(work_dir, run_dir, fsize_bytes=fsize_bytes) + _deno_command(
         work_dir, run_dir, wasm_pages=wasm_pages
     )
 

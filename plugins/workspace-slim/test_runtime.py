@@ -419,6 +419,68 @@ await run_js(probe_js)
             os.close(fd)
 
 
+    def test_jail_alone_protects_other_sessions_and_the_server(self) -> None:
+        """Native code behind the jail, as if Deno had been broken completely."""
+        with tempfile.TemporaryDirectory(dir=str(DATA_ROOT)) as tmp:
+            mine, other = Path(tmp, "mine"), Path(tmp, "other")
+            mine.mkdir()
+            other.mkdir()
+            victim = other / "f"
+            victim.write_text("x")
+            before = victim.stat()
+            probe = f"""
+import ctypes, os, resource, shutil, sys
+libc = ctypes.CDLL(None, use_errno=True)
+parent = os.getppid()
+def raw(*args):
+    if libc.syscall(*args) < 0:
+        raise OSError(ctypes.get_errno(), "")
+x86 = os.uname().machine == "x86_64"
+blocked = dict(
+    kill=lambda: os.kill(parent, 0),
+    prlimit=lambda: resource.prlimit(parent, resource.RLIMIT_NOFILE),
+    xattr=lambda: os.setxattr({str(mine)!r}, "user.a", b"1"),
+    priority=lambda: os.setpriority(os.PRIO_USER, 0, 1),
+    affinity=lambda: os.sched_setaffinity(parent, {{0}}),
+    pidfd=lambda: raw(434, parent, 0),
+    shmget=lambda: raw(29 if x86 else 194, 1, 4096, 0o1600),
+    msgget=lambda: raw(68 if x86 else 186, 1, 0o1600),
+    inotify=lambda: raw(254 if x86 else 27, 0, {str(other)!r}.encode(), 0xFFF),
+    chown=lambda: os.chown({str(mine)!r}, os.getuid(), os.getgid()),
+)
+for name, call in blocked.items():
+    try:
+        call()
+    except PermissionError:
+        continue
+    except OSError as exc:
+        print(name, exc)
+    else:
+        print(name, "was allowed")
+# These report success and do nothing.
+os.chmod({str(victim)!r}, 0)
+os.utime({str(victim)!r}, (1, 1))
+# What a program may need still works.
+os.kill(os.getpid(), 0)
+resource.getrlimit(resource.RLIMIT_NOFILE)
+os.chdir({str(mine)!r})
+open("a", "w").write("1")
+shutil.copy2("a", "b")
+print("done")
+"""
+            cmd = [sys.executable, "-I", str(launch.JAIL_SCRIPT)]
+            for p in ("/usr/local/bin", "/usr/local/lib", "/lib", "/lib64", "/usr/lib"):
+                if os.path.exists(p):
+                    cmd.extend(["--rx", p])
+            cmd.extend(["--rw", str(mine), "--", sys.executable, "-I", "-c", probe])
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            self.assertEqual((proc.stdout, proc.stderr), ("done\n", ""))
+            after = victim.stat()
+            self.assertEqual(
+                (after.st_mode, after.st_mtime), (before.st_mode, before.st_mtime)
+            )
+
+
 class PythonBehaviorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="rt-py-", dir=str(DATA_ROOT)))

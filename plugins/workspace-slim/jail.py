@@ -126,6 +126,61 @@ ARCH_CONFIG: dict[str, dict[str, object]] = {
             432,  # fsmount
             433,  # fspick
             442,  # mount_setattr
+            200,  # tkill
+            129,  # rt_sigqueueinfo
+            297,  # rt_tgsigqueueinfo
+            424,  # pidfd_send_signal
+            434,  # pidfd_open
+            438,  # pidfd_getfd
+            141,  # setpriority
+            142,  # sched_setparam
+            144,  # sched_setscheduler
+            203,  # sched_setaffinity
+            314,  # sched_setattr
+            251,  # ioprio_set
+            256,  # migrate_pages
+            279,  # move_pages
+            29,   # shmget
+            30,   # shmat
+            64,   # semget
+            68,   # msgget
+            69,   # msgsnd
+            70,   # msgrcv
+            240,  # mq_open
+            248,  # add_key
+            249,  # request_key
+            250,  # keyctl
+            254,  # inotify_add_watch
+            300,  # fanotify_init
+            92,   # chown
+            93,   # fchown
+            94,   # lchown
+            260,  # fchownat
+            188,  # setxattr
+            189,  # lsetxattr
+            190,  # fsetxattr
+            197,  # removexattr
+            198,  # lremovexattr
+            199,  # fremovexattr
+            463,  # setxattrat
+            466,  # removexattrat
+        ],
+        # Allowed only on the process itself.
+        "self_only": [
+            62,   # kill
+            234,  # tgkill
+            302,  # prlimit64
+        ],
+        # Answered with success and not done, see IGNORED in the filter.
+        "ignored": [
+            90,   # chmod
+            91,   # fchmod
+            132,  # utime
+            235,  # utimes
+            261,  # futimesat
+            268,  # fchmodat
+            280,  # utimensat
+            452,  # fchmodat2
         ],
     },
     "aarch64": {
@@ -156,12 +211,62 @@ ARCH_CONFIG: dict[str, dict[str, object]] = {
             432,  # fsmount
             433,  # fspick
             442,  # mount_setattr
+            130,  # tkill
+            138,  # rt_sigqueueinfo
+            240,  # rt_tgsigqueueinfo
+            424,  # pidfd_send_signal
+            434,  # pidfd_open
+            438,  # pidfd_getfd
+            140,  # setpriority
+            118,  # sched_setparam
+            119,  # sched_setscheduler
+            122,  # sched_setaffinity
+            274,  # sched_setattr
+            30,   # ioprio_set
+            238,  # migrate_pages
+            239,  # move_pages
+            194,  # shmget
+            196,  # shmat
+            190,  # semget
+            186,  # msgget
+            189,  # msgsnd
+            188,  # msgrcv
+            180,  # mq_open
+            217,  # add_key
+            218,  # request_key
+            219,  # keyctl
+            27,   # inotify_add_watch
+            262,  # fanotify_init
+            54,   # fchownat
+            55,   # fchown
+            5,    # setxattr
+            6,    # lsetxattr
+            7,    # fsetxattr
+            14,   # removexattr
+            15,   # lremovexattr
+            16,   # fremovexattr
+            463,  # setxattrat
+            466,  # removexattrat
+        ],
+        # Allowed only on the process itself.
+        "self_only": [
+            129,  # kill
+            131,  # tgkill
+            261,  # prlimit64
+        ],
+        # Answered with success and not done, see IGNORED in the filter.
+        "ignored": [
+            52,   # fchmod
+            53,   # fchmodat
+            88,   # utimensat
+            452,  # fchmodat2
         ],
     },
 }
 
 DEFAULT_FSIZE_BYTES = 256 * 1024 * 1024
 DEFAULT_OOM_SCORE_ADJ = 500
+MAX_OPEN_FILES = 512
 
 
 def _load_libc() -> ctypes.CDLL:
@@ -214,6 +319,8 @@ def set_oom_score_adj(score: int) -> None:
 
 def set_resource_limits(libc: ctypes.CDLL, fsize_bytes: int) -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # Open files are counted against the disk limit, so keep them few.
+    resource.setrlimit(resource.RLIMIT_NOFILE, (MAX_OPEN_FILES, MAX_OPEN_FILES))
     if fsize_bytes > 0:
         resource.setrlimit(resource.RLIMIT_FSIZE, (fsize_bytes, fsize_bytes))
     _check(
@@ -340,6 +447,8 @@ def build_seccomp_bpf(machine: str) -> bytes:
     nr_socket: int = cfg["socket"]  # type: ignore[assignment]
     nr_socketpair: int = cfg["socketpair"]  # type: ignore[assignment]
     denied: list[int] = cfg["denied"]  # type: ignore[assignment]
+    self_only: list[int] = cfg["self_only"]  # type: ignore[assignment]
+    ignored: list[int] = cfg["ignored"]  # type: ignore[assignment]
 
     # Symbolic instruction list: (op, jt_or_label, jf_or_label, k)
     ops: list[tuple[int, int | str, int | str, int]] = []
@@ -366,6 +475,14 @@ def build_seccomp_bpf(machine: str) -> bytes:
     for nr in denied:
         emit(BPF_JMP | BPF_JEQ | BPF_K, "deny", 0, nr)
 
+    # All sessions and the server share one uid, and Landlock does not cover modes
+    # and times: without this, code could lock or age the files of other sessions.
+    # An error would break shutil.copy, so the calls are ignored instead.
+    for nr in ignored:
+        emit(BPF_JMP | BPF_JEQ | BPF_K, "ignore", 0, nr)
+    for nr in self_only:
+        emit(BPF_JMP | BPF_JEQ | BPF_K, "check_self", 0, nr)
+
     # 4. Restrict socket() and socketpair() to AF_UNIX only.
     emit(BPF_JMP | BPF_JEQ | BPF_K, "check_af_unix", 0, nr_socket)
     emit(BPF_JMP | BPF_JEQ | BPF_K, "check_af_unix", 0, nr_socketpair)
@@ -379,6 +496,15 @@ def build_seccomp_bpf(machine: str) -> bytes:
     emit(BPF_JMP | BPF_JEQ | BPF_K, 0, "deny", AF_UNIX)
     emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 20)  # args[0] high 32 bits
     emit(BPF_JMP | BPF_JEQ | BPF_K, "allow", "deny", 0)
+
+    # exec keeps the pid, so it is known here. 0 also means the caller.
+    label("check_self")
+    emit(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16)
+    emit(BPF_JMP | BPF_JEQ | BPF_K, "allow", 0, 0)
+    emit(BPF_JMP | BPF_JEQ | BPF_K, "allow", "deny", os.getpid())
+
+    label("ignore")
+    emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO)
 
     label("allow")
     emit(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW)
