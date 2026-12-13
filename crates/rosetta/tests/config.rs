@@ -1271,6 +1271,7 @@ fn shipped_example_loads() {
             ("LLM_DEFAULT_MODEL", "example-model"),
             ("CLI_PLUGIN_TOKEN", "cli-token-0123456789"),
             ("APPROVAL_PLUGIN_TOKEN", "approval-token-0123456789"),
+            ("CONTEXT_PLUGIN_TOKEN", "context-token-0123456789"),
         ],
     )
     .unwrap();
@@ -1294,12 +1295,16 @@ fn shipped_example_loads() {
     let agent = &settings.agents["assistant"];
     assert_eq!(agent.tools[&tool("demo.lookup")].replay, Replay::Safe);
     assert_eq!(agent.tools[&tool("demo.deploy")].replay, Replay::Unsafe);
-    assert_eq!(agent.hooks.len(), 1);
-    assert_eq!(agent.hooks[0].plugin, "approval");
-    assert_eq!(agent.hooks[0].point, HookPoint::ToolBefore);
-    assert_eq!(agent.hooks[0].mode, HookMode::Gate);
+    assert_eq!(agent.tools[&tool("skills.view")].replay, Replay::Safe);
+    assert_eq!(agent.hooks.len(), 2);
+    assert_eq!(agent.hooks[0].plugin, "context");
+    assert_eq!(agent.hooks[0].point, HookPoint::RunBefore);
+    assert_eq!(agent.hooks[0].mode, HookMode::Mutate);
+    assert_eq!(agent.hooks[1].plugin, "approval");
+    assert_eq!(agent.hooks[1].point, HookPoint::ToolBefore);
+    assert_eq!(agent.hooks[1].mode, HookMode::Gate);
     assert_eq!(
-        agent.hooks[0].match_tools.as_ref().unwrap(),
+        agent.hooks[1].match_tools.as_ref().unwrap(),
         &BTreeSet::from([tool("demo.deploy")])
     );
     assert!(!agent.prompt.is_empty());
