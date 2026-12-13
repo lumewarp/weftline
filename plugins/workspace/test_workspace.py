@@ -71,7 +71,8 @@ from sandbox import (
     _sdk_calls,
     vm_name,
 )
-from server import MAX_REPLY_BYTES, _format_output_limit, create_app
+from server import _format_output_limit, create_app
+from web import MAX_REPLY_BYTES
 
 
 def _find_vm_pids(name: str) -> list[int]:

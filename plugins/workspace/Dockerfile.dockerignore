@@ -1,0 +1,7 @@
+*
+!workspace_common/files.py
+!workspace_common/web.py
+!workspace/.guest-image.tar
+!workspace/sandbox.py
+!workspace/server.py
+!workspace/test_workspace.py

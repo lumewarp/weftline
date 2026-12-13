@@ -1,4 +1,4 @@
-"""Staging area for files moving into and out of workspace microVMs."""
+"""Staging area for files moving into and out of workspace sandboxes."""
 
 from __future__ import annotations
 
@@ -160,7 +160,7 @@ class FileStoreConfig:
     reap_interval_seconds: float = 60.0
 
     @classmethod
-    def from_env(cls, msb_home: str) -> FileStoreConfig:
+    def from_env(cls, root_dir: str | Path) -> FileStoreConfig:
         max_b = _parse_int("WORKSPACE_FILES_MAX_BYTES", 100 * 1024 * 1024, minimum=1)
         total_b = _parse_int(
             "WORKSPACE_FILES_TOTAL_BYTES", 5 * 1024 * 1024 * 1024, minimum=1
@@ -175,7 +175,7 @@ class FileStoreConfig:
         default_reap = max(0.05, min(60.0, expire_s / 4.0))
         reap_s = _parse_float("WORKSPACE_FILES_REAP_INTERVAL_SECONDS", default_reap)
         return cls(
-            root_dir=Path(msb_home) / "files",
+            root_dir=Path(root_dir) / "files",
             max_bytes=max_b,
             total_bytes=total_b,
             expire_seconds=expire_s,
@@ -365,7 +365,7 @@ class FileWriter:
 
 
 class FileStore:
-    """Manages immutable staged files on disk under $MSB_HOME/files."""
+    """Manages immutable staged files on disk under <root_dir>/files."""
 
     def __init__(self, config: FileStoreConfig) -> None:
         self.config = config

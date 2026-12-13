@@ -2,6 +2,7 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGINS_DIR="$(cd "$DIR/.." && pwd)"
 IMAGE_NAME="${1:-rosetta-workspace}"
 TAR_PATH="$DIR/.guest-image.tar"
 
@@ -26,8 +27,9 @@ chmod 644 "$TAR_PATH"
 
 echo "Building server image $IMAGE_NAME (guest=$GUEST_IMAGE)..." >&2
 docker build \
+    -f "$DIR/Dockerfile" \
     --build-arg "GUEST_IMAGE=$GUEST_IMAGE" \
     -t "$IMAGE_NAME" \
-    "$DIR"
+    "$PLUGINS_DIR"
 
 echo "Built $IMAGE_NAME with guest image $GUEST_IMAGE" >&2
