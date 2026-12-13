@@ -625,7 +625,7 @@ plugins.cli.token: must be at least 16 characters
 | 鍵 | 預設 | 說明 |
 |---|---|---|
 | `model` | 必填 | 必須是 `models` 裡的名字 |
-| `prompt` | 必填 | prompt 檔路徑；相對於設定檔目錄 |
+| `prompt` | 必填 | prompt 檔路徑；相對於設定檔目錄。模型看到的工具名稱是 `server__tool`（例如 `workspace__run`），prompt 裡要用這個寫法 |
 | `max_turns` | `20` | 一個 run 最多呼叫幾次 LLM |
 | `history_runs` | `20` | 送給模型的歷史 run 數；`0` 表示不帶歷史 |
 | `max_tool_result_bytes` | `65536` | 單一工具結果給模型的長度上限（64 KiB） |
