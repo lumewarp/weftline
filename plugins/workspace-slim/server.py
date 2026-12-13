@@ -191,7 +191,7 @@ def build_tool_description(
         "5 seconds to start); only files written under /work persist across calls. The "
         "value of the last expression is returned automatically, like in a notebook. To "
         "run a script file from /work with arguments, set sys.argv = ['script.py', ...] "
-        "and call runpy.run_path('/work/script.py', run_name='__main__'). "
+        "and call _ = runpy.run_path('/work/script.py', run_name='__main__'). "
         f"{extra}"
         f"Default timeout is {config.default_timeout_seconds}s; maximum timeout is "
         f"{config.max_timeout_seconds}s."
