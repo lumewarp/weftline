@@ -20,6 +20,7 @@ import re
 import signal
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,9 @@ MAX_FILE_BYTES = 12 * 1024
 MAX_TOTAL_BYTES = 30 * 1024
 CUT_NOTICE = "[cut: file is longer than 12 KiB]"
 
+AGENT_RE = re.compile(r"[A-Za-z0-9_-]+")
+# Core wraps the text of users in this tag.
+BACKGROUND_TAG_RE = re.compile(r"<(\s*/?\s*background[^>]*)>", re.IGNORECASE)
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,127}")
 KEY_RE = re.compile(r"([a-z0-9][a-z0-9_-]*)\.([A-Za-z0-9_][A-Za-z0-9_-]*)")
 
@@ -48,11 +52,15 @@ def parse_user_keys(raw: str) -> list[tuple[str, str]]:
         match = KEY_RE.fullmatch(key)
         if not match:
             raise ValueError(f"malformed CONTEXT_USER_KEYS entry: {key!r}")
-        keys.append((key, match.group(1)))
+        plugin = match.group(1)
+        if any(plugin == other for _, other in keys):
+            # They would share one folder: the value of one could name a user of the other.
+            raise ValueError(f"CONTEXT_USER_KEYS has two keys of plugin {plugin!r}")
+        keys.append((key, plugin))
     return keys
 
 
-def validate_id(value: object, label: str) -> str | None:
+def valid_user_id(value: object, label: str) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         log(f"ignoring invalid {label}: {value!r}")
         return None
@@ -74,7 +82,7 @@ def _decode_and_cut(raw: bytes, path: Path) -> str | None:
     notice_bytes = len(b"\n" + CUT_NOTICE.encode("utf-8"))
     budget = MAX_FILE_BYTES - notice_bytes
     nl = raw.rfind(b"\n", 0, budget + 1)
-    if nl != -1:
+    if nl > budget * 3 // 4:  # an earlier one would drop too much
         chunk = raw[:nl]
     else:
         # Back up past UTF-8 continuation bytes so we never split a character.
@@ -91,51 +99,47 @@ def _decode_and_cut(raw: bytes, path: Path) -> str | None:
     return f"{prefix}\n{CUT_NOTICE}" if prefix else CUT_NOTICE
 
 
-def read_context_file(expected_dir: Path, filename: str) -> tuple[bool, str | None]:
+def _open_soul(base_dir: Path, path: Path) -> int:
+    """Symlinks are fine here (mounted ConfigMaps use them), but not out of the folder."""
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(base_dir):
+        raise OSError("it leads out of CONTEXT_DIR")
+    return os.open(resolved, os.O_RDONLY | os.O_NONBLOCK)
+
+
+def _open_user(base_dir: Path, path: Path) -> int:
+    """A user may control this folder one day: follow no link below CONTEXT_DIR."""
+    directory = os.open(base_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.relative_to(base_dir).parts[:-1]:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        fd = os.open(path.name, flags, dir_fd=directory)
+    finally:
+        os.close(directory)
+    if os.fstat(fd).st_nlink > 1:
+        os.close(fd)
+        raise OSError("it has more than one hard link")
+    return fd
+
+
+def read_context_file(
+    base_dir: Path, path: Path, opener: Callable[[Path, Path], int]
+) -> tuple[bool, str | None]:
     """Return (exists, text). Missing files return (False, None) without logging."""
-    path = expected_dir / filename
-    try:
-        os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
+    if not os.path.lexists(path):
         return False, None
-    except OSError as exc:
-        log(f"cannot stat {path}: {exc}")
-        return True, None
-
     try:
-        resolved_dir = expected_dir.resolve(strict=True)
-        resolved_file = path.resolve(strict=True)
-    except OSError as exc:
-        log(f"cannot resolve {path}: {exc}")
-        return True, None
-
-    if resolved_dir != expected_dir or not resolved_file.is_relative_to(expected_dir):
-        log(f"refusing path outside expected directory: {path}")
-        return True, None
-
-    flags = (
-        os.O_RDONLY
-        | os.O_NONBLOCK
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-    )
-    try:
-        fd = os.open(resolved_file, flags)
-    except OSError as exc:
-        log(f"cannot open {path}: {exc}")
-        return True, None
-
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            st = os.fstat(handle.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                log(f"refusing non-regular file: {path}")
-                return True, None
+        with os.fdopen(opener(base_dir, path), "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError("it is not a regular file")
             raw = handle.read(MAX_FILE_BYTES + 1)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:  # RuntimeError: symlink loop, Python < 3.13
         log(f"cannot read {path}: {exc}")
         return True, None
-
     text = _decode_and_cut(raw, path)
     if text is None or not text.strip():
         return True, None
@@ -149,28 +153,30 @@ def build_reply(
     background: list[dict[str, str]] = []
     total_bytes = 0
 
-    agent = validate_id(params.get("agent"), "agent")
-    if agent is not None:
-        exists, soul = read_context_file(base_dir / "agents" / agent, "SOUL.md")
-        if not exists:
-            _, soul = read_context_file(base_dir, "SOUL.md")
-        if soul is not None:
-            instructions.append({"name": "soul", "text": soul})
-            total_bytes += len(b"soul") + len(soul.encode("utf-8"))
+    exists, soul = False, None
+    agent = params.get("agent")
+    if isinstance(agent, str) and AGENT_RE.fullmatch(agent):
+        own = base_dir / "agents" / agent / "SOUL.md"
+        exists, soul = read_context_file(base_dir, own, _open_soul)
+    if not exists:
+        _, soul = read_context_file(base_dir, base_dir / "SOUL.md", _open_soul)
+    if soul is not None:
+        instructions.append({"name": "soul", "text": soul})
+        total_bytes += len(b"soul") + len(soul.encode("utf-8"))
 
     context = params.get("context")
     if isinstance(context, dict):
         for key, plugin in user_keys:
             if key not in context:
                 continue
-            uid = validate_id(context[key], key)
+            uid = valid_user_id(context[key], key)
             if uid is None:
                 continue
-            _, user_text = read_context_file(
-                base_dir / "users" / plugin / uid, "USER.md"
-            )
+            path = base_dir / "users" / plugin / uid / "USER.md"
+            _, user_text = read_context_file(base_dir, path, _open_user)
             if user_text is None:
                 continue
+            user_text = BACKGROUND_TAG_RE.sub(r"[\1]", user_text).replace("\0", "")
             part_bytes = len(b"user") + len(user_text.encode("utf-8"))
             if total_bytes + part_bytes > MAX_TOTAL_BYTES:
                 log(f"omitting user context for {key}: total answer exceeds 30 KiB")

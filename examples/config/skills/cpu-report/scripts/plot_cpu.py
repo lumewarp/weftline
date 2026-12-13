@@ -4,114 +4,129 @@ Usage:
     python3 plot_cpu.py <input.csv> <output.png>
 """
 
-from __future__ import annotations
-
 import sys
-from pathlib import Path
 
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import pandas as pd
 
 TIME_NAMES = {"timestamp", "time", "datetime", "date", "ts"}
+HOST_NAMES = {"host", "hostname", "instance", "node", "server", "pod"}
+ID_NAMES = {"cpu_core", "core", "cpu_id", "core_id"}
 CPU_HINTS = ("cpu", "util", "usage", "load")
 
 
-def pick_time_column(df: pd.DataFrame) -> str | None:
-    for col in df.columns:
-        if col.strip().lower() in TIME_NAMES:
-            return col
-    return None
+def find(df, names):
+    return next((c for c in df.columns if c.strip().lower() in names), None)
 
 
-def pick_cpu_columns(df: pd.DataFrame, time_col: str | None) -> list[str]:
-    numeric = [
-        c for c in df.columns if c != time_col and pd.api.types.is_numeric_dtype(df[c])
-    ]
-    preferred = [c for c in numeric if any(h in c.lower() for h in CPU_HINTS)]
-    return preferred or numeric
+def to_number(column):
+    """Numbers, also from text such as "45%"."""
+    if column.dtype.kind in "if":
+        return column
+    return pd.to_numeric(
+        column.astype(str).str.strip().str.rstrip("%"), errors="coerce"
+    )
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) != 3:
-        print(f"Usage: {argv[0]} <input.csv> <output.png>", file=sys.stderr)
-        return 1
+def to_time(column):
+    """Dates, or seconds / milli / micro / nanoseconds since 1970."""
+    number = to_number(column)
+    if number.notna().all() and number.abs().max() > 1e8:
+        size = number.abs().max()
+        unit = (
+            "s"
+            if size < 1e11
+            else "ms"
+            if size < 1e14
+            else "us"
+            if size < 1e17
+            else "ns"
+        )
+        return pd.to_datetime(number, unit=unit)
+    return pd.to_datetime(column, errors="coerce")
 
-    input_path = Path(argv[1])
-    output_path = Path(argv[2])
-    df = pd.read_csv(input_path)
-    if df.empty:
-        print("CSV file has no rows.", file=sys.stderr)
-        return 1
 
-    time_col = pick_time_column(df)
-    if time_col is not None:
-        parsed = pd.to_datetime(df[time_col], errors="coerce")
-        if parsed.notna().any():
-            df = df.assign(_time=parsed).dropna(subset=["_time"]).sort_values("_time")
-            x = df["_time"]
-            is_time = True
-        else:
-            x = df.index
-            is_time = False
-    else:
-        x = df.index
-        is_time = False
+def main(source, target):
+    df = pd.read_csv(source)
+    time_col, host_col, id_col = (
+        find(df, TIME_NAMES),
+        find(df, HOST_NAMES),
+        find(df, ID_NAMES),
+    )
 
-    cpu_cols = pick_cpu_columns(df, time_col)
-    if not cpu_cols:
-        print("No numeric CPU columns found.", file=sys.stderr)
-        return 1
+    df["_x"] = range(len(df))
+    is_time = False
+    if time_col:
+        times = to_time(df[time_col])
+        if times.notna().any():
+            df["_x"], is_time = times, True
+            df = df.dropna(subset=["_x"]).sort_values("_x")
+
+    skip = {time_col, host_col, id_col, "_x"}
+    values = {c: to_number(df[c]) for c in df.columns if c not in skip}
+    values = {c: v for c, v in values.items() if v.notna().any()}
+    values = {
+        c: v for c, v in values.items() if any(h in c.lower() for h in CPU_HINTS)
+    } or values
+    if not values:
+        sys.exit("No column with numbers found.")
+
+    # One line for each value column and, when there are such columns, host and core.
+    groups = [c for c in (host_col, id_col) if c]
+    parts = df.groupby(groups, sort=True) if groups else [((), df)]
+    lines = []
+    for key, rows in parts:
+        for column, series in values.items():
+            series = series.loc[rows.index].dropna()
+            if series.empty:
+                continue
+            label = " ".join(
+                [*map(str, key if isinstance(key, tuple) else (key,)), column]
+            )
+            lines.append((label, rows.loc[series.index, "_x"], series))
 
     fig, ax = plt.subplots(figsize=(10, 4.5), dpi=150)
-    for col in cpu_cols:
-        series = df[col].dropna()
-        ax.plot(x.loc[series.index], series, linewidth=1.6, label=col)
-        peak_idx = series.idxmax()
-        peak_val = series.loc[peak_idx]
-        peak_x = x.loc[peak_idx]
+    for label, x, series in lines:
+        ax.plot(
+            x, series, linewidth=1.6, label=label, marker="." if len(series) < 3 else ""
+        )
+        peak = series.idxmax()
         print(
-            f"{col}: rows={len(series)} mean={series.mean():.2f} "
+            f"{label}: rows={len(series)} mean={series.mean():.2f} "
             f"median={series.median():.2f} p95={series.quantile(0.95):.2f} "
-            f"min={series.min():.2f} max={peak_val:.2f} peak_at={peak_x}"
+            f"min={series.min():.2f} max={series.max():.2f} peak_at={x.loc[peak]}"
         )
+        if not is_time or x.duplicated().any():
+            print(f"{label}: note: no time column, or times that repeat")
+        if len(lines) == 1:
+            ax.scatter([x.loc[peak]], [series.loc[peak]], color="crimson", zorder=5)
+            ax.annotate(
+                f"Peak: {series.loc[peak]:.1f}",
+                xy=(x.loc[peak], series.loc[peak]),
+                xytext=(8, 4),
+                textcoords="offset points",
+                fontsize=9,
+                color="crimson",
+            )
+    if len(lines) > 1:
+        ax.legend(loc="best", fontsize=8)
 
-    if len(cpu_cols) == 1:
-        col = cpu_cols[0]
-        series = df[col].dropna()
-        peak_idx = series.idxmax()
-        ax.scatter([x.loc[peak_idx]], [series.loc[peak_idx]], color="crimson", zorder=5)
-        ax.annotate(
-            f"Peak: {series.loc[peak_idx]:.1f}",
-            xy=(x.loc[peak_idx], series.loc[peak_idx]),
-            xytext=(8, 4),
-            textcoords="offset points",
-            fontsize=9,
-            color="crimson",
-        )
-        ax.margins(y=0.12)
-    else:
-        ax.legend(loc="best", frameon=True)
-
+    ax.margins(y=0.12)
     ax.set_title("CPU Utilization")
-    ax.set_xlabel(time_col or "Sample")
-    ax.set_ylabel("CPU (%)")
+    ax.set_xlabel(time_col if is_time else "Row")
+    highest = max(series.max() for _, _, series in lines)
+    ax.set_ylabel("CPU (fraction)" if highest <= 1 else "CPU (%)")
     ax.grid(True, linestyle="--", alpha=0.4)
     if is_time:
-        ax.xaxis.set_major_formatter(
-            mdates.AutoDateFormatter(ax.xaxis.get_major_locator())
-        )
         fig.autofmt_xdate()
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
-    fig.savefig(output_path)
-    plt.close(fig)
-    return 0
+    fig.savefig(target)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    main(sys.argv[1], sys.argv[2])

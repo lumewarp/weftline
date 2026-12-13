@@ -33,6 +33,8 @@ from mcp.types import Tool as MCPTool
 MAX_FILE_BYTES = 60 * 1024
 MAX_CATALOG_CHARS = 15_999
 MAX_LISTED_FILES = 100
+# Core cuts a tool result at 64 KiB by default. Leaves room for the last two lines.
+MAX_REPLY_BYTES = 63 * 1024
 POLL_SECONDS = 2.0
 NOTIFY_TIMEOUT_SECONDS = 2.0
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -42,12 +44,25 @@ READ_ONLY = ToolAnnotations(
 )
 
 
+def _log(message: str) -> None:
+    print(f"skills: {message}", file=sys.stderr, flush=True)
+
+
 class FileSafetyError(Exception):
     pass
 
 
 class SkillInvalidError(Exception):
     pass
+
+
+def _is_utf8(text: str) -> bool:
+    """False for lone surrogates, which cannot be sent: they would break the reply."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _text_result(text: str, *, is_error: bool = False) -> CallToolResult:
@@ -67,6 +82,9 @@ def read_safe_text(root_real: Path, rel_path: str) -> str:
     if ".." in PurePosixPath(rel_path).parts or ".." in rel_path.split("\\"):
         raise FileSafetyError("parent directory traversal ('..') is not allowed")
 
+    if any(part.startswith(".") for part in PurePosixPath(rel_path).parts):
+        raise FileSafetyError("hidden files are not part of a skill")
+
     candidate = root_real / rel_path
     # Check non-strict first so broken symlinks pointing outside are refused, not 404.
     if not candidate.resolve(strict=False).is_relative_to(root_real):
@@ -76,8 +94,9 @@ def read_safe_text(root_real: Path, rel_path: str) -> str:
         target = candidate.resolve(strict=True)
     except FileNotFoundError:
         raise FileNotFoundError(rel_path) from None
-    except OSError as exc:
-        raise FileSafetyError(f"cannot access path: {exc.strerror or exc}") from exc
+    except (OSError, RuntimeError) as exc:  # RuntimeError: symlink loop, Python < 3.13
+        reason = getattr(exc, "strerror", None) or "symlink loop"
+        raise FileSafetyError(f"cannot access path: {reason}") from exc
 
     if not target.is_relative_to(root_real):
         raise FileSafetyError("path escapes skill directory")
@@ -132,7 +151,7 @@ def parse_frontmatter(text: str, folder_name: str) -> tuple[str, str]:
 
     try:
         data = yaml.safe_load("\n".join(lines[1:end_idx]))
-    except (yaml.YAMLError, ValueError, RecursionError):
+    except Exception:  # noqa: BLE001 - a bad tag can raise nearly anything
         raise SkillInvalidError("invalid YAML frontmatter") from None
     if not isinstance(data, dict):
         raise SkillInvalidError("YAML frontmatter must be a mapping")
@@ -148,6 +167,8 @@ def parse_frontmatter(text: str, folder_name: str) -> tuple[str, str]:
     desc = data.get("description")
     if not isinstance(desc, str) or not desc.strip():
         raise SkillInvalidError("missing or empty description")
+    if not _is_utf8(desc):
+        raise SkillInvalidError("description has characters that are not valid Unicode")
     if len(desc) > 1024:
         raise SkillInvalidError("description exceeds 1024 characters")
     return name, desc
@@ -157,10 +178,12 @@ def list_skill_files(skill_real: Path) -> list[str]:
     """Return sorted relative POSIX paths of regular non-hidden files other than SKILL.md."""
     files: list[str] = []
     for dirpath, dirnames, filenames in os.walk(skill_real, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and _is_utf8(d)
+        )
         base = Path(dirpath)
         for fname in sorted(filenames):
-            if fname.startswith("."):
+            if fname.startswith(".") or not _is_utf8(fname):
                 continue
             full = base / fname
             rel = full.relative_to(skill_real).as_posix()
@@ -172,7 +195,7 @@ def list_skill_files(skill_real: Path) -> list[str]:
                     os.stat(resolved).st_mode
                 ):
                     files.append(rel)
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
     return sorted(files)
 
@@ -188,26 +211,12 @@ def scan_skills(
     for entry in sorted(skills_dir.iterdir(), key=lambda p: p.name):
         if entry.name.startswith("."):
             continue
-        if entry.is_symlink():
-            target = entry.resolve(strict=False)
-            if not target.is_relative_to(root_real):
-                errors[entry.name] = "symlink points outside SKILLS_DIR"
-                continue
-            if not target.is_dir():
-                continue
-        elif not entry.is_dir():
-            continue
-
         try:
-            skill_real = entry.resolve(strict=True)
-        except OSError as exc:
-            errors[entry.name] = f"cannot access folder: {exc.strerror or exc}"
-            continue
-        if not skill_real.is_relative_to(root_real) or skill_real == root_real:
-            errors[entry.name] = "symlink points outside SKILLS_DIR"
-            continue
-
-        try:
+            skill_real = entry.resolve()
+            if not skill_real.is_relative_to(root_real) or skill_real == root_real:
+                raise SkillInvalidError("symlink points outside SKILLS_DIR")
+            if not skill_real.is_dir():
+                continue
             text = read_safe_text(skill_real, "SKILL.md")
             name, desc = parse_frontmatter(text, entry.name)
             catalog[name] = desc
@@ -215,15 +224,13 @@ def scan_skills(
             errors[entry.name] = "missing SKILL.md"
         except (FileSafetyError, SkillInvalidError) as exc:
             errors[entry.name] = str(exc)
+        except Exception as exc:  # noqa: BLE001 - one bad folder must not hide the others
+            errors[entry.name] = f"cannot read it: {type(exc).__name__}"
 
     if logged_errors is not None:
         for folder, reason in errors.items():
             if logged_errors.get(folder) != reason:
-                print(
-                    f"skills: skipping {folder!r}: {reason}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                _log(f"skipping {folder!r}: {reason}")
                 logged_errors[folder] = reason
         for folder in list(logged_errors):
             if folder not in errors:
@@ -268,6 +275,7 @@ def build_catalog_description(catalog: dict[str, str]) -> str:
     result = render(best)
     if len(result) <= MAX_CATALOG_CHARS:
         return result
+    _log(f"{len(items)} skills are too many: the tool description gets long")
     return prefix + "\n".join(f"- {n}" for n, _ in items)
 
 
@@ -288,12 +296,7 @@ def view_skill_sync(
             f"{detail or f'Unknown skill {name!r}.'} {hint}", is_error=True
         )
 
-    if (
-        not name
-        or any(c in name for c in ("/", "\\", "\x00"))
-        or name in (".", "..")
-        or name.startswith(".")
-    ):
+    if len(name) > 64 or not SKILL_NAME_RE.fullmatch(name):
         return unknown_skill()
 
     entry = skills_dir / name
@@ -320,9 +323,16 @@ def view_skill_sync(
         if not extras:
             return _text_result(skill_md)
         lines = [skill_md.rstrip("\n"), "", "---", "Additional files in this skill:"]
-        lines.extend(f"- {rel}" for rel in extras[:MAX_LISTED_FILES])
-        if len(extras) > MAX_LISTED_FILES:
-            lines.append(f"... and {len(extras) - MAX_LISTED_FILES} more files")
+        room = MAX_REPLY_BYTES - len("\n".join(lines).encode())
+        listed = 0
+        for rel in extras[:MAX_LISTED_FILES]:
+            room -= len(rel.encode()) + 3
+            if room < 0:
+                break
+            lines.append(f"- {rel}")
+            listed += 1
+        if listed < len(extras):
+            lines.append(f"... and {len(extras) - listed} more files")
         lines.append(f'Read one with this tool: name="{name}", path="<path>".')
         return _text_result("\n".join(lines))
 
@@ -380,7 +390,14 @@ class SkillsMCP(FastMCP):
 
         @self.tool(name="view", description=self._description, annotations=READ_ONLY)
         async def view(name: str, path: str | None = None) -> CallToolResult:
-            return await asyncio.to_thread(view_skill_sync, self.skills_dir, name, path)
+            try:
+                return await asyncio.to_thread(
+                    view_skill_sync, self.skills_dir, name, path
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                # The message of an OSError holds paths of this machine.
+                _log(f"cannot read skill {name!r}: {exc}")
+                return _text_result("The skill cannot be read.", is_error=True)
 
     async def list_tools(self) -> list[MCPTool]:
         with contextlib.suppress(ValueError, LookupError):
@@ -410,15 +427,19 @@ class SkillsMCP(FastMCP):
             watcher.cancel()
 
     async def _watch_loop(self) -> None:
+        failed = False
         while True:
             await asyncio.sleep(POLL_SECONDS)
             try:
                 new_catalog = await asyncio.to_thread(
                     scan_skills, self.skills_dir, self._logged_errors
                 )
-            except OSError as exc:
-                print(f"skills: scan error: {exc}", file=sys.stderr, flush=True)
+            except Exception as exc:  # noqa: BLE001 - the loop must go on
+                if not failed:
+                    _log(f"cannot read the skills folder: {exc}")
+                failed = True
                 continue
+            failed = False
             if new_catalog != self._catalog:
                 self._catalog = new_catalog
                 self._description = build_catalog_description(new_catalog)

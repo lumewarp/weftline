@@ -8,3 +8,4 @@ __pycache__/
 .venv/
 .rosetta-approval.json
 examples/config/context/users/
+/container-config/

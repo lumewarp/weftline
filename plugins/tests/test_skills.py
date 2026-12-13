@@ -494,6 +494,8 @@ class SkillsServerTests(unittest.TestCase):
                 "Safety test skill.",
                 files={
                     "sub/ok.txt": "ok\n",
+                    ".env": "TOP SECRET",
+                    ".git/config": "TOP SECRET",
                     "exact60k.txt": "a" * (60 * 1024),
                     "over60k.txt": "b" * (60 * 1024 + 1),
                     "binary.bin": b"\x89PNG\r\n\x1a\n\xff\xfe\x00\x01",
@@ -502,6 +504,7 @@ class SkillsServerTests(unittest.TestCase):
             )
             os.symlink(secret, skill_dir / "escape.txt")
             os.symlink(outside / "missing.txt", skill_dir / "broken_escape.txt")
+            os.symlink("loop", skill_dir / "loop")
             os.mkfifo(skill_dir / "pipe.fifo")
             os.symlink(outside, root / "escaped-skill")
 
@@ -522,6 +525,9 @@ class SkillsServerTests(unittest.TestCase):
                     "escape.txt",
                     "broken_escape.txt",
                     "sub",
+                    ".env",
+                    "./.git/config",
+                    "loop",
                 ]
                 for bad_path in refused_paths:
                     res = await session.call_tool(
@@ -529,6 +535,9 @@ class SkillsServerTests(unittest.TestCase):
                     )
                     self.assertTrue(res.isError, f"expected error for {bad_path!r}")
                     self.assertNotIn("TOP SECRET", result_text(res))
+
+                long_name = await session.call_tool("view", {"name": "a" * 300})
+                self.assertIn("Known skills", result_text(long_name))
 
                 # Symlinked skill folder outside SKILLS_DIR
                 esc_skill = await session.call_tool(
@@ -619,6 +628,53 @@ class SkillsServerTests(unittest.TestCase):
                     self.assertIn("no skills", result_text(res).lower())
 
     @async_test(60)
+    async def test_bad_skills_do_not_hide_the_others(self) -> None:
+        bad = {
+            "bad-bool": "x: !!bool foo",
+            "bad-int": "x: !!int ''",
+            "bad-time": "x: !!timestamp foo",
+            "bad-char": 'x: 1\ndescription: "a \\uD800 b"',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_skill(root, "bad-first", "Bad.", extra_yaml="x: !!bool foo")
+            os.symlink("loop", root / "loop")
+            # A full reply stays below the 64 KiB at which core cuts.
+            names = {f"{i:03d}-{'n' * 60}.txt": "x" for i in range(100)}
+            names["last.txt"] = "x"
+            good = write_skill(root, "good", "Good.", body="b" * 60_000, files=names)
+            (good / os.fsdecode(b"caf\xe9.txt")).write_text("x")
+
+            changed: asyncio.Queue[None] = asyncio.Queue()
+
+            async def on_message(message: Any) -> None:
+                if isinstance(message, types.ServerNotification):
+                    changed.put_nowait(None)
+
+            async with (
+                start_server(root) as server,
+                streamable_http_client(server.url) as (read, write, _),
+                ClientSession(read, write, message_handler=on_message) as session,
+            ):
+                await session.initialize()
+                await session.list_tools()
+                text = result_text(await session.call_tool("view", {"name": "good"}))
+                self.assertLess(len(text.encode()), 64 * 1024)
+                self.assertRegex(text, r"\.\.\. and \d+ more files\nRead one with")
+
+                for name, line in bad.items():
+                    write_skill(root, name, "Bad.", extra_yaml=line)
+                write_skill(root, "later", "Later.")
+                await asyncio.wait_for(changed.get(), 10)
+                listed = (await session.list_tools()).tools[0].description or ""
+                self.assertIn("- good: Good.\n- later: Later.", listed)
+                self.assertNotIn("bad-", listed)
+                unknown = await session.call_tool("view", {"name": "nope"})
+                self.assertIn("Known skills: good, later", result_text(unknown))
+                for name in ("bad-first", *bad):
+                    self.assertIn(f"skipping '{name}'", server.stderr)
+
+    @async_test(45)
     async def test_live_updates_and_disconnected_client_resilience(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

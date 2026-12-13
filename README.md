@@ -563,9 +563,9 @@ description: Turn a CPU utilization CSV file into a time-series chart (PNG) and 
 - 只有 `SKILLS_DIR` 下第一層的資料夾會被當成 skill；以 `.` 開頭的項目與一般檔案會被忽略。
 - `name` 只能用 `a-z`、`0-9` 和 `-`（1–64 字元，不可開頭、結尾或連續 `--`），而且必須與資料夾同名；`description` 必須是非空字串，最多 1024 字元。其他 YAML 欄位允許但會忽略。
 - 缺少 `SKILL.md`、YAML 格式錯誤、名稱或簡介不合規、超過 60 KiB、非 UTF-8 或 symlink 指到目錄外的 skill 都會被跳過，不影響其他 skill；原因會印在 `skills.py` 的 stderr（同一原因只記一次）。
-- Server 每 2 秒掃描一次資料夾；新增、修改或刪除 skill 會送出 MCP `notifications/tools/list_changed`，core 會自動更新工具說明，**不需要重啟 core 或 skills server**。呼叫 `skills.view` 時每次都直接從磁碟讀檔。
+- Server 每 2 秒掃描一次資料夾；新增、修改或刪除 skill 會送出 MCP `notifications/tools/list_changed`，core 會自動更新工具說明，**不需要重啟 core 或 skills server**。呼叫 `skills.view` 時每次都直接從磁碟讀檔。以 `.` 開頭的檔案（例如 `.git`、`.env`）不會列出，也讀不到。
 - `skills.view` 只回傳文字，不會自動把腳本送進 workspace VM；模型需要把腳本內容複製過去執行，所以附帶的腳本請保持精簡。
-- 如果不同 agent 需要看到不同的 skill 清單，各自跑一個 `skills.py`（設不同的 `SKILLS_DIR` 與 `SKILLS_PORT`），在 `rosetta.yaml` 分別掛成不同的 MCP server 即可。
+- 如果不同 agent 需要看到不同的 skill 清單，各自跑一個 `skills.py`（設不同的 `SKILLS_DIR` 與 `SKILLS_PORT`），在 `rosetta.yaml` 的 `tools` 分別掛成不同名稱的 MCP server，再讓每個 agent 的 `tools` 只列自己的那一個。工具名稱會跟著 server 名稱變，例如 `incident_skills.view` 在 prompt 裡要寫成 `incident_skills__view`。
 - **安全提醒**：模型會把 skill 的內容當成可信的指示來照做，因此只放你看過且信任的 skill。
 
 ### 6.2 SOUL 與 USER
@@ -597,7 +597,9 @@ examples/config/context/
 CONTEXT_USER_KEYS=cli.user_id,discord.user_id uv run plugins/context/context.py
 ```
 
-就會對應到 `users/discord/<user_id>/USER.md`。
+就會對應到 `users/discord/<user_id>/USER.md`。每個 plugin 只能列一個欄位，因為資料夾只用 plugin 名稱區分；列兩個會拒絕啟動，避免其中一個欄位的值對到別人的檔案。
+
+`users/` 底下不接受 symlink 和 hard link，這樣以後讓使用者自己寫檔時，也讀不到別人的 `USER.md`。
 
 預設設定下，`run.before` 的 `mutate` hook 若逾時或斷線（`on_failure` 預設 `continue`），run 會在 5 秒後照常進行。如果要**強制要求**一定要載入 `SOUL.md`（context plugin 沒開就擋下 run），在 `rosetta.yaml` 的該條 hook 加上 `on_failure: block`：
 
@@ -613,8 +615,8 @@ CONTEXT_USER_KEYS=cli.user_id,discord.user_id uv run plugins/context/context.py
 ### 6.3 上限與環境變數
 
 - **Skill 檔案上限**：單檔 60 KiB（超過或非 UTF-8 直接回錯誤，不回傳一半的內容，避免腳本被截斷）。
-- **Skill 目錄長度**：`skills.view` 的工具說明維持在 16,000 字元以內；超出時會平均縮短每個簡介，但保留所有 skill 名稱。
-- **SOUL / USER 檔案上限**：單檔 12 KiB（超過會在換行處截斷、註明並記 log）；單次 hook 回覆總計最多 30 KiB（低於 core 的 32 KiB `max_added_bytes` 上限）。
+- **Skill 目錄長度**：`skills.view` 的工具說明維持在 16,000 字元以內；超出時會平均縮短每個簡介，但保留所有 skill 名稱。Skill 多到連名稱都放不下時會超過這個長度，並在 log 提醒。
+- **SOUL / USER 檔案上限**：單檔 12 KiB（超過會截斷、註明並記 log）；單次 hook 回覆總計最多 30 KiB（低於 core 的 32 KiB `max_added_bytes` 上限）。
 
 | 環境變數 | 所屬 | 預設 | 說明 |
 |---|---|---|---|
@@ -622,7 +624,7 @@ CONTEXT_USER_KEYS=cli.user_id,discord.user_id uv run plugins/context/context.py
 | `SKILLS_PORT` | `skills.py` | `8002` | 監聽 port（固定綁 `127.0.0.1`） |
 | `CONTEXT_PLUGIN_TOKEN` | `context.py` | 必填 | 與 `rosetta.yaml` 中 `plugins.context.token` 一致 |
 | `CONTEXT_DIR` | `context.py` | `examples/config/context` | `SOUL.md` 與 `users/` 的根目錄 |
-| `CONTEXT_USER_KEYS` | `context.py` | `cli.user_id` | 逗號分隔的 `<plugin>.<key>` 清單 |
+| `CONTEXT_USER_KEYS` | `context.py` | `cli.user_id` | 逗號分隔的 `<plugin>.<key>` 清單，每個 plugin 最多一個 |
 | `ROSETTA_URL` | `context.py` | `ws://127.0.0.1:8787/plugin/v1` | Core 的 WebSocket 端點 |
 
 ### 6.4 手動測試
