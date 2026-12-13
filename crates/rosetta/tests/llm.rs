@@ -1433,3 +1433,30 @@ async fn connect_error_retries_and_fails() {
         "expected 3 attempts (1 + 2 retries), got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn tool_call_index_minus_one_means_no_index() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"c1\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"k\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1,\"function\":{\"arguments\":\"1}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1,\"id\":\"c2\",\"function\":{\"name\":\"a\",\"arguments\":\"{\\\"k\\\":2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let server = FakeServer::start(vec![Handler::Raw(sse_response(sse))]).await;
+    let client = make_client(make_settings(server.base_url.clone()));
+
+    let reply = client
+        .chat(simple_request(), &|_| {}, &CancellationToken::new())
+        .await
+        .expect("chat ok");
+
+    let calls: Vec<_> = reply
+        .calls
+        .iter()
+        .map(|c| (c.id.as_str(), c.name.as_str(), c.arguments.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [("c1", "a", r#"{"k":1}"#), ("c2", "a", r#"{"k":2}"#)]
+    );
+}

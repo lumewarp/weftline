@@ -1,7 +1,7 @@
 //! OpenAI-compatible wire types, request serialization, and error classification.
 
 use base64::Engine as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::types::{ChatMessage, ChatRequest, JsonObject, ModelToolCall, ToolSpec};
@@ -227,9 +227,15 @@ pub(crate) struct StreamChunk {
     pub error: Option<Value>,
 }
 
+/// Some servers send `-1` when they do not know the index: the same as leaving it out.
+fn index_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    let index = Option::<i64>::deserialize(deserializer)?;
+    Ok(index.and_then(|index| u32::try_from(index).ok()))
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct StreamChoice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "index_or_none")]
     pub index: Option<u32>,
     #[serde(default)]
     pub delta: Option<StreamDelta>,
@@ -251,7 +257,7 @@ pub(crate) struct StreamDelta {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ToolCallDelta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "index_or_none")]
     pub index: Option<u32>,
     #[serde(default)]
     pub id: Option<String>,
