@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 175" width="760" height="175" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <rect x="0.5" y="0.5" width="759" height="174" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <text x="24" y="28" font-size="12.5" font-weight="700" fill="#0f172a">Skills (MCP) &amp; Context (run.before Hook)</text>
+
+  <rect x="24" y="44" width="206" height="48" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="127" y="65" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">examples/config/skills/</text>
+  <text x="127" y="82" text-anchor="middle" font-size="10" fill="#475569">&lt;skill&gt;/SKILL.md + scripts/</text>
+
+  <rect x="24" y="108" width="206" height="48" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="127" y="129" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">examples/config/context/</text>
+  <text x="127" y="146" text-anchor="middle" font-size="10" fill="#475569">SOUL.md · users/&lt;p&gt;/&lt;u&gt;/USER.md</text>
+
+  <rect x="284" y="44" width="184" height="48" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="376" y="65" text-anchor="middle" font-size="11.5" font-weight="700" fill="#14532d">plugins/skills</text>
+  <text x="376" y="82" text-anchor="middle" font-size="10" fill="#15803d">MCP :8002 · 2s hot-reload</text>
+
+  <rect x="284" y="108" width="184" height="48" rx="8" fill="#fdf4ff" stroke="#a21caf" stroke-width="1.5"/>
+  <text x="376" y="129" text-anchor="middle" font-size="11.5" font-weight="700" fill="#701a75">plugins/context</text>
+  <text x="376" y="146" text-anchor="middle" font-size="10" fill="#86198f">run.before mutate hook</text>
+
+  <rect x="574" y="66" width="158" height="68" rx="10" fill="#0f172a"/>
+  <text x="653" y="96" text-anchor="middle" font-size="13" font-weight="700" fill="#ffffff">Weftline Core</text>
+  <text x="653" y="116" text-anchor="middle" font-size="10.5" fill="#cbd5e1">Prompt + Tool Catalog</text>
+
+  <line x1="230" y1="68" x2="282" y2="68" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="230" y1="132" x2="282" y2="132" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+
+  <line x1="468" y1="68" x2="572" y2="90" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <text x="520" y="68" text-anchor="middle" font-size="9.5" fill="#15803d">skills.view</text>
+
+  <line x1="468" y1="132" x2="572" y2="110" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <text x="520" y="138" text-anchor="middle" font-size="9.5" fill="#701a75">instructions + bg</text>
+</svg>

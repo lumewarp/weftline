@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 185" width="760" height="185" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <rect x="0.5" y="0.5" width="759" height="184" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <text x="24" y="28" font-size="12.5" font-weight="700" fill="#0f172a">Workspace File &amp; Execution Flow</text>
+
+  <rect x="24" y="54" width="136" height="84" rx="9" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="92" y="84" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">CLI / Client</text>
+  <text x="92" y="104" text-anchor="middle" font-size="10.5" fill="#475569">/upload · /download</text>
+  <text x="92" y="121" text-anchor="middle" font-size="10.5" fill="#475569">HTTP /files</text>
+
+  <rect x="224" y="54" width="150" height="84" rx="9" fill="#fff7ed" stroke="#ea580c" stroke-width="1.5"/>
+  <text x="299" y="84" text-anchor="middle" font-size="12.5" font-weight="700" fill="#9a3412">Staging Store</text>
+  <text x="299" y="104" text-anchor="middle" font-size="10.5" fill="#c2410c">/files/&lt;id&gt;</text>
+  <text x="299" y="121" text-anchor="middle" font-size="10.5" fill="#c2410c">FILES_TOKEN</text>
+
+  <rect x="438" y="54" width="144" height="84" rx="9" fill="#0f172a"/>
+  <text x="510" y="84" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ffffff">Workspace MCP</text>
+  <text x="510" y="104" text-anchor="middle" font-size="10.5" fill="#cbd5e1">import · run</text>
+  <text x="510" y="121" text-anchor="middle" font-size="10.5" fill="#cbd5e1">view · export</text>
+
+  <rect x="634" y="54" width="102" height="84" rx="9" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
+  <text x="685" y="84" text-anchor="middle" font-size="12.5" font-weight="700" fill="#14532d">Sandbox</text>
+  <text x="685" y="104" text-anchor="middle" font-size="10.5" fill="#15803d">/work</text>
+  <text x="685" y="121" text-anchor="middle" font-size="10.5" fill="#15803d">Offline</text>
+
+  <line x1="160" y1="82" x2="222" y2="82" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="191" y="75" text-anchor="middle" font-size="9.5" fill="#475569">POST</text>
+  <line x1="222" y1="112" x2="160" y2="112" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="191" y="126" text-anchor="middle" font-size="9.5" fill="#475569">GET</text>
+
+  <line x1="374" y1="82" x2="436" y2="82" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="405" y="75" text-anchor="middle" font-size="9.5" fill="#475569">import</text>
+  <line x1="436" y1="112" x2="374" y2="112" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="405" y="126" text-anchor="middle" font-size="9.5" fill="#475569">export</text>
+
+  <line x1="582" y1="96" x2="632" y2="96" stroke="#475569" stroke-width="1.5" marker-end="url(#a)"/>
+
+  <text x="380" y="164" text-anchor="middle" font-size="10.5" fill="#64748b">Weftline Core injects core.session_id into every MCP call so each session only accesses its own /work</text>
+</svg>
