@@ -34,7 +34,7 @@ plugins:
 tools:
   demo:
     url: http://127.0.0.1:8000/mcp
-  # See README sections 5 and 6. WORKSPACE_TOKEN is optional, but when set it
+  # See docs/workspace.md. WORKSPACE_TOKEN is optional, but when set it
   # must match the value given to the workspace server container.
   workspace:
     url: http://127.0.0.1:8001/mcp

@@ -133,7 +133,7 @@ ul { padding-left: 1.2em; margin: 0 0 1rem; max-width: 42em; } li { margin: .25r
 
 <header>
   <h1><span>Rosetta core 只懂四種接點，</span><span>任務都是插上去的</span></h1>
-  <p class="lead">這頁用三個任務帶你走過 plugin 協定。按「下一步」看每則訊息是誰送給誰、為什麼要送。目前只有草稿，core 還沒實作。</p>
+  <p class="lead">這頁用三個任務帶你走過 plugin 協定。按「下一步」看每則訊息是誰送給誰、為什麼要送。完整規格在 <a href="protocol.md" style="color:var(--subscribe)">protocol.md</a>。</p>
 </header>
 
 <div class="choices" id="tabs" role="group" aria-label="選擇任務"></div>
@@ -345,7 +345,7 @@ const CRASH = [
 function crash(i) {
   const c = CRASH[i]; let n = 0;
   $("log").innerHTML = c.before.map(t => `<li data-n="${++n}">${t}</li>`).join("") + `<li class="crash">Core 中斷，然後重啟</li>` + c.after.map(t => `<li class="after" data-n="${++n}">${t}</li>`).join("");
-  $("crashtext").innerHTML = `<h3 style="font-size:1.25rem">${c.h}</h3><p>${c.p}</p><p style="color:var(--mute)">我用 Python 的小型原型實際中斷過 process，這三種處理方式都行得通。Rust core 還沒寫，之後要再驗證一次。</p>`;
+  $("crashtext").innerHTML = `<h3 style="font-size:1.25rem">${c.h}</h3><p>${c.p}</p><p style="color:var(--mute)">自動測試會在每個資料庫交易的前後中斷真正的 core，確認重啟後照這樣接續。</p>`;
 }
 $("crashtabs").onclick = e => { const b = e.target.closest("button"); if (b) { press($("crashtabs"), b); crash(+b.dataset.c); } };
 crash(0);

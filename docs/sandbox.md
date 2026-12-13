@@ -1,27 +1,20 @@
-# 沙盒：microVM 與 workspace-slim
+# 沙盒的設計
 
-> 狀態：兩者都已實作。有 `/dev/kvm` 時用 [plugins/workspace](../plugins/workspace)；沒有時用 [plugins/workspace-slim](../plugins/workspace-slim)。協定見 [protocol.md](protocol.md)。
+這份說明兩種沙盒怎麼做、擋得住什麼、擋不住什麼。怎麼建置、啟動、使用，以及生命週期與上限，見 [workspace.md](workspace.md)。
 
-## 結論
+## 共同原則
 
-有 `/dev/kvm` 時，每個 session 一台 KVM microVM，使用 microsandbox 0.8.4（libkrun）。全部 VM 跑在同一個 sandbox container 裡；core 透過 MCP 呼叫 `workspace.run`、`workspace.import`、`workspace.export` 與 `workspace.view`，不需要認識 microVM。
+- Agent loop、LLM 金鑰、權限、核准和事件紀錄都在 core。沙盒只執行模型給的程式，core 透過 MCP 呼叫它，不需要認識沙盒。
+- 模型寫的程式一律當成不可信。它不能碰到網路、server 的環境變數與檔案，以及別的 session。
+- 每個 session 有自己的 `/work`。`workspace` 一個 session 一台 VM；`workspace-slim` 每次執行一個新的行程。
 
-沒有 `/dev/kvm` 時，用 `workspace-slim`：每次執行一個 Deno 行程，裡面載入 Pyodide，外層由 `jail.py` 套上 Landlock 和 seccomp。它只能跑 Python，不能跑 shell、git 或一般的 Linux 程式；檔案進出、看圖與 session 隔離的用法和 microVM 相同。
-
-- Agent loop、LLM 金鑰、權限、核准和事件紀錄都在 core。沙盒只執行模型給的指令。
-- 一個 session 一台 VM 或一個 `/work`。`/work` 在呼叫之間、VM 閒置關閉後、container 重啟後都還在。
-- 兩者都沒有網路，也讀不到 server 的環境變數、檔案或別的 session 的檔案。
-- microVM 閒置 10 分鐘停止；`workspace-slim` 每次執行都是新的行程。兩者都是 7 天沒有使用就刪除 `/work`。
-- 同時最多 4 台 VM 或 4 個執行；超過時 microVM 關掉最久沒用的閒置 VM，`workspace-slim` 排隊最多等 30 秒。
-- microVM 的指令是 shell，不是只有 Python。VM 才是邊界，把語言限制成 Python 不會更安全。`workspace-slim` 只有 Python，邊界是三層行程沙盒。
-
-## 為什麼是 microVM
+## 為什麼有兩種
 
 要的是完整的 Linux：shell、Python、套件、git。Pyodide（WASM）做不到這些；Landlock 這類行程沙盒則要自己補檔案和網路規則。
 
-microVM 用 KVM 當邊界，可以跑完整的 Linux，也可以用 `Network.none()` 明確斷網。代價是需要 `/dev/kvm`，而且 microsandbox 還是 beta。
+所以主要的做法是 microVM（`workspace`，使用 microsandbox 0.8.4，底層是 libkrun）。它用 KVM 當邊界，可以跑完整的 Linux，也可以用 `Network.none()` 明確斷網。代價是需要 `/dev/kvm`，而且 microsandbox 還是 beta。VM 才是邊界，所以不必把語言限制成 Python。
 
-沒有 KVM 時，`workspace-slim` 用 Deno + Pyodide 補上 Python 與檔案。它和主機共用 kernel，隔離比 microVM 弱；只適合沒有 KVM 的主機。只靠 Landlock 也不夠：實測 pathname Unix socket 還能連到允許範圍外的 listener，所以 `workspace-slim` 另外用 seccomp 擋 `connect` 與 `bind`。
+沒有 KVM 的主機用 `workspace-slim`：Deno + Pyodide，外層再套 Landlock 與 seccomp。它只有 Python 與檔案，而且和主機共用 kernel，隔離比 microVM 弱。
 
 ## 架構
 
@@ -61,7 +54,9 @@ CLI ── /files ──────┘             │                  Landloc
 | `plugins/workspace-slim/Dockerfile`、`build.sh` | workspace-slim image |
 | `plugins/workspace-slim/test_*.py` | runtime、sandbox、server 與 e2e 測試 |
 
-## VM 裡有什麼
+## workspace：microVM
+
+### VM 裡有什麼
 
 Guest image 是固定的 `python:3.12-slim-bookworm`，加上：
 
@@ -72,47 +67,7 @@ Guest image 是固定的 `python:3.12-slim-bookworm`，加上：
 
 Server 以 uid 1000 執行，container 使用唯讀 rootfs、`--cap-drop ALL` 和 `no-new-privileges`。VM 只看得到自己的 rootfs 和 `/work`。
 
-## 生命週期
-
-| 事件 | 行為 |
-|---|---|
-| 第一次呼叫 | 建立 VM，約 0.8–0.9 秒；回覆會註明這是新的 VM，`/work` 沒有舊檔案 |
-| 呼叫已停止的 VM | 重新啟動，約 0.7–0.8 秒 |
-| 呼叫還開著的 VM | 在執行中的 VM 下指令，約 0.05–0.06 秒 |
-| 閒置 10 分鐘 | 停止 VM；`/work` 保留 |
-| 7 天沒有使用 | 刪除 VM 和 `/work` 的檔案 |
-| 同時超過 4 台 | 關掉最久沒用的閒置 VM；都在忙時，新的呼叫最多等 30 秒 |
-| 指令逾時或被取消 | 先溫和停止 VM，檔案保留；3 秒內沒停才強制關，這時最後幾秒寫的檔案可能遺失，回覆會說明 |
-| VM 停不下來 | 保留它的名額並定時重試；這段期間同一個 session 的新指令不會執行，會請模型稍後再試 |
-| 同一個 session 有重疊呼叫 | 新的呼叫先停掉舊的，因為 core 已經放棄舊的 |
-| 背景行程占滿 VM，新指令啟動不了 | 停止 VM 並回報原因；檔案保留，下一次呼叫正常 |
-| Container 重啟（`docker stop`） | VM 留在 `/msb` volume，下次呼叫重新啟動，檔案還在 |
-| Server 或 container 被強制終止 | 下次啟動時收拾殘留的 VM；最後幾秒寫的檔案可能遺失 |
-
-VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止，但指令本身結束就回覆，不會等背景行程。
-
-## 上限
-
-| 項目 | 預設 | 超過時 |
-|---|---|---|
-| 指令時間 | 60 秒，模型最多要求 300 秒 | 停止 VM，回報逾時 |
-| VM 記憶體 | 1 GiB | VM 裡的程式被終止 |
-| VM CPU | 1 | 變慢 |
-| VM 磁碟 | 2 GiB | 寫入失敗 |
-| stdout | 32 KiB | 截斷，指令繼續 |
-| stderr | 8 KiB | 截斷，指令繼續 |
-| 輸出總量 | 50 MiB | 停止 VM |
-| 暫存區單檔上限 | 100 MiB | 拒絕（HTTP 413 / 工具錯誤） |
-| 暫存區總量 | 5 GiB | 拒絕新檔案（HTTP 507），不提早刪除舊檔 |
-| 暫存檔案保留 | 7 天 | 過期即拒絕讀取（404），背景定時刪除 |
-| `import` / `export` 期限 | 120 秒 | 停止 VM，回報逾時 |
-| `view` 期限 | 30 秒 | 停止 VM，回報逾時 |
-| `view` 圖片 | 長邊 1568 px / 5 MiB | 在 VM 內縮圖並重編為 PNG 或 JPEG；server 只驗檔頭與長度 |
-| Container | 5 GiB 記憶體、4 CPU | 保護主機 |
-
-這些數字都可以用 `WORKSPACE_*` 環境變數調整；container 的記憶體和 CPU 則是 docker 參數。
-
-## 隔離邊界
+### 隔離邊界
 
 - **沒有網路。** VM 使用 `Network.none()`。測試從 VM 內對 container 的監聽端送 TCP、UDP 和 DNS，監聽端收到 0 個封包，DNS 也解析失敗。VM 內有些連線會顯示「連上」，但那是外層的假回應，封包沒有離開。
 - **看不到 server 的環境變數和檔案。** 測試在 server 放了一個環境變數 canary，VM 內讀不到。
@@ -120,7 +75,7 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 - **指令以非 root 的 `agent` 執行。** VM 裡的人可以改 VM 內的東西，所以指令的期限由 server 自己計算，工具結果也不用來做權限判斷。
 - **VM 被殺掉時 server 還活著。** Container 記憶體不足時，被殺的是 VM 行程；server 回報錯誤，下一次呼叫重新開機。
 
-## 已知限制
+### microVM 的已知限制
 
 - **檔案進出與看圖走非 root 指令，不用 SDK 的 `sb.fs`。** 實測 microsandbox 0.8.4 的 `sb.fs` 在 VM 裡是 root（讀得到 `/etc/shadow`、跟著 symlink 寫出 `/work`），而且讀到沒有 writer 的 FIFO 會卡死整台 VM。改用 `agent` 帳號跑 `exec_stream` 與隔離的 Python helper（`python3 -I`）搬檔案與縮圖；實測 100 MB 進出各約 2–3 秒，FIFO、裝置與超大稀疏檔都會立刻回報錯誤，不影響 VM。
 - **知道檔案 ID 與 `WORKSPACE_FILES_TOKEN` 就能讀取。** 暫存區不綁 session；同一個 server 上，如果模型從對話裡拿到別的 session 的檔案 ID，也能 `import`。不要把檔案 ID 貼到公開的地方。
@@ -131,12 +86,12 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 - **不要從 server 的行程直接打開 `/msb/db/msb.db`。** SDK 內建自己的 SQLite，同一個行程裡再用 Python 的 `sqlite3` 開同一個檔案會弄壞它。
 - **所有 VM 行程在主機側共用一個帳號。** 它們都用 uid 1000，資料都在同一個 `/msb` volume。如果有人突破 KVM，同一個 container 的其他 VM 都會受影響。
 - **7 天的期限看的是主機時鐘。** 主機時間如果突然往前跳超過 7 天，已停止的 VM 會被當成過期刪除。
-- **需要 `/dev/kvm`。** 沒有 KVM 的 CI 跑不了測試；k8s 上怎麼提供 `/dev/kvm` 還沒處理。沒有 KVM 時改用下面的 `workspace-slim`。
+- **需要 `/dev/kvm`。** 沒有 KVM 的 CI 跑不了測試；k8s 上怎麼提供 `/dev/kvm` 還沒處理。沒有 KVM 時改用 `workspace-slim`。
 - **VM 裡沒有網路，所以不能下載套件。** 可用的套件就是 guest image 裡固定的那些。
 
-## workspace-slim：沒有 KVM 的 Python 沙盒
+## workspace-slim：Deno 與 Pyodide
 
-`plugins/workspace-slim` 是沒有 `/dev/kvm` 時的做法。每次執行開一個 Deno 行程，裡面載入 Pyodide（WASM），外層由 `jail.py` 套上 Landlock 和 seccomp。它只能執行 Python 3.14，沒有 shell、git，也不能執行一般的 Linux 程式。
+每次執行開一個 Deno 行程，裡面載入 Pyodide（WASM），外層由 `jail.py` 套上 Landlock 和 seccomp。
 
 ### 三層
 
@@ -163,36 +118,11 @@ VM 裡的行程在 VM 停止時一起結束。背景行程可以活到 VM 停止
 
 - Session 資料夾：`/data/sessions/<sha256(session_id)>/work`，權限 0700；`last_used` 存在同一個 session 資料夾。
 - 每次執行的 run 目錄：`/data/runs/run-<hex>`；結束後刪除。
-- 上傳暫存區：`/data/files`；單檔 100 MiB、總量 5 GiB、保留 7 天。
-- 一個 `/data` 只能給一個 server 用；`start()` 會對 `/data/.server.lock` 上鎖。
-- Container 重啟後 `/work` 還在；7 天沒有使用就刪除。
+- 上傳暫存區：`/data/files`。
+- `start()` 會對 `/data/.server.lock` 上鎖，第二個 server 會拒絕啟動。
+- Session 的 `/work` 超過大小上限後，單檔上限降到 256 KiB，所以只能刪檔，直到低於上限。已刪除但還開著的檔案也算進用量。
 
 `/data` 是 image 裡唯一可寫的持久位置；`/tmp` 是 container 的暫存 tmpfs，重啟就不見。`/app`、`/site`、`/deno-dir` 都是 root 擁有、不可寫；server 以 uid 1000 執行，持久資料只有 `/data`。
-
-### 上限
-
-| 項目 | 預設 | 環境變數與說明 |
-|---|---|---|
-| 執行時間 | 60 秒，最多 300 秒 | `WORKSPACE_DEFAULT_TIMEOUT_SECONDS`、`WORKSPACE_MAX_TIMEOUT_SECONDS` |
-| Python 記憶體 | 768 MiB | `WORKSPACE_PYTHON_MEMORY_MIB`；超過時 Python 得到 `MemoryError` |
-| 行程記憶體 | 1 GiB | `WORKSPACE_PROCESS_MEMORY_MIB`；超過時終止整個 process group |
-| 同時執行 | 4 個 | `WORKSPACE_MAX_PROCESSES`；排隊最多等 30 秒（`WORKSPACE_SLOT_WAIT_SECONDS`） |
-| `/work` 大小 | 1 GiB | `WORKSPACE_SESSION_MAX_BYTES`；超過時終止，檔案保留。之後單檔上限降到 256 KiB，所以只能刪檔，直到低於上限。已刪除但還開著的檔案也算 |
-| `/work` 檔案數 | 10,000 | `WORKSPACE_SESSION_MAX_FILES`；超過時終止，檔案保留 |
-| stdout | 32 KiB | `WORKSPACE_STDOUT_CAP_BYTES`；截斷，程式繼續 |
-| stderr | 8 KiB | `WORKSPACE_STDERR_CAP_BYTES`；截斷，程式繼續 |
-| 輸出總量 | 50 MiB | `WORKSPACE_TOTAL_OUTPUT_CAP_BYTES`；超過時終止 |
-| 執行緒 | 64 個 | 固定值；超過時終止 |
-| 沙盒內單檔 | 256 MiB | 固定值（`RLIMIT_FSIZE`）；寫到超過時 Python 中止，回報原因 |
-| `import` / `export` 期限 | 120 秒 | `WORKSPACE_FILE_TIMEOUT_SECONDS` |
-| `view` 期限 | 60 秒 | `WORKSPACE_VIEW_TIMEOUT_SECONDS` |
-| 暫存區單檔 | 100 MiB | `WORKSPACE_FILES_MAX_BYTES`；超過回 413 |
-| 暫存區總量 | 5 GiB | `WORKSPACE_FILES_TOTAL_BYTES`；滿了回 507 |
-| 暫存檔保留 | 7 天 | `WORKSPACE_FILES_EXPIRE_SECONDS` |
-| 上傳停頓 | 30 秒 | `WORKSPACE_FILES_STALL_SECONDS`；無資料就中止（408） |
-| `view` 圖片 | 長邊 1568 px / 5 MiB | 在沙盒裡縮圖並重編為 PNG 或 JPEG |
-| 沒有使用 | 7 天 | `WORKSPACE_EXPIRE_SECONDS`；刪除 `/work` |
-| Container | 5 GiB 記憶體、4 CPU | 保護主機 |
 
 ### 量測
 
@@ -209,13 +139,13 @@ Server 閒置約 59 MiB；4 個平行 pandas 執行時 server RSS 約 61 MiB，�
 ### 比 microVM 弱
 
 - **共用 kernel。** 所有沙盒和主機共用同一個 kernel；kernel 有漏洞就可能被突破。Landlock 與 seccomp 是行程層的邊界，不是硬體虛擬化。
-- **一個 uid。** Container 裡的 server 與所有沙盒行程都是 uid 1000；如果一個沙盒被突破，它和同一個 container 的其他沙盒、server 有相同的 uid。`/data` 的檔案權限與 Landlock 仍把它們分開。
+- **一個 uid。** Container 裡的 server 與所有沙盒行程都是 uid 1000；如果一個沙盒被突破，它和同一個 container 的其他沙盒、server 有相同的 uid。檔案權限分不開它們，靠的是 Landlock 與 seccomp。
 - **記憶體與磁碟用輪詢。** 每 100 ms / 250 ms 檢查一次，短時間大量寫入或配置會超過一些，最後由 container 的記憶體與 `RLIMIT_FSIZE` 擋住；`/work` 沒有硬體磁碟配額。
 - **舊 kernel 保護較少。** Landlock ABI 4 以前沒有 TCP 限制，ABI 6 以前沒有 abstract socket 與 signal 限制；seccomp 仍會擋 `connect` / `bind`，但這是兩層中的一層。這裡只在 ABI 7 測過。
 - **不是完整的 syscall 白名單。** seccomp 只擋已知危險的 syscall；新的 syscall 要更新 `jail.py`。
 - **Server 有網路。** Container 要收 MCP 與 `/files`，所以 server 可以連外；沙盒行程的網路由 Deno 和 seccomp 擋下。
 
-### 已知限制
+### workspace-slim 的已知限制
 
 - **沒有 subprocess、multiprocessing 或 shell。** 只能跑 Python；需要 shell 的工作要用 `workspace`。
 - **檔案權限與時間不能改。** 所有 session 共用一個 uid，而 Landlock 不管權限和時間，所以 `os.chmod`、`os.utime` 沒有作用，但不會報錯，`shutil.copy` 照常可用。
@@ -223,9 +153,7 @@ Server 閒置約 59 MiB；4 個平行 pandas 執行時 server RSS 約 61 MiB，�
 - **沒有 symlink。** `os.symlink` 會讓 runner 停止；`/work` 的檔案進出也用 no-follow。
 - **套件固定在 image 裡。** 目前有 pandas、scipy、matplotlib、tabulate、Pillow 與 sqlite3；沒有 pip、沒有網路。要加套件，編輯 `plugins/workspace-slim/packages.txt`，加上套件與所有 transitive dependency 的精確 `name==version`，再重建 image。套件必須有 Pyodide 版本；`build.ts` 會檢查版本與 import。`torch` 這類沒有 Pyodide 版本的不能用。
 - **Python 3.14（Pyodide 314.0.8）。** 不是主機的 Python；C extension 只能用在 image 裡預先編譯好的套件。
-- **`import` / `export` 要有 `WORKSPACE_FILES_TOKEN`。** 沒有設定時只開放 `run` 與 `view`。
 - **一次一個行程。** 同一個 session 的新呼叫會終止舊的；沒有背景行程可以留著。
-- **`/data` 只能給一個 server 用。** 啟動時會鎖住；第二個 server 會拒絕啟動。
 - **7 天的期限看主機時鐘。** 主機時間往前跳超過 7 天，session 會被當成過期刪除。
 - **aarch64 與 Landlock ABI 1–6 沒在這裡測過。** 程式有對應的 seccomp table 與 ABI fallback，但實測只有 x86_64 / ABI 7。
 
