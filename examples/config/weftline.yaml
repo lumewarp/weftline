@@ -2,8 +2,8 @@
 # CLI_PLUGIN_TOKEN, APPROVAL_PLUGIN_TOKEN, and CONTEXT_PLUGIN_TOKEN before
 # starting weftline. Plugin tokens are yours to choose: `openssl rand -hex 24`
 # makes a good one. The workspace and workspace-slim tool servers, the skills
-# server, and the context plugin are optional at run time; core starts without
-# them.
+# and browser servers, and the context plugin are optional at run time; core
+# starts without them.
 server:
   listen: 127.0.0.1:8787
   database: weftline.sqlite
@@ -44,6 +44,9 @@ tools:
     token: ${WORKSPACE_TOKEN:-}
   skills:
     url: http://127.0.0.1:8002/mcp
+  # See docs/plugin/browser.md. Always bind session_id: it keeps conversations apart.
+  browser:
+    url: http://127.0.0.1:8004/mcp
 
 agents:
   assistant:
@@ -76,6 +79,36 @@ agents:
           session_id: core.session_id
       skills.view:
         replay: safe
+      browser.open:
+        replay: unsafe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.snapshot:
+        replay: safe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.click:
+        replay: unsafe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.type:
+        replay: unsafe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.scroll:
+        replay: unsafe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.screenshot:
+        replay: safe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
     hooks:
       - plugin: context
         point: run.before
@@ -119,6 +152,36 @@ agents:
           session_id: core.session_id
       skills.view:
         replay: safe
+      browser.open:
+        replay: unsafe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.snapshot:
+        replay: safe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.click:
+        replay: unsafe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.type:
+        replay: unsafe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.scroll:
+        replay: unsafe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
+      browser.screenshot:
+        replay: safe
+        timeout: 150s
+        bind:
+          session_id: core.session_id
     hooks:
       - plugin: context
         point: run.before
@@ -142,4 +205,6 @@ limits:
     workspace:
       concurrency: 4
     workspace-slim:
+      concurrency: 4
+    browser:
       concurrency: 4

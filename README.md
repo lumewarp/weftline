@@ -42,6 +42,7 @@ APPROVAL_PLUGIN_TOKEN=$(openssl rand -hex 24)
 CONTEXT_PLUGIN_TOKEN=$(openssl rand -hex 24)
 WORKSPACE_TOKEN=$(openssl rand -hex 24)
 WORKSPACE_FILES_TOKEN=$(openssl rand -hex 24)
+CAMOFOX_API_KEY=$(openssl rand -hex 24)
 EOF
 ```
 
@@ -79,7 +80,7 @@ uv run plugins/approval/approval.py
 uv run plugins/cli/cli_chat.py --agent assistant
 ```
 
-Inside [Herdr](https://herdr.dev), one command starts all of this plus a workspace, skills, and context in a new tab (needs Docker and `jq`):
+Inside [Herdr](https://herdr.dev), one command starts all of this plus a workspace, skills, context, and a web browser in a new tab (needs Docker and `jq`):
 
 ```bash
 make up            # workspace-slim; `make up WS=vm` uses the KVM microVM
@@ -108,7 +109,7 @@ In the CLI, `/reset` clears session history, `/quit` exits, and `Ctrl-C` cancels
 
 ### Plugins
 
-Documentation for bundled plugins (`cli`, `approval`, `workspace`, `workspace-slim`, `skills`, `context`) and building custom plugins lives under [docs/plugin/](docs/plugin/README.md).
+Documentation for bundled plugins (`cli`, `approval`, `workspace`, `workspace-slim`, `skills`, `context`, `browser`) and building custom plugins lives under [docs/plugin/](docs/plugin/README.md).
 
 ## Development
 

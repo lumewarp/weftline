@@ -5,6 +5,7 @@ set -euo pipefail
 
 LABEL=weftline-dev
 CORE_PORT=8787
+CAMOFOX_NAME=weftline-camofox  # also in the Makefile
 
 die() { echo "$*" >&2; exit 1; }
 listening() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -25,11 +26,11 @@ run() {
 }
 
 up() {
-  local tab created chat core demo approval workspace skills context port busy=()
+  local tab created chat core demo approval workspace skills context browser camofox port busy=()
   tab=$(find_tab)
   [ -z "$tab" ] || die "Already running in tab $tab. Run 'make down' first."
 
-  for port in "$CORE_PORT" 8000 8002 "$WS_PORT"; do
+  for port in "$CORE_PORT" 8000 8002 8004 9377 "$WS_PORT"; do
     if listening "$port"; then busy+=("$port"); fi
   done
   [ ${#busy[@]} -eq 0 ] ||
@@ -43,18 +44,23 @@ up() {
   # chat      core       demo
   #                      skills
   # approval  workspace  context
+  #           camofox    browser
   chat=$(jq -er .result.root_pane.pane_id <<<"$created")
   core=$(split "$chat" right 0.4)
   demo=$(split "$core" right 0.55)
   approval=$(split "$chat" down 0.65)
-  workspace=$(split "$core" down 0.65)
-  skills=$(split "$demo" down 0.34)
-  context=$(split "$skills" down 0.5)
+  workspace=$(split "$core" down 0.5)
+  camofox=$(split "$workspace" down 0.5)
+  skills=$(split "$demo" down 0.25)
+  context=$(split "$skills" down 0.34)
+  browser=$(split "$context" down 0.5)
 
   run "$workspace" workspace
   herdr pane rename "$workspace" "$WS_NAME" >/dev/null  # `down` reads this name
   run "$demo" demo
   run "$skills" skills
+  run "$camofox" camofox
+  run "$browser" browser
   run "$core" core
   run "$approval" approval
   run "$context" context
@@ -78,10 +84,12 @@ down() {
     herdr pane send-keys "$pane" ctrl+c >/dev/null || true
   done
   for _ in $(seq 40); do
-    if ! listening "$CORE_PORT" && ! running "$container"; then break; fi
+    if ! listening "$CORE_PORT" && ! running "$container" && ! running "$CAMOFOX_NAME"; then break; fi
     sleep 0.5
   done
-  if running "$container"; then docker stop "$container" >/dev/null; fi
+  for container in "$container" "$CAMOFOX_NAME"; do
+    if running "$container"; then docker stop "$container" >/dev/null; fi
+  done
   herdr tab close "$tab" >/dev/null
   echo "Stopped."
 }

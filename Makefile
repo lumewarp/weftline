@@ -28,12 +28,15 @@ else
 $(error WS must be slim or vm, got '$(WS)')
 endif
 
+# Tested with this version; docs/plugin/browser.md explains the choice.
+CAMOFOX_IMAGE := ghcr.io/redf0x1/camofox-browser:2.4.5
+
 # Core and the plugins do not read .env themselves.
 ENV := set -a; source ./.env; set +a;
 
 .DEFAULT_GOAL := help
 .PHONY: help up down build image images core demo approval skills context \
-        workspace chat check test test-e2e
+        browser camofox workspace chat check test test-e2e
 
 help: ## List the targets
 	@awk -F':.*## ' '/^[a-z0-9-]+:.*## /{printf "  %-10s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -60,6 +63,18 @@ skills: ## Run the skills server
 context: .env ## Run the context plugin
 	@$(ENV) exec uv run plugins/context/context.py
 
+browser: .env ## Run the browser tools
+	@$(ENV) exec uv run plugins/browser/browser.py
+
+camofox: .env ## Run the camofox browser container in the foreground
+	@$(ENV) : "$${CAMOFOX_API_KEY:?is not in .env; see README.md, step 2}"; \
+	  exec docker run --rm --name weftline-camofox --init \
+	  --cap-drop ALL --security-opt no-new-privileges \
+	  --memory 3g --memory-swap 3g --shm-size 512m --pids-limit 1024 --cpus 2 \
+	  -e CAMOFOX_HOST=0.0.0.0 -e CAMOFOX_API_KEY \
+	  -e CAMOFOX_IDLE_EXIT_TIMEOUT_MS=31536000000 \
+	  -p 127.0.0.1:9377:9377 $(CAMOFOX_IMAGE)
+
 workspace: .env ## Run the workspace container in the foreground
 	@$(ENV) exec docker run --rm --name $(WS_NAME) \
 	  --cap-drop ALL --security-opt no-new-privileges \
@@ -75,8 +90,9 @@ chat: .env ## Chat with the agent of the chosen workspace
 build: ## Build the release binary
 	@cargo build --release
 
-image: ## Build the chosen workspace image if it is missing
+image: ## Build the workspace image and pull the browser image if missing
 	@docker image inspect $(WS_NAME) >/dev/null 2>&1 || $(WS_DIR)/build.sh
+	@docker image inspect $(CAMOFOX_IMAGE) >/dev/null 2>&1 || docker pull $(CAMOFOX_IMAGE)
 
 images: ## Rebuild both workspace images
 	./plugins/workspace/build.sh
@@ -90,7 +106,7 @@ test: ## Run the core and plugin tests
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 	cargo test --workspace --all-features
 	cargo build
-	for t in plugins cli_files skills context knowledge_e2e; do uv run plugins/tests/test_$$t.py; done
+	for t in plugins cli_files skills context browser knowledge_e2e; do uv run plugins/tests/test_$$t.py; done
 
 test-e2e: build images ## Rebuild the images and run both end-to-end suites
 	uv run plugins/workspace/test_e2e.py

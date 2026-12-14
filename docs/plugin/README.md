@@ -13,6 +13,7 @@ Weftline core exposes a language-agnostic WebSocket/JSON-RPC protocol ([protocol
 | `plugins/workspace-slim` | Tool (MCP) | Non-KVM Python sandbox (Deno + Pyodide + Landlock + seccomp) | [workspace.md](workspace.md) · [sandbox.md](sandbox.md) |
 | `plugins/skills` | Tool (MCP) | Read-only skill catalog (`skills.view`) with hot-reload | [skills-and-context.md](skills-and-context.md) |
 | `plugins/context` | Hook (`run.before`) | Injects `SOUL.md` and per-user `USER.md` before each run | [skills-and-context.md](skills-and-context.md) |
+| `plugins/browser` | Tool (MCP) | Per-session web browser backed by camofox | [browser.md](browser.md) |
 | `plugins/client` | Library | Reusable Python WebSocket/JSON-RPC client (`weftline-plugin`) | Below |
 
 ## Writing a Custom Plugin
@@ -121,7 +122,7 @@ WEFTLINE_URL=ws://127.0.0.1:8787/plugin/v1 uv run plugins/hello/hello.py
 
 ```bash
 cargo build
-for test in plugins cli_files skills context knowledge_e2e; do
+for test in plugins cli_files skills context browser knowledge_e2e; do
   uv run plugins/tests/test_$test.py
 done
 ```
