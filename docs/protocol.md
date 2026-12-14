@@ -366,6 +366,7 @@ All tools use standard MCP over HTTP. Core enforces the following layer on top:
 
 Timeouts and mid-flight transport drops also record `unknown` (only definite pre-connect failures record `error`). Server-declared read-only hints are informational only; core follows `replay` in config.
 
+- **Tool list refresh**: Core re-reads `tools/list` after every reconnect, on `notifications/tools/list_changed`, and every 60 seconds. A stateless server can send no notifications, so after it restarts with new tools or changed schemas, allow up to a minute. A tool that is not listed under `agents.<name>.tools` still needs a config change and a core restart.
 - **Correlation metadata**: Core passes `weftline/run_id` and `weftline/call_id` in MCP `_meta`. Replayed calls reuse the exact `call_id` for idempotency.
 - **Tool-returned images**: When `models.<name>.vision` is `false` (default), images are replaced with `[image <mime> omitted]`. When `true`, core accepts PNG, JPEG, and WebP (verified against magic bytes, up to 5 MiB per image, subject to the 10-image / 12 MiB per-request cap) and commits them atomically with the tool result. Invalid or oversized images degrade to text markers without failing the run. Events and logs never contain image bytes.
 

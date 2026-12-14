@@ -2,8 +2,9 @@
 //!
 //! Each server connects in the background (with exponential backoff) and lazily
 //! on demand without blocking `McpTools::new`. `tools/list` is cached per
-//! server, refreshed after every reconnect, and refreshed on
-//! `notifications/tools/list_changed`.
+//! server, refreshed after every reconnect, refreshed on
+//! `notifications/tools/list_changed`, and polled every [`TOOL_REFRESH_INTERVAL`]:
+//! a stateless server can restart with other tools without core noticing.
 //!
 //! `reinit_on_expired_session` is disabled on the rmcp transport so that
 //! `ServerManager` handles session expiry explicitly, refreshes `tools/list`
@@ -31,6 +32,7 @@ use crate::types::MAX_REQUEST_IMAGE_BYTES;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT_CAP: Duration = Duration::from_secs(5);
+const TOOL_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 /// Room for the largest accepted images as base64, plus text. The default of rmcp
 /// (16 MiB) is already too small for those.
 const MAX_RESPONSE_BYTES: usize = MAX_REQUEST_IMAGE_BYTES / 3 * 4 + 8 * 1024 * 1024;
@@ -81,6 +83,7 @@ pub(crate) struct ServerManager {
     connect_lock: AsyncMutex<()>,
     reconnect_notify: Notify,
     list_changed_notify: Arc<Notify>,
+    refresh_interval: Duration,
     shutdown: CancellationToken,
 }
 
@@ -88,6 +91,15 @@ impl ServerManager {
     pub(crate) fn new(
         name: String,
         settings: ToolServerSettings,
+        shutdown: CancellationToken,
+    ) -> Arc<Self> {
+        Self::with_refresh_interval(name, settings, TOOL_REFRESH_INTERVAL, shutdown)
+    }
+
+    fn with_refresh_interval(
+        name: String,
+        settings: ToolServerSettings,
+        refresh_interval: Duration,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         let manager = Arc::new(Self {
@@ -103,6 +115,7 @@ impl ServerManager {
             connect_lock: AsyncMutex::new(()),
             reconnect_notify: Notify::new(),
             list_changed_notify: Arc::new(Notify::new()),
+            refresh_interval,
             shutdown,
         });
 
@@ -268,19 +281,21 @@ impl ServerManager {
                     .connection
                     .as_ref()
                     .is_some_and(|c| c.generation == conn.generation)
+                    && state.tools != tools
                 {
                     state.tools = tools;
                     state.logged_diagnostics.clear();
-                    debug!(server = %self.name, "refreshed MCP tool list");
+                    info!(server = %self.name, "refreshed MCP tool list");
                 }
             }
             Ok(Err(err)) => {
                 warn!(server = %self.name, error = %err, "failed to refresh MCP tool list; reconnecting");
                 self.invalidate(conn.generation);
             }
+            // A long tool call can keep a server from answering. Its tools stay
+            // offered, and the next refresh tries again.
             Err(_) => {
-                warn!(server = %self.name, "refreshing MCP tool list timed out; reconnecting");
-                self.invalidate(conn.generation);
+                debug!(server = %self.name, "refreshing MCP tool list timed out");
             }
         }
     }
@@ -308,6 +323,7 @@ impl ServerManager {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
                 _ = self.list_changed_notify.notified() => self.refresh_tools().await,
+                _ = tokio::time::sleep(self.refresh_interval) => self.refresh_tools().await,
                 _ = self.reconnect_notify.notified() => {}
             }
         }
@@ -318,5 +334,103 @@ impl ServerManager {
             state.connection.take()
         };
         drop(conn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use testkit::FakeMcp;
+    use tokio_util::sync::CancellationToken;
+
+    use super::ServerManager;
+    use crate::settings::ToolServerSettings;
+
+    const REFRESH: Duration = Duration::from_millis(50);
+
+    fn manager(mcp: &FakeMcp, shutdown: &CancellationToken) -> Arc<ServerManager> {
+        let settings = ToolServerSettings {
+            url: mcp.url().to_owned(),
+            token: None,
+            timeout: Duration::from_secs(5),
+        };
+        ServerManager::with_refresh_interval("s1".to_owned(), settings, REFRESH, shutdown.clone())
+    }
+
+    fn add(mcp: &FakeMcp, name: &str, description: &str) {
+        mcp.tool(name, json!({ "type": "object" }))
+            .description(description)
+            .text("ok")
+            .register();
+    }
+
+    /// Waits until the cached tools have these descriptions, sorted by tool name.
+    async fn wait_for_tools(manager: &ServerManager, expected: &[(&str, &str)]) {
+        let matches = async {
+            loop {
+                let mut tools: Vec<_> = manager
+                    .cached_tools()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|t| {
+                        let description = t.description.as_deref().unwrap_or_default();
+                        (t.name.to_string(), description.to_owned())
+                    })
+                    .collect();
+                tools.sort();
+                if tools
+                    .iter()
+                    .map(|(n, d)| (n.as_str(), d.as_str()))
+                    .eq(expected.iter().copied())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), matches)
+            .await
+            .expect("the cached tool list should match the server");
+    }
+
+    #[tokio::test]
+    async fn polling_finds_new_and_changed_tools_of_a_stateless_server() {
+        let mcp = FakeMcp::start().await;
+        add(&mcp, "a", "old");
+        let shutdown = CancellationToken::new();
+        let manager = manager(&mcp, &shutdown);
+        wait_for_tools(&manager, &[("a", "old")]).await;
+
+        // The server sends no notification and accepts requests on the old connection.
+        add(&mcp, "a", "new");
+        add(&mcp, "b", "added");
+        wait_for_tools(&manager, &[("a", "new"), ("b", "added")]).await;
+
+        add(&mcp, "c", "later");
+        mcp.restart().await;
+        wait_for_tools(&manager, &[("a", "new"), ("b", "added"), ("c", "later")]).await;
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn polling_repeats_diagnostics_only_after_a_change() {
+        let mcp = FakeMcp::start().await;
+        add(&mcp, "a", "");
+        let shutdown = CancellationToken::new();
+        let manager = manager(&mcp, &shutdown);
+        wait_for_tools(&manager, &[("a", "")]).await;
+
+        assert!(manager.should_log_once("bot", "missing:b"));
+        tokio::time::sleep(REFRESH * 6).await;
+        assert!(!manager.should_log_once("bot", "missing:b"));
+
+        add(&mcp, "c", "");
+        wait_for_tools(&manager, &[("a", ""), ("c", "")]).await;
+        assert!(manager.should_log_once("bot", "missing:b"));
+        shutdown.cancel();
     }
 }
