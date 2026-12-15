@@ -1687,7 +1687,7 @@ async fn queued_runs_in_same_session_preserve_order_across_restart() {
     let started_order: Vec<String> = all_events
         .iter()
         .filter(|e| e.kind == "run.started")
-        .map(|e| e.run_id.clone())
+        .filter_map(|e| e.run_id.clone())
         .collect();
     assert_eq!(
         started_order, expected_run_ids,
@@ -1718,7 +1718,7 @@ async fn subscription_delivers_all_events_after_ack_across_core_crash() {
     );
     core.start().await;
 
-    let filter = json!({ "origin": "self", "types": ["run.*", "message.completed"] });
+    let filter = json!({ "origin": "self", "types": ["run.*", "model.*", "message.completed"] });
 
     let mut cli = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
     cli.initialize(&[]).await;
@@ -1861,7 +1861,7 @@ async fn subscription_delivers_all_events_after_ack_across_plugin_disconnect() {
     );
     core.start().await;
 
-    let filter = json!({ "origin": "self", "types": ["run.*", "message.completed"] });
+    let filter = json!({ "origin": "self", "types": ["run.*", "model.*", "message.completed"] });
 
     let mut sub_client = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
     sub_client.initialize(&[]).await;
@@ -1989,4 +1989,171 @@ async fn subscription_delivers_all_events_after_ack_across_plugin_disconnect() {
         .collect();
     assert_eq!(all_cursors, expected_all);
     assert_eq!(post_ack, expected_post_ack);
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn reset_session_crash_points_commit_reset_and_event_atomically() {
+    for (point, expect_committed) in [
+        ("reset_session.before_commit", false),
+        ("reset_session.after_commit", true),
+    ] {
+        let llm = FakeLlm::start(Arc::new(|req: &ChatRequest| {
+            let text = req.last_user_text().unwrap_or("");
+            Reply::text(format!("reply:{text}"))
+        }))
+        .await;
+        let mcp = FakeMcp::start().await;
+        let mut core = CoreHarness::new(
+            &simple_tool_config(llm.base_url(), mcp.url(), "5s"),
+            &[("prompt.md", "You are helpful.")],
+        );
+        core.start().await;
+
+        let mut cli = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli.initialize(&[]).await;
+        let r1 = cli
+            .start_run(json!({
+                "agent": "assistant",
+                "session": "s-reset-crash",
+                "request_id": format!("req-1-{point}"),
+                "input": [{ "type": "text", "text": "remember-me" }],
+            }))
+            .await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cli_shared = Arc::new(Mutex::new(cli));
+        wait_until(DEFAULT_TIMEOUT, "r1 completed", || {
+            let cli_shared = Arc::clone(&cli_shared);
+            let r1 = r1.clone();
+            async move {
+                let g = cli_shared
+                    .lock()
+                    .await
+                    .request_ok("run.get", json!({ "run_id": r1 }))
+                    .await;
+                (g["status"].as_str() == Some("completed")).then_some(())
+            }
+        })
+        .await;
+        let cli = Arc::try_unwrap(cli_shared).ok().unwrap().into_inner();
+        cli.close();
+
+        // Stop cleanly, then restart armed with the reset_session crash point.
+        let status = core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(0));
+
+        core.set_env("WEFTLINE_TEST_CRASH_AT", point);
+        core.restart().await;
+
+        let mut cli2 = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli2.initialize(&[]).await;
+        let _ = cli2
+            .request_or_disconnect("session.reset", json!({ "session": "s-reset-crash" }))
+            .await;
+        let crash_status = core.wait_exit(DEFAULT_TIMEOUT).await;
+        assert!(
+            !crash_status.success(),
+            "[{point}] expected crash, got {crash_status:?}"
+        );
+        cli2.close();
+
+        // Inspect SQLite directly: either both reset_after_seq and session.reset event
+        // committed, or neither did.
+        let reset_after_seq: i64 = {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(core.db_path())
+                        .read_only(true),
+                )
+                .await
+                .unwrap();
+            let v: i64 = sqlx::query_scalar(
+                "SELECT reset_after_seq FROM sessions WHERE plugin = 'cli' AND name = 's-reset-crash'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            v
+        };
+        let reset_events: Vec<_> = read_all_events(core.db_path())
+            .await
+            .into_iter()
+            .filter(|e| e.kind == "session.reset")
+            .collect();
+
+        if expect_committed {
+            assert!(
+                reset_after_seq > 0,
+                "[{point}] expected reset_after_seq > 0, got {reset_after_seq}"
+            );
+            assert_eq!(
+                reset_events.len(),
+                1,
+                "[{point}] expected 1 session.reset event"
+            );
+            assert_eq!(reset_events[0].run_id, None);
+            assert_eq!(reset_events[0].data, json!({}));
+        } else {
+            assert_eq!(
+                reset_after_seq, 0,
+                "[{point}] expected reset_after_seq == 0"
+            );
+            assert!(
+                reset_events.is_empty(),
+                "[{point}] expected 0 session.reset events, got {reset_events:?}"
+            );
+        }
+
+        // Restart cleanly and verify follow-up run sees history iff reset did NOT commit.
+        core.clear_env("WEFTLINE_TEST_CRASH_AT");
+        core.restart().await;
+        let mut cli3 = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli3.initialize(&[]).await;
+        let r2 = cli3
+            .start_run(json!({
+                "agent": "assistant",
+                "session": "s-reset-crash",
+                "request_id": format!("req-2-{point}"),
+                "input": [{ "type": "text", "text": "after-crash" }],
+            }))
+            .await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let cli3_shared = Arc::new(Mutex::new(cli3));
+        wait_until(DEFAULT_TIMEOUT, "r2 completed", || {
+            let cli3_shared = Arc::clone(&cli3_shared);
+            let r2 = r2.clone();
+            async move {
+                let g = cli3_shared
+                    .lock()
+                    .await
+                    .request_ok("run.get", json!({ "run_id": r2 }))
+                    .await;
+                (g["status"].as_str() == Some("completed")).then_some(())
+            }
+        })
+        .await;
+        let cli3 = Arc::try_unwrap(cli3_shared).ok().unwrap().into_inner();
+        cli3.close();
+
+        let status = core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(0));
+
+        let reqs = llm.requests();
+        let last_req = reqs.last().expect("second LLM request");
+        let saw_remember = last_req
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref().unwrap_or("").contains("remember-me"));
+        assert_eq!(
+            saw_remember, !expect_committed,
+            "[{point}] history visibility mismatch after restart"
+        );
+    }
 }

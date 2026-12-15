@@ -340,6 +340,7 @@ mod tests {
                 make_call("call_1", ToolCallStatus::Started),
                 make_call("call_2", ToolCallStatus::Pending),
             ],
+            usage: None,
         });
         assert_eq!(
             next_step(&state, &settings),
@@ -373,6 +374,7 @@ mod tests {
             text: Some("done".to_owned()),
             reasoning: None,
             calls: Vec::new(),
+            usage: None,
         });
         assert_eq!(next_step(&state, &settings), NextStep::CompleteRun);
     }
@@ -388,6 +390,7 @@ mod tests {
             text: None,
             reasoning: None,
             calls: vec![make_call("call_1", ToolCallStatus::Pending)],
+            usage: None,
         });
         match next_step(&state, &settings) {
             NextStep::Fail(err) => assert_eq!(err.code, FailureCode::MaxTurns),

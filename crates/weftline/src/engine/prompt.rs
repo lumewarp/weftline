@@ -352,6 +352,7 @@ mod tests {
                 text: Some("old a".to_owned()),
                 reasoning: Some("secret past thoughts".to_owned()),
                 calls: Vec::new(),
+                usage: None,
             }],
         };
         let cur_turn = Turn {
@@ -369,6 +370,7 @@ mod tests {
                 replay_safe: false,
                 result: Some(ToolResult::text(ToolOutcome::Ok, "found 3")),
             }],
+            usage: None,
         };
         let state = make_state("new q", None, vec![cur_turn]);
         let msgs = build_messages("sys", &state, &[past], &RunImages::default());
@@ -418,6 +420,7 @@ mod tests {
                 text: Some(String::new()),
                 reasoning: Some("ignored".to_owned()),
                 calls: Vec::new(),
+                usage: None,
             }],
         };
         let state = make_state("third", None, Vec::new());

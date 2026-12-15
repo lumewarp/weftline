@@ -178,7 +178,7 @@ async fn all_events_for_run(store: &dyn Store, plugin: &str, run_id: &RunId) -> 
     batch
         .events
         .into_iter()
-        .filter(|e| &e.run_id == run_id)
+        .filter(|e| e.run_id.as_ref() == Some(run_id))
         .collect()
 }
 
@@ -577,12 +577,17 @@ async fn text_only_streams_deltas_and_completes() {
             vec![
                 EventType::RunQueued,
                 EventType::RunStarted,
+                EventType::ModelCompleted,
                 EventType::MessageCompleted,
                 EventType::RunCompleted,
             ]
         );
         assert_eq!(
             events[2].data["message_id"].as_str(),
+            Some(d1.message_id.as_str())
+        );
+        assert_eq!(
+            events[3].data["message_id"].as_str(),
             Some(d1.message_id.as_str())
         );
 
@@ -1227,10 +1232,12 @@ async fn suspended_then_resumed_on_new_engine() {
             vec![
                 EventType::RunQueued,
                 EventType::RunStarted,
+                EventType::ModelCompleted,
                 EventType::RunSuspended,
                 EventType::RunResumed,
                 EventType::ToolStarted,
                 EventType::ToolCompleted,
+                EventType::ModelCompleted,
                 EventType::MessageCompleted,
                 EventType::RunCompleted,
             ]
@@ -4453,6 +4460,154 @@ mod between_steps {
             let accepted = engine.start_run(request).await.unwrap();
             assert!(accepted.duplicate);
             assert_eq!(sched.take_submitted().pop().unwrap().id, run.id);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn model_completed_order_usage_tool_only_and_none_for_failed_or_retried() {
+        use serde_json::json;
+        use weftline::types::Usage;
+
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let llm = FakeLlm::new();
+
+            // Run 1: seed history first so ContextTooLong triggers a retry on Run 2.
+            llm.push_reply(ChatReply {
+                text: Some("seeded".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: Some(Usage {
+                    prompt_tokens: Some(10),
+                    completion_tokens: Some(2),
+                    cached_tokens: None,
+                    reasoning_tokens: None,
+                }),
+            });
+
+            // Run 2, turn 1: first attempt hits ContextTooLong (retried -> NO model.completed),
+            // retry succeeds with tool-call-only reply + full usage.
+            let t1_usage = Usage {
+                prompt_tokens: Some(120),
+                completion_tokens: Some(15),
+                cached_tokens: Some(40),
+                reasoning_tokens: Some(0),
+            };
+            llm.push_error(LlmError::ContextTooLong("too long".into()));
+            llm.push_reply(ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![ModelToolCall {
+                    id: "c1".into(),
+                    name: "srv__safe".into(),
+                    arguments: r#"{"item":"blue"}"#.into(),
+                }],
+                usage: Some(t1_usage),
+            });
+            // Run 2, turn 2: text reply with null usage.
+            llm.push_reply(ChatReply {
+                text: Some("finished".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+
+            // Run 3: model call fails permanently -> zero model.completed events.
+            llm.push_error(LlmError::Failed("upstream 500".into()));
+
+            let tools = FakeTools::new(FakeTools::default_specs());
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                default_settings(),
+                store.clone(),
+                llm.clone(),
+                tools,
+                PassThroughHooks::new(store.clone()),
+                sched.clone(),
+            );
+
+            // Execute Run 1.
+            let r1 = engine
+                .start_run(new_run_req("mc-1", Some("s-mc"), "seed"))
+                .await
+                .unwrap();
+            let run1 = sched.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine.execute(run1, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+
+            // Execute Run 2.
+            let r2 = engine
+                .start_run(new_run_req("mc-2", Some("s-mc"), "play blue"))
+                .await
+                .unwrap();
+            let run2 = sched.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine.execute(run2, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+
+            let r2_events = all_events_for_run(store.as_ref(), "discord", &r2.run_id).await;
+            let r2_kinds: Vec<EventType> = r2_events.iter().map(|e| e.kind).collect();
+            assert_eq!(
+                r2_kinds,
+                vec![
+                    EventType::RunQueued,
+                    EventType::RunStarted,
+                    EventType::ModelCompleted,
+                    EventType::ToolStarted,
+                    EventType::ToolCompleted,
+                    EventType::ModelCompleted,
+                    EventType::MessageCompleted,
+                    EventType::RunCompleted,
+                ]
+            );
+            assert_eq!(r2_events[2].data["turn"], json!(1));
+            assert_eq!(
+                r2_events[2].data["usage"],
+                json!({
+                    "prompt_tokens": 120,
+                    "completion_tokens": 15,
+                    "cached_tokens": 40,
+                    "reasoning_tokens": 0,
+                })
+            );
+            assert_eq!(r2_events[5].data["turn"], json!(2));
+            assert_eq!(r2_events[5].data["usage"], Value::Null);
+            assert_eq!(
+                r2_events[5].data["message_id"],
+                r2_events[6].data["message_id"]
+            );
+
+            // Stored turns carry the same usage.
+            let r2_state = store.load_run(&r2.run_id).await.unwrap();
+            assert_eq!(r2_state.turns.len(), 2);
+            assert_eq!(r2_state.turns[0].usage, Some(t1_usage));
+            assert_eq!(r2_state.turns[1].usage, None);
+
+            // Execute Run 3 (permanent LLM failure).
+            let r3 = engine
+                .start_run(new_run_req("mc-3", Some("s-mc"), "fail"))
+                .await
+                .unwrap();
+            let run3 = sched.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine.execute(run3, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let r3_events = all_events_for_run(store.as_ref(), "discord", &r3.run_id).await;
+            let r3_kinds: Vec<EventType> = r3_events.iter().map(|e| e.kind).collect();
+            assert_eq!(
+                r3_kinds,
+                vec![
+                    EventType::RunQueued,
+                    EventType::RunStarted,
+                    EventType::RunFailed,
+                ]
+            );
+            let _ = r1;
         })
         .await;
     }

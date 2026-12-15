@@ -153,7 +153,8 @@ pub trait Store: Send + Sync {
     async fn finish_before(&self, run_id: &RunId) -> StoreResult<()>;
 
     /// Transaction 3. `running`. Stores the reply with a new [`CallId`] for
-    /// each call. Emits `message.completed` if there is text.
+    /// each call. Always emits `model.completed`, followed by
+    /// `message.completed` if there is text.
     async fn record_reply(
         &self,
         run_id: &RunId,

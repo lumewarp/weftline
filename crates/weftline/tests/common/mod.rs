@@ -867,7 +867,7 @@ pub struct DbEvent {
     pub kind: String,
     pub agent: String,
     pub session: String,
-    pub run_id: String,
+    pub run_id: Option<String>,
     pub origin_plugin: String,
     pub data: Value,
 }
@@ -924,7 +924,7 @@ pub async fn read_run_events(db_path: &Path, run_id: &str) -> Vec<DbEvent> {
     read_all_events(db_path)
         .await
         .into_iter()
-        .filter(|ev| ev.run_id == run_id)
+        .filter(|ev| ev.run_id.as_deref() == Some(run_id))
         .collect()
 }
 
@@ -1017,6 +1017,9 @@ pub fn assert_legal_run_event_order(events: &[DbEvent]) {
             "run.resumed" => {
                 assert_eq!(state, "suspended", "run.resumed must follow run.suspended");
                 state = "running";
+            }
+            "model.completed" => {
+                assert_eq!(state, "running", "model.completed must occur while running");
             }
             "message.completed" => {
                 assert_eq!(

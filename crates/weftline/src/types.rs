@@ -261,6 +261,7 @@ pub struct Turn {
     /// Provider reasoning, kept only to send back within the same run.
     pub reasoning: Option<String>,
     pub calls: Vec<ToolCall>,
+    pub usage: Option<Usage>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -422,10 +423,16 @@ pub struct ChatReply {
     pub usage: Option<Usage>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
-    pub prompt_tokens: u64,
-    pub completion_tokens: u64,
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
 }
 
 // ---------------------------------------------------------------- hooks
@@ -543,6 +550,10 @@ pub enum EventType {
     RunCancelled,
     #[serde(rename = "message.completed")]
     MessageCompleted,
+    #[serde(rename = "model.completed")]
+    ModelCompleted,
+    #[serde(rename = "session.reset")]
+    SessionReset,
     #[serde(rename = "tool.started")]
     ToolStarted,
     #[serde(rename = "tool.completed")]
@@ -550,7 +561,7 @@ pub enum EventType {
 }
 
 impl EventType {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::RunQueued,
         Self::RunStarted,
         Self::RunSuspended,
@@ -559,6 +570,8 @@ impl EventType {
         Self::RunFailed,
         Self::RunCancelled,
         Self::MessageCompleted,
+        Self::ModelCompleted,
+        Self::SessionReset,
         Self::ToolStarted,
         Self::ToolCompleted,
     ];
@@ -573,6 +586,8 @@ impl EventType {
             Self::RunFailed => "run.failed",
             Self::RunCancelled => "run.cancelled",
             Self::MessageCompleted => "message.completed",
+            Self::ModelCompleted => "model.completed",
+            Self::SessionReset => "session.reset",
             Self::ToolStarted => "tool.started",
             Self::ToolCompleted => "tool.completed",
         }
@@ -592,7 +607,7 @@ pub struct Event {
     pub time: Timestamp,
     pub agent: String,
     pub session: String,
-    pub run_id: RunId,
+    pub run_id: Option<RunId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
     pub data: Value,

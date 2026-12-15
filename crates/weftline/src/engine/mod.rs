@@ -742,8 +742,8 @@ impl Engine {
                         model = %agent.model,
                         elapsed_ms = millis(started),
                         first_text_ms = first_text.get(),
-                        prompt_tokens = reply.usage.as_ref().map(|u| u.prompt_tokens),
-                        completion_tokens = reply.usage.as_ref().map(|u| u.completion_tokens),
+                        prompt_tokens = reply.usage.and_then(|u| u.prompt_tokens),
+                        completion_tokens = reply.usage.and_then(|u| u.completion_tokens),
                         tool_calls = reply.calls.len(),
                         "model replied"
                     );

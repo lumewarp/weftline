@@ -24,7 +24,7 @@ use crate::types::{
     HookId, HookRecord, HookSlot, HookState, Injections, InputPart, JsonObject, MessageId, NewRun,
     PastRun, QualifiedTool, Run, RunError, RunId, RunImages, RunState, RunStatus, RunView,
     SessionKey, SubscribeFrom, Timestamp, ToolCall, ToolCallStatus, ToolImage, ToolResult, Turn,
-    WhenBusy,
+    Usage, WhenBusy,
 };
 
 use codec::{
@@ -120,7 +120,7 @@ async fn append_event(
     agent: &str,
     plugin: &str,
     session_name: &str,
-    run_id: &RunId,
+    run_id: Option<&RunId>,
     data: &Value,
 ) -> StoreResult<Cursor> {
     let now = format_timestamp(Utc::now());
@@ -134,7 +134,7 @@ async fn append_event(
     .bind(now)
     .bind(agent)
     .bind(session)
-    .bind(run_id.as_str())
+    .bind(run_id.map(RunId::as_str))
     .bind(plugin)
     .bind(data_json)
     .execute(&mut **tx)
@@ -219,7 +219,7 @@ async fn finalize_unfinished_calls(
             agent,
             plugin,
             session_name,
-            run_id,
+            Some(run_id),
             &json!({
                 "call_id": call_id,
                 "turn": turn,
@@ -236,7 +236,7 @@ async fn finalize_unfinished_calls(
 
 async fn load_turns_for_run(conn: &mut SqliteConnection, run_id: &str) -> StoreResult<Vec<Turn>> {
     let turn_rows = sqlx::query(
-        "SELECT turn_number, message_id, text, reasoning \
+        "SELECT turn_number, message_id, text, reasoning, usage_json \
          FROM turns \
          WHERE run_id = ?1 \
          ORDER BY turn_number ASC",
@@ -318,6 +318,8 @@ async fn load_turns_for_run(conn: &mut SqliteConnection, run_id: &str) -> StoreR
         let message_id: String = row.try_get("message_id").map_err(db_err)?;
         let text: Option<String> = row.try_get("text").map_err(db_err)?;
         let reasoning: Option<String> = row.try_get("reasoning").map_err(db_err)?;
+        let usage_json: Option<String> = row.try_get("usage_json").map_err(db_err)?;
+        let usage: Option<Usage> = usage_json.as_deref().map(from_json).transpose()?;
         let calls = calls_by_turn.remove(&number).unwrap_or_default();
 
         turns.push(Turn {
@@ -326,6 +328,7 @@ async fn load_turns_for_run(conn: &mut SqliteConnection, run_id: &str) -> StoreR
             text,
             reasoning,
             calls,
+            usage,
         });
     }
 
@@ -487,7 +490,7 @@ impl Store for SqliteStore {
             &new.agent,
             &new.plugin,
             &session_name,
-            &run_id,
+            Some(&run_id),
             &json!({}),
         )
         .await?;
@@ -562,7 +565,7 @@ impl Store for SqliteStore {
                     &agent,
                     &owner,
                     &session_name,
-                    run_id,
+                    Some(run_id),
                     &json!({}),
                 )
                 .await?;
@@ -640,15 +643,22 @@ impl Store for SqliteStore {
             return Ok(ResetSession::Busy);
         }
 
-        let max_seq: Option<i64> =
-            sqlx::query_scalar("SELECT MAX(seq) FROM runs WHERE plugin = ?1 AND session_name = ?2")
-                .bind(&session.plugin)
-                .bind(&session.name)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db_err)?;
+        let newest_run = sqlx::query(
+            "SELECT seq, agent FROM runs \
+             WHERE plugin = ?1 AND session_name = ?2 \
+             ORDER BY seq DESC \
+             LIMIT 1",
+        )
+        .bind(&session.plugin)
+        .bind(&session.name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
 
-        if let Some(max_seq) = max_seq {
+        let emitted_cursor = if let Some(row) = newest_run {
+            let max_seq: i64 = row.try_get("seq").map_err(db_err)?;
+            let agent: String = row.try_get("agent").map_err(db_err)?;
+
             sqlx::query("UPDATE sessions SET reset_after_seq = ?1 WHERE plugin = ?2 AND name = ?3")
                 .bind(max_seq)
                 .bind(&session.plugin)
@@ -656,9 +666,28 @@ impl Store for SqliteStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
-        }
 
+            let cursor = append_event(
+                &mut tx,
+                EventType::SessionReset,
+                &agent,
+                &session.plugin,
+                &session.name,
+                None,
+                &json!({}),
+            )
+            .await?;
+            Some(cursor)
+        } else {
+            None
+        };
+
+        fault::point("reset_session.before_commit");
         tx.commit().await.map_err(db_err)?;
+        fault::point("reset_session.after_commit");
+        if let Some(cursor) = emitted_cursor {
+            self.publish_cursor(cursor);
+        }
         Ok(ResetSession::Done)
     }
 
@@ -699,7 +728,7 @@ impl Store for SqliteStore {
             &agent,
             &plugin,
             &session_name,
-            run_id,
+            Some(run_id),
             &json!({}),
         )
         .await?;
@@ -978,15 +1007,17 @@ impl Store for SqliteStore {
         let plugin: String = row.try_get("plugin").map_err(db_err)?;
         let session_name: String = row.try_get("session_name").map_err(db_err)?;
 
+        let usage_json = reply.usage.as_ref().map(to_json).transpose()?;
         sqlx::query(
-            "INSERT INTO turns (run_id, turn_number, message_id, text, reasoning) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO turns (run_id, turn_number, message_id, text, reasoning, usage_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .bind(run_id.as_str())
         .bind(i64::from(turn))
         .bind(message_id.as_str())
         .bind(reply.text.as_deref())
         .bind(reply.reasoning.as_deref())
+        .bind(usage_json.as_deref())
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -1021,14 +1052,29 @@ impl Store for SqliteStore {
             });
         }
 
-        let emitted_cursor = if let Some(text) = reply.text.as_deref().filter(|t| !t.is_empty()) {
-            let cursor = append_event(
+        let mut emitted_cursor = append_event(
+            &mut tx,
+            EventType::ModelCompleted,
+            &agent,
+            &plugin,
+            &session_name,
+            Some(run_id),
+            &json!({
+                "message_id": message_id,
+                "turn": turn,
+                "usage": reply.usage,
+            }),
+        )
+        .await?;
+
+        if let Some(text) = reply.text.as_deref().filter(|t| !t.is_empty()) {
+            emitted_cursor = append_event(
                 &mut tx,
                 EventType::MessageCompleted,
                 &agent,
                 &plugin,
                 &session_name,
-                run_id,
+                Some(run_id),
                 &json!({
                     "message_id": message_id,
                     "turn": turn,
@@ -1036,17 +1082,12 @@ impl Store for SqliteStore {
                 }),
             )
             .await?;
-            Some(cursor)
-        } else {
-            None
-        };
+        }
 
         fault::point("record_reply.before_commit");
         tx.commit().await.map_err(db_err)?;
         fault::point("record_reply.after_commit");
-        if let Some(cursor) = emitted_cursor {
-            self.publish_cursor(cursor);
-        }
+        self.publish_cursor(emitted_cursor);
 
         Ok(Turn {
             number: turn,
@@ -1054,6 +1095,7 @@ impl Store for SqliteStore {
             text: reply.text.clone(),
             reasoning: reply.reasoning.clone(),
             calls,
+            usage: reply.usage,
         })
     }
 
@@ -1175,7 +1217,7 @@ impl Store for SqliteStore {
             &agent,
             &plugin,
             &session_name,
-            &run_id,
+            Some(&run_id),
             &json!({
                 "call_id": call_id,
                 "turn": turn,
@@ -1269,7 +1311,7 @@ impl Store for SqliteStore {
             &agent,
             &plugin,
             &session_name,
-            &run_id,
+            Some(&run_id),
             &json!({
                 "call_id": call_id,
                 "turn": turn,
@@ -1342,7 +1384,7 @@ impl Store for SqliteStore {
             &agent,
             &plugin,
             &session_name,
-            run_id,
+            Some(run_id),
             &json!({ "text": final_text }),
         )
         .await?;
@@ -1393,7 +1435,7 @@ impl Store for SqliteStore {
             &agent,
             &plugin,
             &session_name,
-            run_id,
+            Some(run_id),
             &json!({
                 "code": error.code,
                 "message": error.message,
@@ -1443,7 +1485,7 @@ impl Store for SqliteStore {
             &agent,
             &plugin,
             &session_name,
-            run_id,
+            Some(run_id),
             &json!({}),
         )
         .await?;
@@ -1617,7 +1659,7 @@ impl Store for SqliteStore {
                     &agent,
                     &plugin,
                     &session_name,
-                    &run_id,
+                    Some(&run_id),
                     &json!({
                         "hook_id": hook_id,
                         "expires_at": expires_at,
@@ -1937,7 +1979,7 @@ impl Store for SqliteStore {
             "SELECT e.cursor, e.kind, e.time, e.agent, e.session, e.run_id, \
                     e.origin_plugin, e.data_json, r.metadata_json \
              FROM events e \
-             JOIN runs r ON r.id = e.run_id \
+             LEFT JOIN runs r ON r.id = e.run_id \
              WHERE e.cursor > ",
         );
         qb.push_bind(after);
@@ -2000,7 +2042,7 @@ impl Store for SqliteStore {
             let time_str: String = row.try_get("time").map_err(db_err)?;
             let agent: String = row.try_get("agent").map_err(db_err)?;
             let session: String = row.try_get("session").map_err(db_err)?;
-            let run_id: String = row.try_get("run_id").map_err(db_err)?;
+            let run_id: Option<String> = row.try_get("run_id").map_err(db_err)?;
             let origin_plugin: String = row.try_get("origin_plugin").map_err(db_err)?;
             let data_json: String = row.try_get("data_json").map_err(db_err)?;
             let metadata_json: Option<String> = row.try_get("metadata_json").map_err(db_err)?;
@@ -2029,7 +2071,7 @@ impl Store for SqliteStore {
                 time: parse_timestamp(&time_str)?,
                 agent,
                 session,
-                run_id: RunId(run_id),
+                run_id: run_id.map(RunId),
                 metadata,
                 data,
             });

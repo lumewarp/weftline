@@ -113,6 +113,8 @@ pub(crate) fn parse_event_type(text: &str) -> StoreResult<EventType> {
         "run.failed" => Ok(EventType::RunFailed),
         "run.cancelled" => Ok(EventType::RunCancelled),
         "message.completed" => Ok(EventType::MessageCompleted),
+        "model.completed" => Ok(EventType::ModelCompleted),
+        "session.reset" => Ok(EventType::SessionReset),
         "tool.started" => Ok(EventType::ToolStarted),
         "tool.completed" => Ok(EventType::ToolCompleted),
         other => Err(corrupt_err(format!("unknown event type: {other}"))),

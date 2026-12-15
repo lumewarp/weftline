@@ -512,10 +512,12 @@ async fn full_agent_loop_lifecycle_events_and_stale_state() {
         vec![
             EventType::RunQueued,
             EventType::RunStarted,
+            EventType::ModelCompleted,
             EventType::MessageCompleted,
             EventType::ToolStarted,
             EventType::ToolCompleted,
             EventType::ToolCompleted,
+            EventType::ModelCompleted,
             EventType::MessageCompleted,
             EventType::RunCompleted,
         ]
@@ -529,17 +531,21 @@ async fn full_agent_loop_lifecycle_events_and_stale_state() {
     }
     assert_eq!(
         own_events.events[2].data,
-        json!({ "message_id": msg1, "turn": 1, "text": "Searching..." })
+        json!({ "message_id": msg1, "turn": 1, "usage": null })
     );
     assert_eq!(
         own_events.events[3].data,
-        json!({ "call_id": call1, "turn": 1, "tool": "music.play", "arguments": { "song": "blue" } })
+        json!({ "message_id": msg1, "turn": 1, "text": "Searching..." })
     );
     assert_eq!(
         own_events.events[4].data,
+        json!({ "call_id": call1, "turn": 1, "tool": "music.play", "arguments": { "song": "blue" } })
+    );
+    assert_eq!(
+        own_events.events[5].data,
         json!({ "call_id": call1, "turn": 1, "tool": "music.play", "outcome": "ok", "text": "playing blue" })
     );
-    assert_eq!(own_events.events[7].data, json!({ "text": "All done!" }));
+    assert_eq!(own_events.events[9].data, json!({ "text": "All done!" }));
 
     // Observer plugin sees events for observed agent, WITHOUT metadata.
     let obs_events = store
@@ -1539,25 +1545,26 @@ async fn fail_run_and_finish_tool_while_cancelling_and_null_final_text() {
         )
         .await
         .unwrap();
-    // record_reply had text: None so no message.completed was emitted.
+    // record_reply had text: None so no message.completed was emitted, only model.completed.
     let kinds: Vec<EventType> = evs.events.iter().map(|e| e.kind).collect();
     assert_eq!(
         kinds,
         vec![
             EventType::RunQueued,
             EventType::RunStarted,
+            EventType::ModelCompleted,
             EventType::ToolStarted,
             EventType::ToolCompleted,
             EventType::RunFailed,
         ]
     );
-    let completed = &evs.events[3].data;
-    assert_eq!(completed["call_id"], evs.events[2].data["call_id"]);
+    let completed = &evs.events[4].data;
+    assert_eq!(completed["call_id"], evs.events[3].data["call_id"]);
     assert_eq!(completed["turn"], json!(1));
     assert_eq!(completed["tool"], json!("svc.a"));
     assert_eq!(completed["outcome"], json!("unknown"));
     assert_eq!(
-        evs.events[4].data,
+        evs.events[5].data,
         json!({ "code": "llm_error", "message": "upstream 500" })
     );
 
@@ -1898,4 +1905,448 @@ async fn old_database_with_0001_and_0002_upgrades_to_0003() {
     let history = store.history(&new, 10).await.unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].turns[0].calls[0].id.as_str(), "call_old");
+}
+
+#[tokio::test]
+async fn old_database_with_0001_to_0003_upgrades_to_0004() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use weftline::types::Usage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_0003.sqlite");
+    let old_migrations_dir = dir.path().join("old_migrations");
+    std::fs::create_dir_all(&old_migrations_dir).unwrap();
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in [
+        "0001_init.sql",
+        "0002_frozen_call_settings.sql",
+        "0003_tool_result_images.sql",
+    ] {
+        std::fs::copy(
+            manifest_dir.join("migrations").join(file),
+            old_migrations_dir.join(file),
+        )
+        .unwrap();
+    }
+
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    let migrator = sqlx::migrate::Migrator::new(old_migrations_dir)
+        .await
+        .unwrap();
+    migrator.run(&pool).await.unwrap();
+
+    // Seed two runs (one completed with terminal event, one failed with terminal event),
+    // real events, and a subscription acked mid-log.
+    sqlx::query(
+        "INSERT INTO sessions (plugin, name, reset_after_seq) VALUES ('discord', 's-up', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id, plugin, agent, session_name, request_id, fingerprint, \
+                           input_json, context_json, metadata_json, status, before_done, final_text) \
+         VALUES ('run_1', 'discord', 'bot', 's-up', 'req_1', 'fp_1', \
+                 '[{\"type\":\"text\",\"text\":\"first\"}]', '{}', '{\"k\":1}', 'completed', 1, 'done 1'), \
+                ('run_2', 'discord', 'bot', 's-up', 'req_2', 'fp_2', \
+                 '[{\"type\":\"text\",\"text\":\"second\"}]', '{}', NULL, 'failed', 1, NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO turns (run_id, turn_number, message_id, text) \
+         VALUES ('run_1', 1, 'msg_1', 'done 1')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (kind, run_id, data) in [
+        ("run.queued", "run_1", "{}"),
+        ("run.started", "run_1", "{}"),
+        (
+            "message.completed",
+            "run_1",
+            r#"{"message_id":"msg_1","turn":1,"text":"done 1"}"#,
+        ),
+        ("run.completed", "run_1", r#"{"text":"done 1"}"#),
+        ("run.queued", "run_2", "{}"),
+        ("run.started", "run_2", "{}"),
+        (
+            "run.failed",
+            "run_2",
+            r#"{"code":"llm_error","message":"boom"}"#,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO events (kind, time, agent, session, run_id, origin_plugin, data_json) \
+             VALUES (?1, '2026-12-12T00:00:00.000000000Z', 'bot', 'discord/s-up', ?2, 'discord', ?3)",
+        )
+        .bind(kind)
+        .bind(run_id)
+        .bind(data)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO subscriptions (plugin, name, filter, acked_cursor) \
+         VALUES ('discord', 'sub-1', '{\"origin\":\"self\"}', 3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Open with new code -> applies 0004.
+    let store = SqliteStore::open(&db_path).await.unwrap();
+
+    // 1. Same events and cursors preserved.
+    let all = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: Vec::new(),
+                agents: None,
+                types: None,
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    let cursors: Vec<Cursor> = all.events.iter().map(|e| e.cursor).collect();
+    assert_eq!(cursors, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(all.events[0].run_id, Some(RunId("run_1".into())));
+    assert_eq!(all.events[0].metadata, Some(json!({ "k": 1 })));
+    assert_eq!(all.events[6].kind, EventType::RunFailed);
+
+    // 2. Old turn loads with usage == None.
+    let run1 = store.load_run(&RunId("run_1".into())).await.unwrap();
+    assert_eq!(run1.turns.len(), 1);
+    assert_eq!(run1.turns[0].usage, None);
+
+    // 3. Subscription continues from its acked cursor.
+    let sub = store
+        .open_subscription(
+            "discord",
+            "sub-1",
+            "{\"origin\":\"self\"}",
+            SubscribeFrom::Now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sub, OpenSubscription::Open { acked: 3 });
+    let after_ack = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: Vec::new(),
+                agents: None,
+                types: None,
+            },
+            3,
+            100,
+        )
+        .await
+        .unwrap();
+    let after_cursors: Vec<Cursor> = after_ack.events.iter().map(|e| e.cursor).collect();
+    assert_eq!(after_cursors, vec![4, 5, 6, 7]);
+
+    // 4. Trigger and indexes still exist and enforce no-event-after-terminal.
+    let verify_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&db_path)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    let idx_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+         WHERE type = 'index' AND name IN ('idx_events_run_id', 'idx_events_terminal')",
+    )
+    .fetch_one(&verify_pool)
+    .await
+    .unwrap();
+    assert_eq!(idx_count, 2);
+    let trigger_err = sqlx::query(
+        "INSERT INTO events (kind, time, agent, session, run_id, origin_plugin, data_json) \
+         VALUES ('model.completed', '2026-12-12T00:00:01.000000000Z', 'bot', 'discord/s-up', 'run_1', 'discord', '{}')",
+    )
+    .execute(&verify_pool)
+    .await
+    .expect_err("trigger must forbid events after terminal event");
+    assert!(
+        trigger_err
+            .to_string()
+            .contains("cannot append event after terminal event for run"),
+        "unexpected error: {trigger_err}"
+    );
+    verify_pool.close().await;
+
+    // 5. New events (session.reset with NULL run_id + new run) get strictly increasing cursors > 7.
+    let session = SessionKey {
+        plugin: "discord".into(),
+        name: "s-up".into(),
+    };
+    assert_eq!(
+        store.reset_session(&session).await.unwrap(),
+        ResetSession::Done
+    );
+    let r3 = create_ok(&store, new_run("discord", "bot", Some("s-up"), "req_3")).await;
+    store.begin_run(&r3.id).await.unwrap();
+    store.finish_before(&r3.id).await.unwrap();
+    let u = Usage {
+        prompt_tokens: Some(11),
+        completion_tokens: Some(7),
+        cached_tokens: Some(0),
+        reasoning_tokens: None,
+    };
+    let t = store
+        .record_reply(
+            &r3.id,
+            1,
+            &MessageId::generate(),
+            &ChatReply {
+                text: Some("hi".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: Some(u),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.usage, Some(u));
+
+    let new_events = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: Vec::new(),
+                agents: None,
+                types: None,
+            },
+            7,
+            100,
+        )
+        .await
+        .unwrap();
+    let new_cursors: Vec<Cursor> = new_events.events.iter().map(|e| e.cursor).collect();
+    assert_eq!(new_cursors, vec![8, 9, 10, 11, 12]);
+    assert_eq!(new_events.events[0].kind, EventType::SessionReset);
+    assert_eq!(new_events.events[0].run_id, None);
+    assert_eq!(new_events.events[0].metadata, None);
+    assert_eq!(new_events.events[3].kind, EventType::ModelCompleted);
+    assert_eq!(new_events.events[4].kind, EventType::MessageCompleted);
+}
+
+#[tokio::test]
+async fn model_completed_and_session_reset_events_visibility_and_wakeups() {
+    use weftline::types::Usage;
+
+    let (_dir, store) = open_temp_store().await;
+    let mut cursor_rx = store.watch_cursor();
+
+    let session = SessionKey {
+        plugin: "discord".into(),
+        name: "s-ev".into(),
+    };
+
+    // reset_session on unknown session returns NotFound and emits nothing.
+    let before = *cursor_rx.borrow_and_update();
+    assert_eq!(
+        store.reset_session(&session).await.unwrap(),
+        ResetSession::NotFound
+    );
+    assert_eq!(*cursor_rx.borrow_and_update(), before);
+
+    // Start a run with metadata so we can check tool-call-only wakeup and busy reset.
+    let mut req = new_run("discord", "bot", Some("s-ev"), "req-ev-1");
+    req.metadata = Some(json!({ "trace": "t1" }));
+    let r1 = create_ok(&store, req).await;
+    store.begin_run(&r1.id).await.unwrap();
+    store.finish_before(&r1.id).await.unwrap();
+
+    // reset_session while active returns Busy and emits nothing.
+    let before_busy = *cursor_rx.borrow_and_update();
+    assert_eq!(
+        store.reset_session(&session).await.unwrap(),
+        ResetSession::Busy
+    );
+    assert_eq!(*cursor_rx.borrow_and_update(), before_busy);
+
+    // Tool-call-only reply (text: None) emits ONLY model.completed and wakes subscribers.
+    let usage_t1 = Usage {
+        prompt_tokens: Some(50),
+        completion_tokens: Some(10),
+        cached_tokens: Some(0),
+        reasoning_tokens: Some(4),
+    };
+    let msg1 = MessageId::generate();
+    let t1 = store
+        .record_reply(
+            &r1.id,
+            1,
+            &msg1,
+            &ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![ModelToolCall {
+                    id: "c1".into(),
+                    name: "svc__op".into(),
+                    arguments: "{}".into(),
+                }],
+                usage: Some(usage_t1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1.usage, Some(usage_t1));
+    let after_t1 = *cursor_rx.borrow_and_update();
+    assert!(
+        after_t1 > before_busy,
+        "watch_cursor must advance when model.completed is the only event"
+    );
+
+    // Finish tool and record turn 2 with text + null usage.
+    store
+        .finish_tool(
+            &t1.calls[0].id,
+            "svc.op",
+            &ToolResult::text(ToolOutcome::Ok, "ok"),
+        )
+        .await
+        .unwrap();
+    let msg2 = MessageId::generate();
+    let t2 = store
+        .record_reply(
+            &r1.id,
+            2,
+            &msg2,
+            &ChatReply {
+                text: Some("done".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t2.usage, None);
+    store.complete_run(&r1.id).await.unwrap();
+
+    // Verify stored turn usage persists in load_run.
+    let loaded = store.load_run(&r1.id).await.unwrap();
+    assert_eq!(loaded.turns[0].usage, Some(usage_t1));
+    assert_eq!(loaded.turns[1].usage, None);
+
+    // Now reset succeeds, emits session.reset, and wakes subscribers.
+    let before_reset = *cursor_rx.borrow_and_update();
+    assert_eq!(
+        store.reset_session(&session).await.unwrap(),
+        ResetSession::Done
+    );
+    let after_reset = *cursor_rx.borrow_and_update();
+    assert!(
+        after_reset > before_reset,
+        "watch_cursor must advance on session.reset"
+    );
+
+    // Owner sees both model.completed events and session.reset.
+    let own = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: Vec::new(),
+                agents: None,
+                types: Some(vec![EventType::ModelCompleted, EventType::SessionReset]),
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(own.events.len(), 3);
+    assert_eq!(own.events[0].kind, EventType::ModelCompleted);
+    assert_eq!(own.events[0].run_id, Some(r1.id.clone()));
+    assert_eq!(own.events[0].metadata, Some(json!({ "trace": "t1" })));
+    assert_eq!(
+        own.events[0].data,
+        json!({
+            "message_id": msg1,
+            "turn": 1,
+            "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 10,
+                "cached_tokens": 0,
+                "reasoning_tokens": 4,
+            }
+        })
+    );
+    assert_eq!(own.events[1].kind, EventType::ModelCompleted);
+    assert_eq!(
+        own.events[1].data,
+        json!({ "message_id": msg2, "turn": 2, "usage": null })
+    );
+    assert_eq!(own.events[2].kind, EventType::SessionReset);
+    assert_eq!(own.events[2].agent, "bot");
+    assert_eq!(own.events[2].session, "discord/s-ev");
+    assert_eq!(own.events[2].run_id, None);
+    assert_eq!(own.events[2].metadata, None);
+    assert_eq!(own.events[2].data, json!({}));
+
+    // Observer of `bot` sees all three, without metadata.
+    let observer = store
+        .read_events(
+            "auditor",
+            &EventFilter {
+                own: false,
+                observe: vec!["bot".into()],
+                agents: None,
+                types: Some(vec![EventType::ModelCompleted, EventType::SessionReset]),
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(observer.events.len(), 3);
+    for ev in &observer.events {
+        assert_eq!(ev.metadata, None);
+    }
+    assert_eq!(observer.events[2].kind, EventType::SessionReset);
+    assert_eq!(observer.events[2].run_id, None);
+
+    // Other plugin (neither owner nor observing `bot`) sees nothing.
+    let other = store
+        .read_events(
+            "stranger",
+            &EventFilter {
+                own: true,
+                observe: vec!["other-agent".into()],
+                agents: None,
+                types: None,
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    assert!(other.events.is_empty());
 }

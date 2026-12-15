@@ -143,6 +143,16 @@ pub(crate) fn parse_filter(
                             matched.push(EventType::MessageCompleted);
                         }
                     }
+                    "model.*" => {
+                        if seen.insert(EventType::ModelCompleted) {
+                            matched.push(EventType::ModelCompleted);
+                        }
+                    }
+                    "session.*" => {
+                        if seen.insert(EventType::SessionReset) {
+                            matched.push(EventType::SessionReset);
+                        }
+                    }
                     "tool.*" => {
                         for kind in [EventType::ToolStarted, EventType::ToolCompleted] {
                             if seen.insert(kind) {
@@ -199,6 +209,8 @@ fn parse_exact_event_type(s: &str) -> Option<EventType> {
         "run.failed" => Some(EventType::RunFailed),
         "run.cancelled" => Some(EventType::RunCancelled),
         "message.completed" => Some(EventType::MessageCompleted),
+        "model.completed" => Some(EventType::ModelCompleted),
+        "session.reset" => Some(EventType::SessionReset),
         "tool.started" => Some(EventType::ToolStarted),
         "tool.completed" => Some(EventType::ToolCompleted),
         _ => None,

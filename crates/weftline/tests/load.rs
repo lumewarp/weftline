@@ -269,8 +269,9 @@ agents:
     for ev in &all_events {
         match ev.kind.as_str() {
             "run.started" => {
-                started_cursor.insert(ev.run_id.clone(), ev.cursor);
-                let uid = &run_to_user[&ev.run_id];
+                let run_id = ev.run_id.as_ref().expect("run.started has run_id");
+                started_cursor.insert(run_id.clone(), ev.cursor);
+                let uid = &run_to_user[run_id];
                 let count = active_by_user.entry(uid.clone()).or_insert(0);
                 *count += 1;
                 assert!(
@@ -279,8 +280,9 @@ agents:
                 );
             }
             "run.completed" | "run.failed" | "run.cancelled" => {
-                completed_cursor.insert(ev.run_id.clone(), ev.cursor);
-                let uid = &run_to_user[&ev.run_id];
+                let run_id = ev.run_id.as_ref().expect("terminal event has run_id");
+                completed_cursor.insert(run_id.clone(), ev.cursor);
+                let uid = &run_to_user[run_id];
                 if let Some(count) = active_by_user.get_mut(uid) {
                     *count -= 1;
                 }
@@ -945,7 +947,9 @@ agents:
     let all_events = read_all_events(core.db_path()).await;
     let mut by_run: HashMap<String, Vec<common::DbEvent>> = HashMap::new();
     for ev in all_events {
-        by_run.entry(ev.run_id.clone()).or_default().push(ev);
+        if let Some(run_id) = ev.run_id.clone() {
+            by_run.entry(run_id).or_default().push(ev);
+        }
     }
     assert_eq!(by_run.len(), NUM_RUNS);
     for rid in &run_ids {

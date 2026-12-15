@@ -716,8 +716,10 @@ async fn usage_chunk_empty_choices_and_usage_only_stream() {
     assert_eq!(
         r1.usage,
         Some(Usage {
-            prompt_tokens: 12,
-            completion_tokens: 5
+            prompt_tokens: Some(12),
+            completion_tokens: Some(5),
+            cached_tokens: None,
+            reasoning_tokens: None,
         })
     );
 
@@ -730,8 +732,10 @@ async fn usage_chunk_empty_choices_and_usage_only_stream() {
     assert_eq!(
         r2.usage,
         Some(Usage {
-            prompt_tokens: 3,
-            completion_tokens: 0
+            prompt_tokens: Some(3),
+            completion_tokens: Some(0),
+            cached_tokens: None,
+            reasoning_tokens: None,
         })
     );
 
@@ -1458,5 +1462,74 @@ async fn tool_call_index_minus_one_means_no_index() {
     assert_eq!(
         calls,
         [("c1", "a", r#"{"k":1}"#), ("c2", "a", r#"{"k":2}"#)]
+    );
+}
+
+#[tokio::test]
+async fn usage_details_cached_reasoning_zero_vs_null_and_missing() {
+    let sse_full = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":40,\"audio_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":10}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let sse_zeros_and_nulls = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":null,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":null}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let sse_null_details = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"c\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":null,\"completion_tokens_details\":null}}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    let server = FakeServer::start(vec![
+        Handler::Raw(sse_response(sse_full)),
+        Handler::Raw(sse_response(sse_zeros_and_nulls)),
+        Handler::Raw(sse_response(sse_null_details)),
+    ])
+    .await;
+    let client = make_client(make_settings(server.base_url.clone()));
+
+    let r1 = client
+        .chat(simple_request(), &|_| {}, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        r1.usage,
+        Some(Usage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(25),
+            cached_tokens: Some(40),
+            reasoning_tokens: Some(10),
+        })
+    );
+
+    let r2 = client
+        .chat(simple_request(), &|_| {}, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        r2.usage,
+        Some(Usage {
+            prompt_tokens: Some(0),
+            completion_tokens: None,
+            cached_tokens: Some(0),
+            reasoning_tokens: None,
+        })
+    );
+
+    let r3 = client
+        .chat(simple_request(), &|_| {}, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        r3.usage,
+        Some(Usage {
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            reasoning_tokens: None,
+        })
     );
 }

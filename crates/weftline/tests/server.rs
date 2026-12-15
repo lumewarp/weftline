@@ -2052,3 +2052,185 @@ async fn drop_call_hook_cleans_up_and_delta_visibility_rules() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn ws_observer_and_own_view_and_filters_for_model_completed_and_session_reset() {
+    use weftline::types::Usage;
+
+    timeout(Duration::from_secs(15), async {
+        let h = Harness::start().await;
+
+        // Owner (`discord`) subscribes with wildcard filter `model.*` and `session.*`,
+        // plus a second subscription with omitted `types` (must get everything).
+        let (mut owner, _) = h.connect_initialized("tok-discord", &[]).await;
+        owner
+            .call(
+                "events.subscribe",
+                json!({
+                    "name": "wild",
+                    "from": "earliest",
+                    "filter": { "origin": "self", "types": ["model.*", "session.*"] }
+                }),
+            )
+            .await
+            .unwrap();
+        owner
+            .call(
+                "events.subscribe",
+                json!({
+                    "name": "exact",
+                    "from": "earliest",
+                    "filter": { "origin": "self", "types": ["model.completed", "session.reset"] }
+                }),
+            )
+            .await
+            .unwrap();
+        owner
+            .call(
+                "events.subscribe",
+                json!({
+                    "name": "all",
+                    "from": "earliest",
+                    "filter": { "origin": "self" }
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Observer (`observer` observes `bot`) subscribes with `origin: "any"`.
+        let (mut obs, _) = h.connect_initialized("tok-observer", &[]).await;
+        obs.call(
+            "events.subscribe",
+            json!({
+                "name": "obs-ms",
+                "from": "earliest",
+                "filter": { "origin": "any", "types": ["model.*", "session.*"] }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Create a run with metadata, record a reply with usage, complete it, and reset the session.
+        let run_id = write_store_run(
+            &h.store,
+            "discord",
+            "bot",
+            "s-ws",
+            "ws-req-1",
+            Some(json!({ "client_turn": "7" })),
+        )
+        .await;
+        h.store.begin_run(&run_id).await.unwrap();
+        h.store.finish_before(&run_id).await.unwrap();
+        let msg_id = MessageId("msg_ws_1".into());
+        h.store
+            .record_reply(
+                &run_id,
+                1,
+                &msg_id,
+                &ChatReply {
+                    text: None,
+                    reasoning: None,
+                    calls: Vec::new(),
+                    usage: Some(Usage {
+                        prompt_tokens: Some(77),
+                        completion_tokens: Some(12),
+                        cached_tokens: Some(0),
+                        reasoning_tokens: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        h.store.complete_run(&run_id).await.unwrap();
+        h.store
+            .reset_session(&SessionKey {
+                plugin: "discord".into(),
+                name: "s-ws".into(),
+            })
+            .await
+            .unwrap();
+
+        // Collect owner notifications across the 3 subscriptions:
+        // wild: 2 (model.completed, session.reset)
+        // exact: 2 (model.completed, session.reset)
+        // all: 5 (run.queued, run.started, model.completed, run.completed, session.reset)
+        let mut by_sub: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for _ in 0..9 {
+            let n = owner.next_notification().await;
+            assert_eq!(n["method"], "event");
+            let sub = n["params"]["subscription"].as_str().unwrap().to_owned();
+            by_sub.entry(sub).or_default().push(n["params"].clone());
+        }
+
+        for sub_name in ["wild", "exact"] {
+            let evs = &by_sub[sub_name];
+            assert_eq!(evs.len(), 2, "sub={sub_name}");
+            assert_eq!(evs[0]["type"], "model.completed");
+            assert_eq!(evs[0]["run_id"], run_id.as_str());
+            assert_eq!(evs[0]["metadata"], json!({ "client_turn": "7" }));
+            assert_eq!(
+                evs[0]["data"],
+                json!({
+                    "message_id": "msg_ws_1",
+                    "turn": 1,
+                    "usage": {
+                        "prompt_tokens": 77,
+                        "completion_tokens": 12,
+                        "cached_tokens": 0,
+                        "reasoning_tokens": null,
+                    }
+                })
+            );
+
+            assert_eq!(evs[1]["type"], "session.reset");
+            assert_eq!(evs[1]["agent"], "bot");
+            assert_eq!(evs[1]["session"], "discord/s-ws");
+            assert_eq!(evs[1]["run_id"], Value::Null);
+            assert!(evs[1].get("metadata").is_none());
+            assert_eq!(evs[1]["data"], json!({}));
+        }
+        let all_types: Vec<&str> = by_sub["all"]
+            .iter()
+            .map(|e| e["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            all_types,
+            vec![
+                "run.queued",
+                "run.started",
+                "model.completed",
+                "run.completed",
+                "session.reset",
+            ]
+        );
+
+        // Observer receives both events, with metadata stripped from model.completed
+        // and run_id: null / no metadata on session.reset.
+        let obs_mc = obs.next_notification().await;
+        assert_eq!(obs_mc["params"]["type"], "model.completed");
+        assert_eq!(obs_mc["params"]["run_id"], run_id.as_str());
+        assert!(obs_mc["params"].get("metadata").is_none());
+        assert_eq!(
+            obs_mc["params"]["data"]["usage"],
+            json!({
+                "prompt_tokens": 77,
+                "completion_tokens": 12,
+                "cached_tokens": 0,
+                "reasoning_tokens": null,
+            })
+        );
+
+        let obs_sr = obs.next_notification().await;
+        assert_eq!(obs_sr["params"]["type"], "session.reset");
+        assert_eq!(obs_sr["params"]["agent"], "bot");
+        assert_eq!(obs_sr["params"]["session"], "discord/s-ws");
+        assert_eq!(obs_sr["params"]["run_id"], Value::Null);
+        assert!(obs_sr["params"].get("metadata").is_none());
+        assert_eq!(obs_sr["params"]["data"], json!({}));
+
+        h.shutdown().await;
+    })
+    .await
+    .unwrap();
+}

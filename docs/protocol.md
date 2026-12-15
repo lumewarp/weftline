@@ -243,7 +243,7 @@ Core delivers matching events as JSON-RPC notifications:
 }
 ```
 
-`filter` supports `origin` (`self` or `any`), `agents`, and `types`. `types` accepts exact event names and prefix patterns including `run.*`, `message.*`, `tool.*`, and, for the reserved events below, `model.*` and `session.*`. By default, plugins only receive events for their own runs. Observing runs triggered by other plugins requires listing those agents in `plugins.<name>.observe`—this grants **read-only event access** and does not allow continuing the session.
+`filter` supports `origin` (`self` or `any`), `agents`, and `types`. `types` accepts exact event names and prefix patterns including `run.*`, `message.*`, `model.*`, `session.*`, and `tool.*`. By default, plugins only receive events for their own runs. Observing runs triggered by other plugins requires listing those agents in `plugins.<name>.observe`—this grants **read-only event access** and does not allow continuing the session.
 
 Observed events from other plugins strip `metadata`, `context`, `bind` parameters, and hook-injected text. Observers see output messages, model-supplied tool arguments, and tool outcomes. On a plugin's own runs, `tool.started` reflects the actual executed arguments (including `mutate` hook changes).
 
@@ -267,8 +267,8 @@ Observed events from other plugins strip `metadata`, `context`, `bind` parameter
 | `run.completed`, `run.failed`, `run.cancelled` | Terminal events (exactly one per run) |
 | `message.delta` | Streaming text chunk. **Not persisted, no `cursor`, never replayed.** Sent only after caught-up replay finishes. |
 | `message.completed` | Authoritative full message; supersedes deltas with the same `message_id`. After a core restart, core re-queries the LLM with a new `message_id` and prior partial deltas never complete. |
-| `model.completed` (**Reserved**) | One for each stored model reply, in the same transaction and before `message.completed` |
-| `session.reset` (**Reserved**) | Session history reset succeeded |
+| `model.completed` | One for each stored model reply, in the same transaction and before `message.completed` |
+| `session.reset` | Session history reset succeeded |
 | `run.steered` (**Reserved**) | A steered message entered a model request for the first time |
 | `tool.started` | Committed to SQLite immediately before calling MCP |
 | `tool.completed` | `outcome` is `ok`, `error`, `blocked`, `cancelled`, or `unknown` |
@@ -283,8 +283,8 @@ Every `tool.started` is paired with a `tool.completed` prior to the terminal run
 | `run.completed` | `text` (final assistant message, may be `null`) |
 | `run.failed` | `code`, `message` |
 | `message.*` | `message_id`, `turn`, `text` (`delta` contains incremental text only) |
-| `model.completed` (**Reserved**) | `message_id`, `turn`, `usage` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`; unknown values are `null`; `null` when the endpoint reported none) |
-| `session.reset` (**Reserved**) | `{}`; `run_id` is `null`, no `metadata` |
+| `model.completed` | `message_id`, `turn`, `usage` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`; unknown values are `null`; `null` when the endpoint reported none) |
+| `session.reset` | `{}`; `run_id` is `null`, no `metadata` |
 | `run.steered` (**Reserved**) | `request_id`, `turn` (observers see only `turn`) |
 | `tool.started` | `call_id`, `turn`, `tool`, `arguments` |
 | `tool.completed` | `call_id`, `turn`, `tool`, `outcome`, `text` (text markers only; no image bytes) |
@@ -656,6 +656,6 @@ Before accepting new work, core recovers incomplete runs from SQLite: expired ho
 - Real-time audio or video streaming
 - Plugin-replaceable agent loops, LLM providers, or storage engines (extended via Rust traits in core)
 - Multi-replica core sharing a single database
-- Reserved protocol features: `model.before` hooks (including replacement storage and `hook.read`), `model.completed`, `session.reset`, and `run.steered` events, `when_busy: "steer"`, and user image inputs with `POST /v1/blobs`
+- Reserved protocol features: `model.before` hooks (including replacement storage and `hook.read`), `run.steered` events, `when_busy: "steer"`, and user image inputs with `POST /v1/blobs`
 - `model.before` gates (`mode: gate`) and spending caps
 - Automatic event retention pruning (all records are retained in v1); uploaded blobs not used by a run are deleted after one hour (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved))
