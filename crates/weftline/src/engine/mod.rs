@@ -3,6 +3,7 @@
 mod prompt;
 mod step;
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -19,16 +20,20 @@ use crate::ports::{
     Accepted, ApiError, CancelRun, CoreApi, CreateRun, DeltaSender, HookRunner, LlmClient,
     LlmError, ModelBefore, ResetSession, ResolveHook, RunBefore, RunExecutor, RunExit, Scheduler,
     SteerPolicy, Store, StoreError, StoreResult, ToolBefore, ToolInvocation, ToolProvider,
+    UploadBlob,
 };
 use crate::settings::{AgentSettings, AgentToolSettings, Replay, Settings};
 use crate::types::{
-    CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, HookMode, HookPoint,
-    HookReadPage, JsonObject, MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, MessageId,
-    ModelBeforeReason, NewRun, QualifiedTool, Run, RunError, RunId, RunImages, RunState, RunStatus,
-    RunView, SessionKey, ToolCall, ToolOutcome, ToolResult, ToolSpec, WhenBusy,
+    BlobId, BlobMeta, CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, HookMode,
+    HookPoint, HookReadPage, JsonObject, MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, MessageId,
+    ModelBeforeReason, NewRun, PastRun, QualifiedTool, Run, RunError, RunId, RunImages, RunState,
+    RunStatus, RunView, SessionKey, SessionReplacement, ToolCall, ToolOutcome, ToolResult,
+    ToolSpec, WhenBusy,
 };
 
-use self::prompt::{build_messages, prepare_tool_result};
+use self::prompt::{
+    ImageCandidate, RequestImages, build_messages, collect_image_candidates, prepare_tool_result,
+};
 use self::step::{NextStep, find_configured_tool, next_step};
 
 const MAX_CONSECUTIVE_DB_FAILURES: u32 = 5;
@@ -252,6 +257,146 @@ impl Engine {
             .models
             .get(model)
             .is_some_and(|cfg| cfg.vision)
+    }
+
+    /// Selects user and tool images for one model request under the unified
+    /// count and byte budget, reading only metadata first and loading bytes
+    /// solely for the images that will be sent.
+    async fn load_request_images(
+        &self,
+        state: &RunState,
+        history_slice: &[PastRun],
+        replacement: Option<&SessionReplacement>,
+        vision: bool,
+    ) -> StoreResult<RequestImages> {
+        let min_turn = replacement
+            .filter(|rep| rep.through_run_seq == state.run.seq)
+            .map_or(1, |rep| rep.through_turn_number.saturating_add(1));
+
+        let tool_meta = if vision {
+            self.store
+                .tool_image_metadata(&state.run.id, min_turn)
+                .await?
+        } else {
+            Vec::new()
+        };
+
+        let candidates = collect_image_candidates(state, history_slice, replacement, &tool_meta);
+        if candidates.is_empty() {
+            return Ok(RequestImages::default());
+        }
+
+        let mut unique_blob_ids: Vec<BlobId> = Vec::new();
+        let mut seen_blobs: HashSet<BlobId> = HashSet::new();
+        for c in &candidates {
+            if let ImageCandidate::UserBlob { blob_id, .. } = c
+                && seen_blobs.insert(blob_id.clone())
+            {
+                unique_blob_ids.push(blob_id.clone());
+            }
+        }
+
+        let blob_meta_map = if unique_blob_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.store.blob_metadata(&unique_blob_ids).await?
+        };
+        let blob_mimes: HashMap<BlobId, String> = blob_meta_map
+            .iter()
+            .map(|(id, meta)| (id.clone(), meta.mime_type.clone()))
+            .collect();
+
+        if !vision {
+            return Ok(RequestImages {
+                blob_mimes,
+                ..RequestImages::default()
+            });
+        }
+
+        let tool_size_map: HashMap<(CallId, usize), usize> = tool_meta
+            .iter()
+            .map(|m| ((m.call_id.clone(), m.position), m.size))
+            .collect();
+
+        let mut kept_user_occurrences: HashSet<usize> = HashSet::new();
+        let mut selected_blob_ids: Vec<BlobId> = Vec::new();
+        let mut selected_blob_set: HashSet<BlobId> = HashSet::new();
+        let mut selected_tool_keys: Vec<(CallId, usize)> = Vec::new();
+        let mut tool_omitted = 0usize;
+        let mut kept_count = 0usize;
+        let mut kept_bytes = 0usize;
+        let mut stopped = false;
+
+        for candidate in candidates.iter().rev() {
+            if stopped {
+                if matches!(candidate, ImageCandidate::ToolImage { .. }) {
+                    tool_omitted += 1;
+                }
+                continue;
+            }
+            let size = match candidate {
+                ImageCandidate::UserBlob { blob_id, .. } => match blob_meta_map.get(blob_id) {
+                    Some(meta) => meta.size,
+                    None => continue,
+                },
+                ImageCandidate::ToolImage { call_id, position } => {
+                    match tool_size_map.get(&(call_id.clone(), *position)) {
+                        Some(&sz) => sz,
+                        None => continue,
+                    }
+                }
+            };
+            if kept_count >= MAX_REQUEST_IMAGES
+                || kept_bytes.saturating_add(size) > MAX_REQUEST_IMAGE_BYTES
+            {
+                stopped = true;
+                if matches!(candidate, ImageCandidate::ToolImage { .. }) {
+                    tool_omitted += 1;
+                }
+                continue;
+            }
+            kept_count += 1;
+            kept_bytes = kept_bytes.saturating_add(size);
+            match candidate {
+                ImageCandidate::UserBlob {
+                    occurrence,
+                    blob_id,
+                } => {
+                    kept_user_occurrences.insert(*occurrence);
+                    if selected_blob_set.insert(blob_id.clone()) {
+                        selected_blob_ids.push(blob_id.clone());
+                    }
+                }
+                ImageCandidate::ToolImage { call_id, position } => {
+                    selected_tool_keys.push((call_id.clone(), *position));
+                }
+            }
+        }
+
+        selected_tool_keys.reverse();
+
+        let blobs = if selected_blob_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.store.load_blobs(&selected_blob_ids).await?
+        };
+        let tool_by_call = if selected_tool_keys.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.store
+                .load_selected_tool_images(&selected_tool_keys)
+                .await?
+        };
+
+        Ok(RequestImages {
+            kept_user_occurrences,
+            blobs,
+            blob_mimes,
+            tool_images: RunImages {
+                by_call: tool_by_call,
+                omitted: tool_omitted,
+            },
+        })
     }
 
     /// Logs the call, but neither its arguments nor its result.
@@ -754,42 +899,29 @@ impl Engine {
                 return None;
             }
 
-            let run_images = if self.model_vision(&agent.model) {
-                let min_turn = replacement
-                    .as_ref()
-                    .filter(|rep| rep.through_run_seq == state.run.seq)
-                    .map_or(1, |rep| rep.through_turn_number.saturating_add(1));
-                match self
-                    .store
-                    .load_run_images(
-                        &state.run.id,
-                        min_turn,
-                        MAX_REQUEST_IMAGES,
-                        MAX_REQUEST_IMAGE_BYTES,
-                    )
-                    .await
-                {
-                    Ok(images) => images,
-                    Err(StoreError::StaleState(_)) => {
-                        *db_failures = 0;
-                        return None;
-                    }
-                    Err(StoreError::NotFound) => return Some(RunExit::Finished),
-                    Err(StoreError::Database(err)) => {
-                        return self.handle_db_error(&state.run.id, err, db_failures).await;
-                    }
+            let history_slice = &full_history[full_history.len() - keep..];
+            let vision = self.model_vision(&agent.model);
+            let request_images = match self
+                .load_request_images(state, history_slice, replacement.as_ref(), vision)
+                .await
+            {
+                Ok(images) => images,
+                Err(StoreError::StaleState(_)) => {
+                    *db_failures = 0;
+                    return None;
                 }
-            } else {
-                RunImages::default()
+                Err(StoreError::NotFound) => return Some(RunExit::Finished),
+                Err(StoreError::Database(err)) => {
+                    return self.handle_db_error(&state.run.id, err, db_failures).await;
+                }
             };
 
-            let history_slice = &full_history[full_history.len() - keep..];
             let messages = build_messages(
                 &agent.prompt,
                 state,
                 history_slice,
                 replacement.as_ref(),
-                &run_images,
+                &request_images,
             );
             let request = ChatRequest {
                 model: agent.model.clone(),
@@ -1278,6 +1410,7 @@ impl CoreApi for Engine {
                     .iter()
                     .any(|h| h.point == HookPoint::RunBefore && h.mode == HookMode::Gate),
                 max_turns: agent.max_turns,
+                model_vision: self.model_vision(&agent.model),
             });
 
         // Spawn so a dropped caller never leaves a committed run unsubmitted.
@@ -1330,6 +1463,10 @@ impl CoreApi for Engine {
                 }
                 Ok(CreateRun::Conflict) => Err(ApiError::Conflict),
                 Ok(CreateRun::Busy) => Err(ApiError::Busy),
+                Ok(CreateRun::BlobNotFound) => Err(ApiError::NotFound),
+                Ok(CreateRun::VisionDisabled) => Err(ApiError::Invalid(
+                    "model does not support image inputs".into(),
+                )),
                 Ok(CreateRun::Overloaded) => {
                     tracing::warn!("run refused: too many runs are waiting");
                     Err(ApiError::Overloaded)
@@ -1458,6 +1595,38 @@ impl CoreApi for Engine {
     ) -> Result<HookReadPage, ApiError> {
         self.hooks
             .read_hook(plugin, hook_id, after, max_message_bytes)
+    }
+
+    async fn upload_blob(
+        &self,
+        plugin: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+    ) -> Result<BlobMeta, ApiError> {
+        match self
+            .store
+            .upload_blob(plugin, mime_type, data, Utc::now())
+            .await
+        {
+            Ok(UploadBlob::Created(meta)) => {
+                tracing::info!(
+                    blob_id = %meta.blob_id,
+                    %plugin,
+                    mime_type = %meta.mime_type,
+                    size = meta.size,
+                    "blob uploaded"
+                );
+                Ok(meta)
+            }
+            Ok(UploadBlob::Overloaded) => {
+                tracing::warn!(%plugin, "blob upload refused: unused blob limit reached");
+                Err(ApiError::Overloaded)
+            }
+            Err(err) => {
+                tracing::error!(%err, %plugin, "store error in upload_blob");
+                Err(ApiError::Internal)
+            }
+        }
     }
 }
 

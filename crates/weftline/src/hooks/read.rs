@@ -32,9 +32,26 @@ fn format_input_parts(parts: &[InputPart]) -> String {
         .iter()
         .map(|part| match part {
             InputPart::Text { text } => text.as_str(),
+            InputPart::Image { .. } => "[image]",
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Counts only text bytes in an input (images do not count toward `bytes`).
+fn input_text_bytes(parts: &[InputPart]) -> usize {
+    let mut total = 0usize;
+    let mut text_count = 0usize;
+    for part in parts {
+        if let InputPart::Text { text } = part {
+            if text_count > 0 {
+                total = total.saturating_add(1);
+            }
+            total = total.saturating_add(text.len());
+            text_count += 1;
+        }
+    }
+    total
 }
 
 fn resolve_tool_name(agent: &AgentSettings, wire_name: &str) -> String {
@@ -123,16 +140,15 @@ pub(crate) fn build_conversation_snapshot(
 
     for past in history {
         let input_replaced = replacement.is_some_and(|rep| past.seq <= rep.through_run_seq);
-        let input_text = if input_replaced {
-            String::new()
+        let input_bytes = if input_replaced {
+            0
         } else {
-            format_input_parts(&past.input)
+            input_text_bytes(&past.input)
         };
-        let input_bytes = input_text.len();
         if !input_replaced {
             entries.push(HookReadEntry::Input {
                 run_id: past.id.clone(),
-                input: input_text,
+                input: format_input_parts(&past.input),
                 truncated: None,
             });
         }
@@ -147,11 +163,10 @@ pub(crate) fn build_conversation_snapshot(
                 .iter()
                 .filter(|m| m.delivered_turn == Some(turn.number))
             {
-                let text = format_input_parts(&msg.input);
-                steered_bytes = steered_bytes.saturating_add(text.len());
+                steered_bytes = steered_bytes.saturating_add(input_text_bytes(&msg.input));
                 entries.push(HookReadEntry::Input {
                     run_id: past.id.clone(),
-                    input: text,
+                    input: format_input_parts(&msg.input),
                     truncated: None,
                 });
             }
@@ -179,11 +194,10 @@ pub(crate) fn build_conversation_snapshot(
         }
     }
 
-    let current_input = format_input_parts(&state.run.input);
-    let current_input_bytes = current_input.len();
+    let current_input_bytes = input_text_bytes(&state.run.input);
     entries.push(HookReadEntry::Input {
         run_id: state.run.id.clone(),
-        input: current_input,
+        input: format_input_parts(&state.run.input),
         truncated: None,
     });
     let max_current_turn = state.turns.last().map_or(0, |t| t.number);
@@ -197,11 +211,10 @@ pub(crate) fn build_conversation_snapshot(
             .iter()
             .filter(|m| m.delivered_turn == Some(turn.number))
         {
-            let text = format_input_parts(&msg.input);
-            steered_bytes = steered_bytes.saturating_add(text.len());
+            steered_bytes = steered_bytes.saturating_add(input_text_bytes(&msg.input));
             entries.push(HookReadEntry::Input {
                 run_id: state.run.id.clone(),
-                input: text,
+                input: format_input_parts(&msg.input),
                 truncated: None,
             });
         }

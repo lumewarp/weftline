@@ -1791,20 +1791,6 @@ impl Store for AbortingStore {
         self.tick().await;
         r
     }
-    async fn load_run_images(
-        &self,
-        run_id: &RunId,
-        min_turn: u32,
-        max_images: usize,
-        max_bytes: usize,
-    ) -> StoreResult<weftline::types::RunImages> {
-        let r = self
-            .inner
-            .load_run_images(run_id, min_turn, max_images, max_bytes)
-            .await;
-        self.tick().await;
-        r
-    }
     async fn session_replacement(
         &self,
         session: &weftline::types::SessionKey,
@@ -1996,6 +1982,44 @@ impl Store for AbortingStore {
         let r = self.inner.delete_subscription(plugin, name).await;
         self.tick().await;
         r
+    }
+    async fn upload_blob(
+        &self,
+        plugin: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+        now: Timestamp,
+    ) -> StoreResult<weftline::ports::UploadBlob> {
+        let r = self.inner.upload_blob(plugin, mime_type, data, now).await;
+        self.tick().await;
+        r
+    }
+    async fn blob_metadata(
+        &self,
+        ids: &[weftline::types::BlobId],
+    ) -> StoreResult<std::collections::HashMap<weftline::types::BlobId, weftline::types::BlobMeta>>
+    {
+        self.inner.blob_metadata(ids).await
+    }
+    async fn load_blobs(
+        &self,
+        ids: &[weftline::types::BlobId],
+    ) -> StoreResult<std::collections::HashMap<weftline::types::BlobId, weftline::types::ToolImage>>
+    {
+        self.inner.load_blobs(ids).await
+    }
+    async fn tool_image_metadata(
+        &self,
+        run_id: &RunId,
+        min_turn: u32,
+    ) -> StoreResult<Vec<weftline::types::ToolImageMeta>> {
+        self.inner.tool_image_metadata(run_id, min_turn).await
+    }
+    async fn load_selected_tool_images(
+        &self,
+        keys: &[(CallId, usize)],
+    ) -> StoreResult<BTreeMap<CallId, Vec<weftline::types::ToolImage>>> {
+        self.inner.load_selected_tool_images(keys).await
     }
 }
 

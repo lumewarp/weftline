@@ -39,11 +39,12 @@ pub enum StoreError {
 pub type StoreResult<T> = Result<T, StoreError>;
 
 /// Agent-level policy needed to decide whether `when_busy: "steer"` may attach
-/// to an active run instead of queueing a new run.
+/// to an active run instead of queueing a new run, and whether image inputs are allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SteerPolicy {
     pub has_run_before_gate: bool,
     pub max_turns: u32,
+    pub model_vision: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,7 +62,17 @@ pub enum CreateRun {
     },
     /// `request_id` was accepted before with different content.
     Conflict,
+    /// An image `blob_id` in `input` was unknown, foreign, or expired.
+    BlobNotFound,
+    /// The input contains images but the agent's model has `vision: false`.
+    VisionDisabled,
     Busy,
+    Overloaded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadBlob {
+    Created(BlobMeta),
     Overloaded,
 }
 
@@ -156,15 +167,40 @@ pub trait Store: Send + Sync {
     /// and after the last reset, oldest first.
     async fn history(&self, run: &Run, limit: u32) -> StoreResult<Vec<PastRun>>;
 
-    /// Loads the newest images for `run_id` from turns `>= min_turn` within
-    /// `max_images` and `max_bytes`, without reading older images' bytes into memory.
-    async fn load_run_images(
+    /// Stores a new unused image blob after pruning expired unused blobs and
+    /// enforcing the per-plugin 100 MiB unused blob limit.
+    async fn upload_blob(
+        &self,
+        plugin: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+        now: Timestamp,
+    ) -> StoreResult<UploadBlob>;
+
+    /// Loads metadata (no bytes) for the given blob IDs.
+    async fn blob_metadata(
+        &self,
+        blob_ids: &[BlobId],
+    ) -> StoreResult<std::collections::HashMap<BlobId, BlobMeta>>;
+
+    /// Loads image bytes ONLY for the requested blob IDs.
+    async fn load_blobs(
+        &self,
+        blob_ids: &[BlobId],
+    ) -> StoreResult<std::collections::HashMap<BlobId, ToolImage>>;
+
+    /// Loads metadata (no bytes) for tool-result images of `run_id` from turns `>= min_turn`.
+    async fn tool_image_metadata(
         &self,
         run_id: &RunId,
         min_turn: u32,
-        max_images: usize,
-        max_bytes: usize,
-    ) -> StoreResult<RunImages>;
+    ) -> StoreResult<Vec<ToolImageMeta>>;
+
+    /// Loads bytes ONLY for the selected `(call_id, position)` tool-result images.
+    async fn load_selected_tool_images(
+        &self,
+        keys: &[(CallId, usize)],
+    ) -> StoreResult<std::collections::BTreeMap<CallId, Vec<ToolImage>>>;
 
     /// Loads the session's current conversation replacement, if any.
     async fn session_replacement(
@@ -575,6 +611,12 @@ pub trait CoreApi: Send + Sync {
         after: Option<&str>,
         max_message_bytes: usize,
     ) -> Result<HookReadPage, ApiError>;
+    async fn upload_blob(
+        &self,
+        plugin: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+    ) -> Result<BlobMeta, ApiError>;
 }
 
 /// Anything a hook's `data` carries for `model.before`.

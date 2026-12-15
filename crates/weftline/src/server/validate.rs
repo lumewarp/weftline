@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use crate::ports::ApiError;
 use crate::rpc::RpcError;
 use crate::settings::{PluginSettings, Settings};
-use crate::types::{Context, ContextKey, ContextValue, InputPart, NewRun, WhenBusy};
+use crate::types::{
+    BlobId, Context, ContextKey, ContextValue, InputPart, MAX_REQUEST_IMAGES, NewRun, WhenBusy,
+};
 
 /// Error produced when parsing or validating a plugin request.
 #[derive(Debug, Clone)]
@@ -198,6 +200,7 @@ pub(crate) fn parse_and_validate_new_run(
     };
 
     let mut input = Vec::with_capacity(raw_input.len());
+    let mut image_count = 0usize;
     for (idx, item) in raw_input.iter().enumerate() {
         let part_obj = item.as_object().ok_or_else(|| {
             ValidationError::Params(format!("input[{idx}] must be a JSON object"))
@@ -208,20 +211,41 @@ pub(crate) fn parse_and_validate_new_run(
             .ok_or_else(|| {
                 ValidationError::Params(format!("input[{idx}].type must be a string"))
             })?;
-        if part_type != "text" {
-            return Err(ValidationError::Invalid(format!(
-                "input type '{part_type}' is reserved in v1"
-            )));
+        match part_type {
+            "text" => {
+                let text = part_obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ValidationError::Params(format!("input[{idx}].text must be a string"))
+                    })?;
+                input.push(InputPart::Text {
+                    text: text.to_owned(),
+                });
+            }
+            "image" => {
+                let blob_id = part_obj
+                    .get("blob_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ValidationError::Params(format!("input[{idx}].blob_id must be a string"))
+                    })?;
+                if blob_id.is_empty() {
+                    return Err(ValidationError::Invalid(format!(
+                        "input[{idx}].blob_id must not be empty"
+                    )));
+                }
+                image_count += 1;
+                input.push(InputPart::Image {
+                    blob_id: BlobId(blob_id.to_owned()),
+                });
+            }
+            other => {
+                return Err(ValidationError::Invalid(format!(
+                    "unsupported input type '{other}'"
+                )));
+            }
         }
-        let text = part_obj
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                ValidationError::Params(format!("input[{idx}].text must be a string"))
-            })?;
-        input.push(InputPart::Text {
-            text: text.to_owned(),
-        });
     }
 
     // `context` (optional object)
@@ -295,12 +319,18 @@ pub(crate) fn parse_and_validate_new_run(
         validate_identifier("session", sess)?;
     }
 
-    let has_non_blank_text = input.iter().any(|part| match part {
-        InputPart::Text { text } => !text.trim().is_empty(),
-    });
-    if !has_non_blank_text {
+    if image_count > MAX_REQUEST_IMAGES {
+        return Err(ValidationError::Invalid(format!(
+            "input may contain at most {MAX_REQUEST_IMAGES} image parts"
+        )));
+    }
+
+    let has_non_blank_text = input
+        .iter()
+        .any(|part| matches!(part, InputPart::Text { text } if !text.trim().is_empty()));
+    if !has_non_blank_text && image_count == 0 {
         return Err(ValidationError::Invalid(
-            "input must contain at least one non-blank text part".into(),
+            "input must contain at least one non-blank text part or image part".into(),
         ));
     }
 

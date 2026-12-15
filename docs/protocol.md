@@ -118,7 +118,7 @@ The reply has `{ run_id, status, duplicate }`. When `when_busy` is `steer`, it a
 |---|---|
 | `session` | Automatically prefixed with `<plugin>/` (e.g. `cli/default`). Omit to create a fresh session per run. |
 | `request_id` | Required, unique per plugin. Resending returns the original run with `"duplicate": true`. Same ID with different payload returns `conflict`. |
-| `input` | Always treated as **untrusted** content. Supports `text` entries; `image` entries (`{ "type": "image", "blob_id": "…" }`) are **Reserved** (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved)). |
+| `input` | Always treated as **untrusted** content. Supports `text` entries and `image` entries (`{ "type": "image", "blob_id": "…" }`; see [User-Uploaded Inputs](#user-uploaded-inputs)). |
 | `context` | Automatically namespaced as `<plugin>.<key>` (e.g. `cli.user_id`). Plugins cannot write to other namespaces. Values must be strings, integers, or booleans (no `null`, floats, or nested objects). |
 | `metadata` | Attached verbatim to durable events for the originating plugin only. Not present on `message.delta` (correlate via `run_id`). Invisible to the model and other plugins. |
 | `when_busy` | `queue` (default): enqueue behind active run. `reject`: return `busy`. `steer`: add the message to the active run, or fall back to `queue` (see [Steering](#steering)). |
@@ -180,13 +180,13 @@ Cancelling a `queued` or `suspended` run takes effect immediately. Cancelling a 
 
 Core sends the last `history_runs` runs of the session (default `20`) as whole runs. Every tool call has a matching tool result (including blocked, cancelled, or unknown calls). Oversized tool text is truncated to `max_tool_result_bytes` with a notice.
 
-When `vision: true` is enabled on the model, images returned by tools in the **current run** are attached in a `user` message following that turn's tool results. Tool images from prior runs are not re-sent—only their text markers remain. Once image inputs are enabled (**Reserved**), user input images from included earlier runs are sent again (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved)). A model request never contains more than 10 images or 12 MiB in total; core keeps the newest images and replaces the rest with text markers.
+When `vision: true` is enabled on the model, images returned by tools in the **current run** are attached in a `user` message following that turn's tool results. Tool images from prior runs are not re-sent—only their text markers remain. User input images from included earlier runs are sent again (see [User-Uploaded Inputs](#user-uploaded-inputs)). A model request never contains more than 10 images or 12 MiB in total; core keeps the newest images and replaces the rest with text markers.
 
 If the model reports context-length overflow, core follows the `too_long` path in [Section 6](#6-hook): with `model.before` hooks, it asks them once more for that turn; if nothing was replaced or it is still too long, it halves the history window and retries down to zero history before failing with `context_too_long`. Without `model.before` hooks, it halves the history as before.
 
-### User-Uploaded Inputs (Reserved)
+### User-Uploaded Inputs
 
-Plugins can upload images and refer to them from `input`. Core never fetches arbitrary URLs supplied by plugins. Tool-returned images over MCP are already supported (see [Section 7](#7-tool)).
+Plugins can upload images and refer to them from `input`. Core never fetches arbitrary URLs supplied by plugins. Tool-returned images over MCP are also supported (see [Section 7](#7-tool)).
 
 `POST /v1/blobs` uploads one image. It uses the same Bearer plugin token as `POST /v1/runs` and requires the `trigger` permission. The request body is the raw image bytes, and `Content-Type` must be `image/png`, `image/jpeg`, or `image/webp` and must match the content. Each image is at most 5 MiB, independent of `server.max_message_bytes`.
 
@@ -196,23 +196,21 @@ Success returns `201` with the blob id, MIME type, and byte size:
 { "blob_id": "blob_01", "mime_type": "image/png", "size": 2048 }
 ```
 
-Errors are checked in this order: `401` for a missing or invalid token; `403` when the plugin lacks `trigger`; `413 invalid` when the body exceeds 5 MiB; `400 invalid` for a missing or unsupported `Content-Type`, an empty body, or bytes that do not match the declared type; `429 overloaded` when the upload would push the plugin's unused uploaded blobs above 100 MiB.
+Errors are checked in this order: `401` for a missing or invalid token; `403` when the plugin lacks `trigger`; `413 invalid` when the body exceeds 5 MiB; `400 invalid` for a missing or unsupported `Content-Type`, an empty body, or bytes that do not match the declared type; `429 overloaded` when the upload would push the plugin's non-expired unused uploaded blobs above 100 MiB.
 
-Blobs belong to the uploading plugin. A blob no run uses is deleted one hour after upload. A blob referenced by an accepted run (including a steered message) is used, and used blobs are never deleted automatically. Another plugin's blob is treated as unknown.
+Blobs belong to the uploading plugin. Expiry is checked when a blob is used: an unused blob older than one hour is rejected with `not_found`, even before it is physically deleted. Expired unused blobs are deleted at core start and inside each upload transaction (no background sweep task), and do not count toward the 100 MiB unused limit. A blob referenced by an accepted run or steered message is marked used in the same transaction that accepts the request; once used, it never expires, is never deleted automatically, and may be reused by the same plugin in later requests. Another plugin's blob is treated as unknown (`not_found`).
 
 An input part may be `{ "type": "image", "blob_id": "blob_01" }`. An input needs at least one non-blank text part or at least one image part; text is not required when an image is present.
 
 Image input is validated in this order:
 
-- More than 10 image parts in one input request returns `invalid`.
-- An unknown or foreign `blob_id` returns `not_found`.
-- If the agent's model has `vision: false`, the input returns `invalid`. If `vision` is turned off after the image was accepted, stored images in history are sent as text markers instead of failing.
+- More than 10 image parts in one input request returns `invalid` (before `request_id` deduplication).
+- After `request_id` deduplication, an unknown, foreign, or expired `blob_id` returns `not_found` (without consuming `request_id`).
+- If the agent's model has `vision: false`, the input returns `invalid`. If `vision` is turned off after the image was accepted, stored images in history are sent as `[image <mime> omitted]` text markers instead of failing, and retrying an already-accepted `request_id` still returns the accepted run.
 
 Accepted runs keep their blobs, including images from earlier runs in `history_runs`.
 
-User input images are sent again in later runs. Tool images stay current-run only. A model request never contains more than 10 images or 12 MiB together; the newest images are kept and older ones become text markers. Hooks that receive `input` see an image part only as `{ "type": "image", "blob_id": … }`. Hooks, events, and logs never contain image bytes; they may contain only `blob_id`, MIME type, size, and text markers.
-
-The upload endpoint and `image` input parts are **Reserved**; an `image` input part returns `invalid` while reserved.
+User input images are sent again in later runs, preserving the exact order of text and image parts within each input. Tool images stay current-run only. One unified budget of 10 images and 12 MiB is shared across all visible user images and current-run tool images of a model request, keeping the newest images by position in the conversation; core selects which images fit from their sizes first without loading bytes of images that will not be sent, and dropped images leave `[image <mime> omitted]` markers in place. Images hidden by `history_runs`, history halving, or a `model.before` replacement are not loaded and do not consume budget. Hooks that receive `input` see an image part only as `{ "type": "image", "blob_id": … }`, and `hook.read` renders them as `[image]`. Hooks, events, and logs never contain image bytes; they may contain only `blob_id`, MIME type, size, and text markers.
 
 ## 5. Subscribe
 
@@ -547,7 +545,7 @@ Timeouts and mid-flight transport drops also record `unknown` (only definite pre
 
 - **Tool list refresh**: Core re-reads `tools/list` after every reconnect, on `notifications/tools/list_changed`, and every 60 seconds. A stateless server can send no notifications, so after it restarts with new tools or changed schemas, allow up to a minute. A tool that is not listed under `agents.<name>.tools` still needs a config change and a core restart.
 - **Correlation metadata**: Core passes `weftline/run_id` and `weftline/call_id` in MCP `_meta`. Replayed calls reuse the exact `call_id` for idempotency.
-- **Tool-returned images**: When `models.<name>.vision` is `false` (default), images are replaced with `[image <mime> omitted]`. When `true`, core accepts PNG, JPEG, and WebP (verified against magic bytes, up to 5 MiB per image, subject to the 10-image / 12 MiB per-model-request cap shared with user input images, **Reserved**) and commits them atomically with the tool result. Invalid or oversized images degrade to text markers without failing the run. Tool images are sent only in the current run. Hooks, events, and logs never contain image bytes.
+- **Tool-returned images**: When `models.<name>.vision` is `false` (default), images are replaced with `[image <mime> omitted]`. When `true`, core accepts PNG, JPEG, and WebP (verified against magic bytes, up to 5 MiB per image, subject to the 10-image / 12 MiB per-model-request cap shared with user input images) and commits them atomically with the tool result. Invalid or oversized images degrade to text markers without failing the run. Tool images are sent only in the current run. Hooks, events, and logs never contain image bytes.
 
 ## 8. Concurrency & Limits
 
@@ -658,6 +656,5 @@ Before accepting new work, core recovers incomplete runs from SQLite: expired ho
 - Real-time audio or video streaming
 - Plugin-replaceable agent loops, LLM providers, or storage engines (extended via Rust traits in core)
 - Multi-replica core sharing a single database
-- Reserved protocol features: user image inputs with `POST /v1/blobs`
 - `model.before` gates (`mode: gate`) and spending caps
-- Automatic event retention pruning (all records are retained in v1); uploaded blobs not used by a run are deleted after one hour (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved))
+- Automatic event retention pruning (all records are retained in v1); uploaded blobs not used by a run expire after one hour (see [User-Uploaded Inputs](#user-uploaded-inputs))

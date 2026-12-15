@@ -49,6 +49,7 @@ string_id!(
     "hook"
 );
 string_id!(MessageId, "msg");
+string_id!(BlobId, "blob");
 
 /// A session as core knows it: the owning plugin plus the plugin's own name for it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -134,6 +135,7 @@ pub type Context = BTreeMap<ContextKey, ContextValue>;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputPart {
     Text { text: String },
+    Image { blob_id: BlobId },
 }
 
 // ---------------------------------------------------------------- runs
@@ -308,12 +310,53 @@ pub enum ToolCallStatus {
     Done,
 }
 
-/// Largest decoded single image accepted from an MCP tool (5 MiB).
+/// Largest decoded single image accepted from an MCP tool or user upload (5 MiB).
 pub const MAX_TOOL_IMAGE_BYTES: usize = 5 * 1024 * 1024;
-/// Maximum number of images attached to one LLM request (and one tool result).
+/// Maximum number of images attached to one LLM request (and one tool result / user input).
 pub const MAX_REQUEST_IMAGES: usize = 10;
 /// Maximum total decoded bytes of images attached to one LLM request (and one tool result).
 pub const MAX_REQUEST_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+/// Maximum total bytes of unused uploaded blobs retained per plugin (100 MiB).
+pub const MAX_UNUSED_BLOB_BYTES_PER_PLUGIN: usize = 100 * 1024 * 1024;
+/// Lifetime of an unused uploaded blob before it expires (1 hour).
+pub const BLOB_TTL_SECS: i64 = 3600;
+
+/// Normalizes a supported image MIME type (`image/png`, `image/jpeg`, `image/webp`).
+pub fn canonical_image_mime(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" => Some("image/jpeg"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Checks whether `bytes` start with the magic header for `canonical_mime`.
+pub fn matches_image_signature(canonical_mime: &str, bytes: &[u8]) -> bool {
+    match canonical_mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+/// Metadata of an uploaded image blob (never contains image bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BlobMeta {
+    pub blob_id: BlobId,
+    pub mime_type: String,
+    pub size: usize,
+}
+
+/// Metadata of a stored tool-result image (used for size-first budget selection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolImageMeta {
+    pub call_id: CallId,
+    pub position: usize,
+    pub mime_type: String,
+    pub size: usize,
+}
 
 /// A validated image returned by an MCP tool.
 ///
@@ -415,10 +458,19 @@ pub struct ChatRequest {
     pub tools: Vec<ToolSpec>,
 }
 
+/// One piece of a multi-part user message sent to the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserContentPart {
+    Text(String),
+    Image(ToolImage),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatMessage {
     System(String),
     User(String),
+    /// A user message mixing text and inline images in exact order.
+    UserParts(Vec<UserContentPart>),
     /// A user message with text followed by inline images (tool-result images).
     UserImages {
         text: String,

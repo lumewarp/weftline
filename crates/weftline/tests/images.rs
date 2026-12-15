@@ -921,3 +921,687 @@ async fn run_once(core: &CoreHarness, session: &str) -> Value {
     })
     .await
 }
+
+async fn upload_blob(core: &CoreHarness, token: &str, mime: &str, bytes: Vec<u8>) -> Value {
+    let http = reqwest::Client::new();
+    let resp = http
+        .post(core.http_url("/v1/blobs"))
+        .bearer_auth(token)
+        .header("content-type", mime)
+        .body(bytes)
+        .send()
+        .await
+        .expect("POST /v1/blobs");
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    resp.json().await.expect("blob JSON")
+}
+
+#[tokio::test]
+async fn user_uploaded_images_history_restart_steer_and_vision_toggle() {
+    let img_png = png_bytes(11);
+    let img_jpeg = jpeg_bytes(22);
+    let img_webp = webp_bytes(33);
+    let img_steer = png_bytes(44);
+    let img_tool = jpeg_bytes(55);
+
+    let b64_png = b64(&img_png);
+    let b64_jpeg = b64(&img_jpeg);
+    let b64_webp = b64(&img_webp);
+    let b64_steer = b64(&img_steer);
+    let b64_tool = b64(&img_tool);
+
+    let tool_gate = Gate::new();
+    let mcp = FakeMcp::start().await;
+    mcp.tool("shot_a", empty_schema())
+        .blocks(vec![
+            ToolContent::text("tool shot"),
+            ToolContent::image(&b64_tool, "image/jpeg"),
+        ])
+        .gate(tool_gate.clone())
+        .register();
+
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let llm = FakeLlm::start({
+        let call_idx = Arc::clone(&call_idx);
+        let b64_png = b64_png.clone();
+        let b64_jpeg = b64_jpeg.clone();
+        let b64_webp = b64_webp.clone();
+        let b64_steer = b64_steer.clone();
+        let b64_tool = b64_tool.clone();
+        Arc::new(move |req: &ChatRequest| {
+            let n = call_idx.fetch_add(1, Ordering::SeqCst);
+            let imgs: Vec<&str> = req.images().iter().map(|i| i.url.as_str()).collect();
+            match n {
+                0 => {
+                    // Run 1: mixed text + PNG + text + JPEG.
+                    assert_eq!(imgs.len(), 2, "run 1 images: {imgs:?}");
+                    assert!(imgs[0].ends_with(&b64_png));
+                    assert!(imgs[1].ends_with(&b64_jpeg));
+                    Reply::text("saw run 1")
+                }
+                1 => {
+                    // Run 2: image-only WebP + Run 1's PNG & JPEG from history!
+                    assert_eq!(imgs.len(), 3, "run 2 images: {imgs:?}");
+                    assert!(imgs[0].ends_with(&b64_png));
+                    assert!(imgs[1].ends_with(&b64_jpeg));
+                    assert!(imgs[2].ends_with(&b64_webp));
+                    Reply::text("saw run 2")
+                }
+                2 => {
+                    // Run 3 turn 1: call gated tool so we can steer an image into turn 2.
+                    Reply::tool("demo__shot_a", json!({}))
+                }
+                3 => {
+                    // Run 3 turn 2: Run 1 (PNG, JPEG), Run 2 (WebP), Run 3 tool (JPEG), Run 3 steered (PNG).
+                    assert_eq!(imgs.len(), 5, "run 3 turn 2 images: {imgs:?}");
+                    assert!(imgs[0].ends_with(&b64_png));
+                    assert!(imgs[1].ends_with(&b64_jpeg));
+                    assert!(imgs[2].ends_with(&b64_webp));
+                    assert!(imgs[3].ends_with(&b64_tool));
+                    assert!(imgs[4].ends_with(&b64_steer));
+                    Reply::text("saw run 3")
+                }
+                4 => {
+                    // Run 4 after restart (vision still true):
+                    // User images from Runs 1, 2, and Run 3's steered message remain;
+                    // Run 3's tool image is NOT re-sent in Run 4!
+                    assert_eq!(imgs.len(), 4, "run 4 after restart images: {imgs:?}");
+                    assert!(imgs[0].ends_with(&b64_png));
+                    assert!(imgs[1].ends_with(&b64_jpeg));
+                    assert!(imgs[2].ends_with(&b64_webp));
+                    assert!(imgs[3].ends_with(&b64_steer));
+                    Reply::text("saw run 4")
+                }
+                5 => {
+                    // Run 5 after restart with vision: false:
+                    // Zero images sent; markers appear in user messages.
+                    assert!(imgs.is_empty(), "vision=false must send no images");
+                    let all_user_text: String = req
+                        .messages
+                        .iter()
+                        .filter(|m| m.is_user())
+                        .filter_map(|m| m.content.as_deref())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        all_user_text.contains("[image image/png omitted]"),
+                        "{all_user_text}"
+                    );
+                    assert!(
+                        all_user_text.contains("[image image/jpeg omitted]"),
+                        "{all_user_text}"
+                    );
+                    assert!(
+                        all_user_text.contains("[image image/webp omitted]"),
+                        "{all_user_text}"
+                    );
+                    Reply::text("saw run 5 text-only")
+                }
+                _ => Reply::text("unexpected"),
+            }
+        })
+    })
+    .await;
+
+    let mut core = CoreHarness::new(
+        &vision_config(llm.base_url(), mcp.url(), true, "10s"),
+        &[("prompt.md", "You inspect images.")],
+    );
+    core.start().await;
+
+    let blob_png = upload_blob(&core, CLI_TOKEN, "image/png", img_png).await["blob_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blob_jpeg = upload_blob(&core, CLI_TOKEN, "image/jpeg", img_jpeg).await["blob_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blob_webp = upload_blob(&core, CLI_TOKEN, "image/webp", img_webp).await["blob_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blob_steer = upload_blob(&core, CLI_TOKEN, "image/png", img_steer).await["blob_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut cli = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+    cli.initialize(&[]).await;
+    cli.subscribe(
+        "events",
+        json!({ "origin": "self", "types": ["run.*", "tool.*"] }),
+    )
+    .await;
+
+    // Run 1: mixed text and images.
+    let r1 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-user-img",
+            "request_id": "req-u1",
+            "input": [
+                { "type": "text", "text": "first" },
+                { "type": "image", "blob_id": blob_png },
+                { "type": "text", "text": "second" },
+                { "type": "image", "blob_id": blob_jpeg },
+            ],
+        }))
+        .await;
+    let r1_id = r1["run_id"].as_str().unwrap().to_owned();
+    cli.next_event_matching(DEFAULT_TIMEOUT, |ev| {
+        ev["run_id"].as_str() == Some(r1_id.as_str()) && ev["type"] == "run.completed"
+    })
+    .await;
+
+    // Run 2: image-only input.
+    let r2 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-user-img",
+            "request_id": "req-u2",
+            "input": [{ "type": "image", "blob_id": blob_webp }],
+        }))
+        .await;
+    let r2_id = r2["run_id"].as_str().unwrap().to_owned();
+    cli.next_event_matching(DEFAULT_TIMEOUT, |ev| {
+        ev["run_id"].as_str() == Some(r2_id.as_str()) && ev["type"] == "run.completed"
+    })
+    .await;
+
+    // Run 3: calls gated tool; steer an image while tool is running.
+    let r3 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-user-img",
+            "request_id": "req-u3",
+            "input": [{ "type": "text", "text": "run tool" }],
+        }))
+        .await;
+    let r3_id = r3["run_id"].as_str().unwrap().to_owned();
+    timeout(DEFAULT_TIMEOUT, tool_gate.reached())
+        .await
+        .expect("tool gate reached");
+    let steered = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-user-img",
+            "request_id": "req-u3-steer",
+            "when_busy": "steer",
+            "input": [{ "type": "image", "blob_id": blob_steer }],
+        }))
+        .await;
+    assert_eq!(steered["steered"], json!(true));
+    tool_gate.open();
+    cli.next_event_matching(DEFAULT_TIMEOUT, |ev| {
+        ev["run_id"].as_str() == Some(r3_id.as_str()) && ev["type"] == "run.completed"
+    })
+    .await;
+
+    cli.close();
+    // Restart core with vision still true -> Run 4 still gets all user images!
+    assert_eq!(core.sigterm_and_wait(DEFAULT_TIMEOUT).await.code(), Some(0));
+    core.restart().await;
+    let mut cli2 = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+    cli2.initialize(&[]).await;
+    cli2.subscribe("events2", json!({ "origin": "self", "types": ["run.*"] }))
+        .await;
+    let r4 = cli2
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-user-img",
+            "request_id": "req-u4",
+            "input": [{ "type": "text", "text": "after restart" }],
+        }))
+        .await;
+    let r4_id = r4["run_id"].as_str().unwrap().to_owned();
+    cli2.next_event_matching(DEFAULT_TIMEOUT, |ev| {
+        ev["run_id"].as_str() == Some(r4_id.as_str()) && ev["type"] == "run.completed"
+    })
+    .await;
+    cli2.close();
+
+    // Restart core with vision: false!
+    assert_eq!(core.sigterm_and_wait(DEFAULT_TIMEOUT).await.code(), Some(0));
+    std::fs::write(
+        core.config_path(),
+        vision_config(llm.base_url(), mcp.url(), false, "10s"),
+    )
+    .expect("rewrite config");
+    core.restart().await;
+    let mut cli3 = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+    cli3.initialize(&[]).await;
+    cli3.subscribe("events3", json!({ "origin": "self", "types": ["run.*"] }))
+        .await;
+
+    // New image input is rejected with `invalid` when vision: false.
+    let err = cli3
+        .request(
+            "run.start",
+            json!({
+                "agent": "assistant",
+                "session": "s-user-img",
+                "request_id": "req-u5-rejected",
+                "input": [{ "type": "image", "blob_id": blob_png }],
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err["data"]["code"], "invalid");
+
+    // Text-only Run 5 succeeds and sends text markers for historical images.
+    let r5 = cli3
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-user-img",
+            "request_id": "req-u5-ok",
+            "input": [{ "type": "text", "text": "now text only" }],
+        }))
+        .await;
+    let r5_id = r5["run_id"].as_str().unwrap().to_owned();
+    let done = cli3
+        .next_event_matching(DEFAULT_TIMEOUT, |ev| {
+            ev["run_id"].as_str() == Some(r5_id.as_str()) && ev["type"] == "run.completed"
+        })
+        .await;
+    assert_eq!(done["data"]["text"], "saw run 5 text-only");
+    cli3.close();
+
+    // Zero base64 leaks in events or logs!
+    let events = read_all_events(core.db_path()).await;
+    let events_dump = format!("{events:?}");
+    let stderr = core.stderr();
+    for secret in [&b64_png, &b64_jpeg, &b64_webp, &b64_steer, &b64_tool] {
+        assert!(!events_dump.contains(secret), "base64 leaked in events");
+        assert!(!stderr.contains(secret), "base64 leaked in stderr");
+    }
+}
+
+#[tokio::test]
+async fn unified_budget_user_and_tool_images_replacement_halving_and_hooks_no_leak() {
+    const MIB: usize = 1024 * 1024;
+    const HOOK_TOKEN: &str = "tok-hook-images-0123456789abcde";
+
+    let mut big_png_1 = png_bytes(1);
+    big_png_1.resize(5 * MIB, 0x31);
+    let mut big_png_2 = png_bytes(2);
+    big_png_2.resize(5 * MIB, 0x32);
+    let mut med_tool_png = png_bytes(3);
+    med_tool_png.resize(3 * MIB, 0x33);
+    let small_png = png_bytes(4);
+    let b64_small = b64(&small_png);
+    let b64_big_1_prefix = b64(&big_png_1[..64]);
+    let b64_med_tool = b64(&med_tool_png);
+
+    let mcp = FakeMcp::start().await;
+    mcp.tool("shot_a", empty_schema())
+        .blocks(vec![
+            ToolContent::text("tool 3mib"),
+            ToolContent::image(&b64_med_tool, "image/png"),
+        ])
+        .register();
+    mcp.tool("shot_b", empty_schema())
+        .blocks(vec![
+            ToolContent::text("4 small tool images"),
+            ToolContent::image(&b64_small, "image/png"),
+            ToolContent::image(&b64_small, "image/png"),
+            ToolContent::image(&b64_small, "image/png"),
+            ToolContent::image(&b64_small, "image/png"),
+        ])
+        .register();
+
+    let llm = FakeLlm::start(Arc::new(move |req: &ChatRequest| {
+        let user_texts: String = req
+            .messages
+            .iter()
+            .filter(|m| m.is_user())
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if user_texts.contains("BYTE_BUDGET_TEST") {
+            if req.tool_results().is_empty() {
+                return Reply::tool("demo__shot_a", json!({}));
+            }
+            // 5 MiB user + 5 MiB user + 3 MiB tool = 13 MiB > 12 MiB.
+            // Unified budget keeps newest 2 (second 5 MiB user + 3 MiB tool = 8 MiB)
+            // and replaces oldest 5 MiB user image with `[image image/png omitted]`!
+            assert_eq!(req.images().len(), 2, "expected 2 images under 12 MiB cap");
+            assert!(
+                user_texts.contains("[image image/png omitted]"),
+                "expected omitted marker for oldest 5 MiB user image: {user_texts}"
+            );
+            return Reply::text("byte-budget-ok");
+        }
+        if user_texts.contains("COUNT_BUDGET_RUN2") {
+            if req.tool_results().is_empty() {
+                return Reply::tool("demo__shot_b", json!({}));
+            }
+            // 8 user images from Run 1 + 4 tool images in Run 2 = 12 > 10.
+            // Unified budget keeps newest 10 (6 user + 4 tool), oldest 2 user omitted!
+            assert_eq!(req.images().len(), 10, "expected 10 images under count cap");
+            let omitted_count = user_texts.matches("[image image/png omitted]").count();
+            assert_eq!(
+                omitted_count, 2,
+                "expected 2 omitted markers, got {omitted_count} in {user_texts}"
+            );
+            return Reply::text("count-budget-ok");
+        }
+        if user_texts.contains("HALVING_RUN2") {
+            // If Run 1 is still in history, return context_length_exceeded to trigger halving!
+            if user_texts.contains("HALVING_RUN1") {
+                return Reply::status(
+                    400,
+                    r#"{"error":{"message":"context_length_exceeded","code":"context_length_exceeded"}}"#,
+                );
+            }
+            // After halving drops Run 1 (which had 8 images), all 5 of Run 2's images fit!
+            assert_eq!(
+                req.images().len(),
+                5,
+                "halved history images must not consume budget"
+            );
+            return Reply::text("halving-ok");
+        }
+        if user_texts.contains("REPLACE_RUN2") {
+            // Run 1's 8 images were replaced by model.before -> all 5 of Run 2's images fit!
+            assert_eq!(
+                req.images().len(),
+                5,
+                "replaced history images must not consume budget"
+            );
+            return Reply::text("replace-ok");
+        }
+        Reply::text("ok")
+    }))
+    .await;
+
+    let cfg = format!(
+        r#"
+server:
+  listen: "127.0.0.1:0"
+  database: weftline.sqlite
+  cancel_grace: 200ms
+
+models:
+  main:
+    base_url: "{llm_url}"
+    model: "fake-vision-model"
+    vision: true
+
+plugins:
+  cli:
+    token: "{CLI_TOKEN}"
+    allow: [trigger, subscribe]
+    agents: [assistant]
+  hooker:
+    token: "{HOOK_TOKEN}"
+    allow: ["hook:run.before", "hook:model.before"]
+    agents: []
+
+tools:
+  demo:
+    url: "{mcp_url}"
+    timeout: 15s
+
+agents:
+  assistant:
+    model: main
+    prompt: prompt.md
+    max_turns: 10
+    tools:
+      demo.shot_a:
+        replay: safe
+      demo.shot_b:
+        replay: safe
+    hooks:
+      - plugin: hooker
+        point: run.before
+        mode: mutate
+        timeout: 5s
+        on_failure: continue
+      - plugin: hooker
+        point: model.before
+        mode: mutate
+        timeout: 5s
+        on_failure: continue
+"#,
+        llm_url = llm.base_url(),
+        mcp_url = mcp.url(),
+    );
+
+    let mut core = CoreHarness::new(&cfg, &[("prompt.md", "You inspect images.")]);
+    core.start().await;
+
+    let blob_big_1 = upload_blob(&core, CLI_TOKEN, "image/png", big_png_1).await["blob_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blob_big_2 = upload_blob(&core, CLI_TOKEN, "image/png", big_png_2).await["blob_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blob_small = upload_blob(&core, CLI_TOKEN, "image/png", small_png).await["blob_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Connect hooker plugin to inspect run.before, model.before, and hook.read!
+    let mut hooker = PluginClient::connect(&core.ws_url(), HOOK_TOKEN).await;
+    hooker.initialize(&["run.before", "model.before"]).await;
+    let saw_hook_read_image = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_run_before_blob_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_task = tokio::spawn({
+        let saw_hook_read_image = Arc::clone(&saw_hook_read_image);
+        let saw_run_before_blob_only = Arc::clone(&saw_run_before_blob_only);
+        let b64_big_1_prefix = b64_big_1_prefix.clone();
+        let b64_small = b64_small.clone();
+        async move {
+            loop {
+                let Some(hook) = hooker
+                    .try_next_hook(std::time::Duration::from_secs(10))
+                    .await
+                else {
+                    break;
+                };
+                let params = hook.params.clone();
+                let params_str = params.to_string();
+                assert!(
+                    !params_str.contains(&b64_big_1_prefix),
+                    "base64 leaked to hook"
+                );
+                assert!(!params_str.contains(&b64_small), "base64 leaked to hook");
+                match params["point"].as_str() {
+                    Some("run.before") => {
+                        if let Some(arr) = params["data"]["input"].as_array()
+                            && arr
+                                .iter()
+                                .any(|p| p["type"] == "image" && p["blob_id"].is_string())
+                        {
+                            saw_run_before_blob_only.store(true, Ordering::SeqCst);
+                        }
+                        hook.reply(json!({ "action": "continue" }));
+                    }
+                    Some("model.before") => {
+                        let hook_id = params["hook_id"].as_str().unwrap().to_owned();
+                        let session = params["session"].as_str().unwrap_or("");
+                        if session.ends_with("/s-replace")
+                            && params["data"]["conversation"]
+                                .as_array()
+                                .is_some_and(|c| !c.is_empty())
+                        {
+                            // Call hook.read to verify `[image]` rendering and no base64!
+                            let page = hooker
+                                .request_ok("hook.read", json!({ "hook_id": hook_id }))
+                                .await;
+                            let page_str = page.to_string();
+                            assert!(
+                                page_str.contains("[image]"),
+                                "hook.read must render images as [image]: {page_str}"
+                            );
+                            assert!(!page_str.contains(&b64_small), "base64 leaked in hook.read");
+                            saw_hook_read_image.store(true, Ordering::SeqCst);
+
+                            let first_msg_id = params["data"]["conversation"][0]["message_id"]
+                                .as_str()
+                                .unwrap();
+                            hook.reply(json!({
+                                "action": "modify",
+                                "data": {
+                                    "replace_through": first_msg_id,
+                                    "text": "compacted run 1"
+                                }
+                            }));
+                        } else {
+                            hook.reply(json!({ "action": "continue" }));
+                        }
+                    }
+                    _ => {
+                        hook.reply(json!({ "action": "continue" }));
+                    }
+                }
+            }
+        }
+    });
+
+    let mut cli = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+    cli.initialize(&[]).await;
+    cli.subscribe("events", json!({ "origin": "self", "types": ["run.*"] }))
+        .await;
+
+    // A. Unified 12 MiB byte budget: 2x 5 MiB user images + 1x 3 MiB tool image.
+    let r = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-bytes",
+            "request_id": "req-bytes",
+            "input": [
+                { "type": "text", "text": "BYTE_BUDGET_TEST" },
+                { "type": "image", "blob_id": blob_big_1 },
+                { "type": "image", "blob_id": blob_big_2 },
+            ],
+        }))
+        .await;
+    let rid = r["run_id"].as_str().unwrap().to_owned();
+    let done = cli
+        .next_event_matching(DEFAULT_TIMEOUT, |ev| {
+            ev["run_id"].as_str() == Some(rid.as_str()) && ev["type"] == "run.completed"
+        })
+        .await;
+    assert_eq!(done["data"]["text"], "byte-budget-ok");
+
+    // B. Unified 10-image count budget: 8 user images in Run 1 + 4 tool images in Run 2.
+    let mut eight_imgs: Vec<Value> = vec![json!({ "type": "text", "text": "COUNT_BUDGET_RUN1" })];
+    for _ in 0..8 {
+        eight_imgs.push(json!({ "type": "image", "blob_id": blob_small }));
+    }
+    let r1 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-count",
+            "request_id": "req-cnt-1",
+            "input": eight_imgs,
+        }))
+        .await;
+    let r1_id = r1["run_id"].as_str().unwrap().to_owned();
+    cli.next_event_matching(DEFAULT_TIMEOUT, |ev| {
+        ev["run_id"].as_str() == Some(r1_id.as_str()) && ev["type"] == "run.completed"
+    })
+    .await;
+    let r2 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-count",
+            "request_id": "req-cnt-2",
+            "input": [{ "type": "text", "text": "COUNT_BUDGET_RUN2" }],
+        }))
+        .await;
+    let r2_id = r2["run_id"].as_str().unwrap().to_owned();
+    let done = cli
+        .next_event_matching(DEFAULT_TIMEOUT, |ev| {
+            ev["run_id"].as_str() == Some(r2_id.as_str()) && ev["type"] == "run.completed"
+        })
+        .await;
+    assert_eq!(done["data"]["text"], "count-budget-ok");
+
+    // C. Replaced history: Run 1 has 8 images, model.before replaces Run 1, Run 2 has 5 images -> all 5 sent!
+    let mut rep_r1: Vec<Value> = vec![json!({ "type": "text", "text": "REPLACE_RUN1" })];
+    for _ in 0..8 {
+        rep_r1.push(json!({ "type": "image", "blob_id": blob_small }));
+    }
+    let rr1 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-replace",
+            "request_id": "req-rep-1",
+            "input": rep_r1,
+        }))
+        .await;
+    let rr1_id = rr1["run_id"].as_str().unwrap().to_owned();
+    cli.next_event_matching(DEFAULT_TIMEOUT, |ev| {
+        ev["run_id"].as_str() == Some(rr1_id.as_str()) && ev["type"] == "run.completed"
+    })
+    .await;
+    let mut rep_r2: Vec<Value> = vec![json!({ "type": "text", "text": "REPLACE_RUN2" })];
+    for _ in 0..5 {
+        rep_r2.push(json!({ "type": "image", "blob_id": blob_small }));
+    }
+    let rr2 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-replace",
+            "request_id": "req-rep-2",
+            "input": rep_r2,
+        }))
+        .await;
+    let rr2_id = rr2["run_id"].as_str().unwrap().to_owned();
+    let done = cli
+        .next_event_matching(DEFAULT_TIMEOUT, |ev| {
+            ev["run_id"].as_str() == Some(rr2_id.as_str()) && ev["type"] == "run.completed"
+        })
+        .await;
+    assert_eq!(done["data"]["text"], "replace-ok");
+
+    // D. Halved history on context_too_long: Run 1 has 8 images, Run 2 has 5 images -> halving drops Run 1, all 5 sent!
+    let mut halv_r1: Vec<Value> = vec![json!({ "type": "text", "text": "HALVING_RUN1" })];
+    for _ in 0..8 {
+        halv_r1.push(json!({ "type": "image", "blob_id": blob_small }));
+    }
+    let hr1 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-halve",
+            "request_id": "req-halv-1",
+            "input": halv_r1,
+        }))
+        .await;
+    let hr1_id = hr1["run_id"].as_str().unwrap().to_owned();
+    cli.next_event_matching(DEFAULT_TIMEOUT, |ev| {
+        ev["run_id"].as_str() == Some(hr1_id.as_str()) && ev["type"] == "run.completed"
+    })
+    .await;
+    let mut halv_r2: Vec<Value> = vec![json!({ "type": "text", "text": "HALVING_RUN2" })];
+    for _ in 0..5 {
+        halv_r2.push(json!({ "type": "image", "blob_id": blob_small }));
+    }
+    let hr2 = cli
+        .start_run(json!({
+            "agent": "assistant",
+            "session": "s-halve",
+            "request_id": "req-halv-2",
+            "input": halv_r2,
+        }))
+        .await;
+    let hr2_id = hr2["run_id"].as_str().unwrap().to_owned();
+    let done = cli
+        .next_event_matching(DEFAULT_TIMEOUT, |ev| {
+            ev["run_id"].as_str() == Some(hr2_id.as_str()) && ev["type"] == "run.completed"
+        })
+        .await;
+    assert_eq!(done["data"]["text"], "halving-ok");
+
+    assert!(saw_run_before_blob_only.load(Ordering::SeqCst));
+    assert!(saw_hook_read_image.load(Ordering::SeqCst));
+
+    cli.close();
+    hook_task.abort();
+}

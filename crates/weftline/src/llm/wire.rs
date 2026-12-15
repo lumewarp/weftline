@@ -133,6 +133,33 @@ fn to_wire_message<'a>(msg: &'a ChatMessage, echo_reasoning: bool) -> WireMessag
             tool_calls: None,
             tool_call_id: None,
         },
+        ChatMessage::UserParts(user_parts) => {
+            let mut parts = Vec::with_capacity(user_parts.len());
+            for part in user_parts {
+                match part {
+                    crate::types::UserContentPart::Text(text) => {
+                        parts.push(WireContentPart::Text {
+                            text: text.as_str(),
+                        });
+                    }
+                    crate::types::UserContentPart::Image(image) => {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&image.data);
+                        parts.push(WireContentPart::ImageUrl {
+                            image_url: WireImageUrl {
+                                url: format!("data:{};base64,{encoded}", image.mime_type),
+                            },
+                        });
+                    }
+                }
+            }
+            WireMessage {
+                role: "user",
+                content: Some(ContentField::Parts(parts)),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }
+        }
         ChatMessage::UserImages { text, images } => {
             let mut parts = Vec::with_capacity(1 + images.len());
             parts.push(WireContentPart::Text {

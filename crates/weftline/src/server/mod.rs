@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::ports::{CoreApi, DeltaSender, Store};
 use crate::settings::Settings;
+use crate::types::{MAX_TOOL_IMAGE_BYTES, canonical_image_mime, matches_image_signature};
 
 pub use hub::PluginHub;
 
@@ -53,9 +54,9 @@ pub(crate) struct AppState {
     pub(crate) tracker: TaskTracker,
 }
 
-/// Serves `/plugin/v1`, `POST /v1/runs`, and `GET /healthz` until `cancel` fires,
-/// then closes every open WebSocket connection and returns once all are gone or
-/// after 5 seconds.
+/// Serves `/plugin/v1`, `POST /v1/runs`, `POST /v1/blobs`, and `GET /healthz`
+/// until `cancel` fires, then closes every open WebSocket connection and returns
+/// once all are gone or after 5 seconds.
 pub async fn serve(
     listener: TcpListener,
     deps: ServerDeps,
@@ -76,8 +77,14 @@ pub async fn serve(
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/plugin/v1", get(plugin_ws))
-        .route("/v1/runs", post(post_runs))
-        .layer(DefaultBodyLimit::max(max_body))
+        .route(
+            "/v1/runs",
+            post(post_runs).layer(DefaultBodyLimit::max(max_body)),
+        )
+        .route(
+            "/v1/blobs",
+            post(post_blobs).layer(DefaultBodyLimit::max(MAX_TOOL_IMAGE_BYTES)),
+        )
         .with_state(state);
 
     let shutdown = cancel.clone();
@@ -214,6 +221,93 @@ async fn post_runs(State(state): State<AppState>, request: Request) -> Response 
             };
             (status, Json(accepted)).into_response()
         }
+        Err(err) => validate::api_error_to_http(err),
+    }
+}
+
+async fn post_blobs(State(state): State<AppState>, request: Request) -> Response {
+    let Some(plugin_name) = auth::authenticate(&state.settings, request.headers()) else {
+        tracing::warn!("POST /v1/blobs refused: missing or unknown token");
+        return validate::http_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid bearer token",
+        );
+    };
+
+    let Some(plugin_settings) = state.settings.plugins.get(&plugin_name) else {
+        return validate::http_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid bearer token",
+        );
+    };
+
+    if !plugin_settings.can_trigger {
+        return validate::http_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("plugin '{plugin_name}' lacks 'trigger' permission"),
+        );
+    }
+
+    let content_type = request
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    // Only now read the body: nobody without a token makes core buffer it.
+    let bytes = match Bytes::from_request(request, &()).await {
+        Ok(b) => b,
+        Err(BytesRejection::FailedToBufferBody(
+            axum::extract::rejection::FailedToBufferBody::LengthLimitError(_),
+        )) => {
+            return validate::http_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid",
+                "image exceeds 5 MiB limit",
+            );
+        }
+        Err(err) => {
+            return validate::http_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                format!("failed to read request body: {err}"),
+            );
+        }
+    };
+
+    let Some(mime_type) = content_type.as_deref().and_then(canonical_image_mime) else {
+        return validate::http_error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "Content-Type must be image/png, image/jpeg, or image/webp",
+        );
+    };
+
+    if bytes.is_empty() {
+        return validate::http_error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "image body must not be empty",
+        );
+    }
+
+    if !matches_image_signature(mime_type, &bytes) {
+        return validate::http_error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            format!("image bytes do not match declared Content-Type '{mime_type}'"),
+        );
+    }
+
+    match state
+        .api
+        .upload_blob(&plugin_name, mime_type, bytes.to_vec())
+        .await
+    {
+        Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
         Err(err) => validate::api_error_to_http(err),
     }
 }

@@ -576,12 +576,8 @@ fn classify_transport_send(
 /// Accepts PNG, JPEG, and WebP up to [`MAX_TOOL_IMAGE_BYTES`] decoded bytes,
 /// verifying that the decoded header matches the declared MIME type.
 fn decode_tool_image(mime_type: &str, data_base64: &str) -> Result<ToolImage, &'static str> {
-    let canonical_mime = match mime_type.trim().to_ascii_lowercase().as_str() {
-        "image/png" => "image/png",
-        "image/jpeg" => "image/jpeg",
-        "image/webp" => "image/webp",
-        _ => return Err("unsupported image type"),
-    };
+    let canonical_mime =
+        crate::types::canonical_image_mime(mime_type).ok_or("unsupported image type")?;
 
     if data_base64.is_empty() {
         return Err("empty image");
@@ -603,7 +599,7 @@ fn decode_tool_image(mime_type: &str, data_base64: &str) -> Result<ToolImage, &'
     if bytes.len() > MAX_TOOL_IMAGE_BYTES {
         return Err("exceeds 5 MiB limit");
     }
-    if !matches_image_signature(canonical_mime, &bytes) {
+    if !crate::types::matches_image_signature(canonical_mime, &bytes) {
         return Err("file signature does not match mime type");
     }
 
@@ -611,15 +607,6 @@ fn decode_tool_image(mime_type: &str, data_base64: &str) -> Result<ToolImage, &'
         mime_type: canonical_mime.to_owned(),
         data: bytes,
     })
-}
-
-fn matches_image_signature(canonical_mime: &str, bytes: &[u8]) -> bool {
-    match canonical_mime {
-        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
-        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
-        _ => false,
-    }
 }
 
 fn format_call_result(result: &CallToolResult, accept_images: bool) -> (String, Vec<ToolImage>) {

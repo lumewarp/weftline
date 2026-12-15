@@ -1783,26 +1783,35 @@ async fn tool_result_images_persist_enforce_limits_and_stay_out_of_load_run_and_
         assert!(!obj.contains_key("data"));
     }
 
-    // Loading all 3 images returns them in call & position order.
-    let all = store.load_run_images(&run.id, 1, 10, 1024).await.unwrap();
-    assert_eq!(all.omitted, 0);
+    // Sizes come first, in conversation order, so the engine can choose what to load.
+    let meta = store.tool_image_metadata(&run.id, 1).await.unwrap();
+    let a = &t1.calls[0].id;
+    let b = &t1.calls[1].id;
     assert_eq!(
-        all.by_call[&t1.calls[0].id],
-        vec![img_a1.clone(), img_a2.clone()]
+        meta.iter()
+            .map(|m| (&m.call_id, m.position, m.size))
+            .collect::<Vec<_>>(),
+        vec![
+            (a, 0, img_a1.data.len()),
+            (a, 1, img_a2.data.len()),
+            (b, 0, img_b1.data.len()),
+        ]
     );
-    assert_eq!(all.by_call[&t1.calls[1].id], vec![img_b1.clone()]);
+    assert!(
+        store
+            .tool_image_metadata(&run.id, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
-    // Count limit keeps the newest 2 (img_a2 and img_b1) and reports 1 omitted.
-    let capped_count = store.load_run_images(&run.id, 1, 2, 1024).await.unwrap();
-    assert_eq!(capped_count.omitted, 1);
-    assert_eq!(capped_count.by_call[&t1.calls[0].id], vec![img_a2.clone()]);
-    assert_eq!(capped_count.by_call[&t1.calls[1].id], vec![img_b1.clone()]);
-
-    // Byte limit keeps the newest suffix fitting in 22 bytes (img_b1=16 + img_a2=6 = 22).
-    let capped_bytes = store.load_run_images(&run.id, 1, 10, 22).await.unwrap();
-    assert_eq!(capped_bytes.omitted, 1);
-    assert_eq!(capped_bytes.by_call[&t1.calls[0].id], vec![img_a2]);
-    assert_eq!(capped_bytes.by_call[&t1.calls[1].id], vec![img_b1]);
+    // Only the images asked for are loaded.
+    let some = store
+        .load_selected_tool_images(&[(a.clone(), 1), (b.clone(), 0)])
+        .await
+        .unwrap();
+    assert_eq!(some[a], vec![img_a2]);
+    assert_eq!(some[b], vec![img_b1]);
 }
 
 #[tokio::test]
@@ -1882,10 +1891,10 @@ async fn old_database_with_0001_and_0002_upgrades_to_0003() {
         "[image image/png omitted]"
     );
     let old_images = store
-        .load_run_images(&RunId("run_old".into()), 1, 10, 1024)
+        .tool_image_metadata(&RunId("run_old".into()), 1)
         .await
         .unwrap();
-    assert!(old_images.by_call.is_empty());
+    assert!(old_images.is_empty());
 
     // New runs on the upgraded database can store and load images.
     let new = create_ok(&store, new_run("discord", "bot", Some("old-s"), "req_new")).await;
@@ -1926,8 +1935,11 @@ async fn old_database_with_0001_and_0002_upgrades_to_0003() {
         .await
         .unwrap();
 
-    let loaded_images = store.load_run_images(&new.id, 1, 10, 1024).await.unwrap();
-    assert_eq!(loaded_images.by_call[&t.calls[0].id], vec![png]);
+    let loaded_images = store
+        .load_selected_tool_images(&[(t.calls[0].id.clone(), 0)])
+        .await
+        .unwrap();
+    assert_eq!(loaded_images[&t.calls[0].id], vec![png]);
 
     // History still includes the old run cleanly.
     let history = store.history(&new, 10).await.unwrap();
@@ -2655,6 +2667,7 @@ async fn old_database_with_0001_to_0005_upgrades_to_0006() {
             Some(SteerPolicy {
                 has_run_before_gate: false,
                 max_turns: 10,
+                model_vision: false,
             }),
         )
         .await
@@ -2683,6 +2696,7 @@ async fn steer_fallbacks_limits_dedup_complete_race_and_event_visibility() {
     let allow_steer = Some(SteerPolicy {
         has_run_before_gate: false,
         max_turns: 4,
+        model_vision: false,
     });
 
     // 1. Idle session: steer falls back to queue (Created).
@@ -2769,6 +2783,7 @@ async fn steer_fallbacks_limits_dedup_complete_race_and_event_visibility() {
                 Some(SteerPolicy {
                     has_run_before_gate: true,
                     max_turns: 4,
+                    model_vision: false,
                 }),
             )
             .await
@@ -2948,5 +2963,325 @@ async fn steer_fallbacks_limits_dedup_complete_race_and_event_visibility() {
             .await
             .unwrap(),
         CreateRun::Created(_)
+    ));
+}
+
+#[tokio::test]
+async fn old_database_with_0001_to_0006_upgrades_to_0007() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use weftline::ports::{SteerPolicy, UploadBlob};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_0006.sqlite");
+    let old_migrations_dir = dir.path().join("old_migrations");
+    std::fs::create_dir_all(&old_migrations_dir).unwrap();
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in [
+        "0001_init.sql",
+        "0002_frozen_call_settings.sql",
+        "0003_tool_result_images.sql",
+        "0004_model_completed_and_session_reset.sql",
+        "0005_model_before.sql",
+        "0006_steering.sql",
+    ] {
+        std::fs::copy(
+            manifest_dir.join("migrations").join(file),
+            old_migrations_dir.join(file),
+        )
+        .unwrap();
+    }
+
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    let migrator = sqlx::migrate::Migrator::new(old_migrations_dir)
+        .await
+        .unwrap();
+    migrator.run(&pool).await.unwrap();
+    pool.close().await;
+
+    // Open with new code -> applies 0007 cleanly and blob upload + image input work.
+    let store = SqliteStore::open(&db_path).await.unwrap();
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2];
+    let UploadBlob::Created(meta) = store
+        .upload_blob("discord", "image/png", png.clone(), Utc::now())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    assert_eq!(meta.mime_type, "image/png");
+    assert_eq!(meta.size, png.len());
+
+    let mut req = new_run("discord", "bot", Some("s7"), "req-img-7");
+    req.input = vec![InputPart::Image {
+        blob_id: meta.blob_id.clone(),
+    }];
+    let res = store
+        .create_run(
+            req,
+            100,
+            &[],
+            Some(SteerPolicy {
+                has_run_before_gate: false,
+                max_turns: 10,
+                model_vision: true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(res, CreateRun::Created(_)));
+}
+
+#[tokio::test]
+async fn blob_upload_limits_expiry_ownership_vision_dedup_and_reuse() {
+    use chrono::Duration as ChronoDuration;
+    use weftline::ports::{SteerPolicy, UploadBlob};
+    use weftline::types::{BLOB_TTL_SECS, BlobId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("blobs.sqlite");
+    let store = SqliteStore::open(&db_path).await.unwrap();
+
+    let vision_on = Some(SteerPolicy {
+        has_run_before_gate: false,
+        max_turns: 10,
+        model_vision: true,
+    });
+    let vision_off = Some(SteerPolicy {
+        has_run_before_gate: false,
+        max_turns: 10,
+        model_vision: false,
+    });
+
+    let now = Utc::now();
+    let expired_ts = now - ChronoDuration::seconds(BLOB_TTL_SECS + 5);
+
+    // 1. Expired unused blob is rejected on use with BlobNotFound even before pruning.
+    let UploadBlob::Created(exp_meta) = store
+        .upload_blob("discord", "image/png", vec![1, 2, 3, 4], expired_ts)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let mut use_exp = new_run("discord", "bot", Some("s-exp"), "req-exp-not-consumed");
+    use_exp.input = vec![InputPart::Image {
+        blob_id: exp_meta.blob_id.clone(),
+    }];
+    assert_eq!(
+        store
+            .create_run(use_exp.clone(), 100, &[], vision_on)
+            .await
+            .unwrap(),
+        CreateRun::BlobNotFound
+    );
+
+    // 2. Unknown and foreign blobs return identical BlobNotFound and do NOT consume request_id.
+    let UploadBlob::Created(other_meta) = store
+        .upload_blob("other", "image/jpeg", vec![5, 6, 7], now)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let mut use_foreign = new_run("discord", "bot", Some("s-exp"), "req-exp-not-consumed");
+    use_foreign.input = vec![InputPart::Image {
+        blob_id: other_meta.blob_id.clone(),
+    }];
+    assert_eq!(
+        store
+            .create_run(use_foreign, 100, &[], vision_on)
+            .await
+            .unwrap(),
+        CreateRun::BlobNotFound
+    );
+
+    let mut use_unknown = new_run("discord", "bot", Some("s-exp"), "req-exp-not-consumed");
+    use_unknown.input = vec![InputPart::Image {
+        blob_id: BlobId("blob_missing".into()),
+    }];
+    assert_eq!(
+        store
+            .create_run(use_unknown, 100, &[], vision_on)
+            .await
+            .unwrap(),
+        CreateRun::BlobNotFound
+    );
+
+    // 3. Valid blob with vision: false returns VisionDisabled and does NOT consume request_id.
+    let UploadBlob::Created(valid_meta) = store
+        .upload_blob("discord", "image/png", vec![10, 20, 30, 40], now)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let mut valid_req = new_run("discord", "bot", Some("s-exp"), "req-exp-not-consumed");
+    valid_req.input = vec![InputPart::Image {
+        blob_id: valid_meta.blob_id.clone(),
+    }];
+    assert_eq!(
+        store
+            .create_run(valid_req.clone(), 100, &[], vision_off)
+            .await
+            .unwrap(),
+        CreateRun::VisionDisabled
+    );
+
+    // 4. Retrying the exact same request_id with vision: true succeeds (request_id was not consumed).
+    let CreateRun::Created(run1) = store
+        .create_run(valid_req.clone(), 100, &[], vision_on)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created after prior rejections");
+    };
+
+    // 5. Retrying the accepted request_id AFTER vision is turned off still returns Duplicate!
+    assert_eq!(
+        store
+            .create_run(valid_req.clone(), 100, &[], vision_off)
+            .await
+            .unwrap(),
+        CreateRun::Duplicate {
+            run_id: run1.id.clone(),
+            status: RunStatus::Queued,
+            steered: None,
+        }
+    );
+
+    // 6. Reusing the same used blob across another run by the same plugin works.
+    let mut reuse_req = new_run("discord", "bot", Some("s-exp"), "req-reuse-1");
+    reuse_req.input = vec![InputPart::Image {
+        blob_id: valid_meta.blob_id.clone(),
+    }];
+    assert!(matches!(
+        store
+            .create_run(reuse_req, 100, &[], vision_on)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // 7. Used blob never expires (even if created_at is > 1h old) and survives startup pruning!
+    // Also insert a fresh expired unused blob to verify startup pruning deletes ONLY unused expired blobs.
+    let UploadBlob::Created(startup_exp) = store
+        .upload_blob("discord", "image/webp", vec![9, 9, 9], expired_ts)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    drop(store);
+
+    // Backdate valid_meta (used=1) to >1h ago and reopen store -> startup prunes startup_exp, keeps valid_meta.
+    {
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&db_path))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE blobs SET created_at = ?1 WHERE id = ?2")
+            .bind(expired_ts.to_rfc3339())
+            .bind(valid_meta.blob_id.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    let store = SqliteStore::open(&db_path).await.unwrap();
+    let metas = store
+        .blob_metadata(&[valid_meta.blob_id.clone(), startup_exp.blob_id.clone()])
+        .await
+        .unwrap();
+    assert!(
+        metas.contains_key(&valid_meta.blob_id),
+        "used blob must survive startup pruning"
+    );
+    assert!(
+        !metas.contains_key(&startup_exp.blob_id),
+        "expired unused blob must be pruned on startup"
+    );
+
+    // Used blob backdated >1h can still be reused by the same plugin!
+    let mut reuse_old = new_run("discord", "bot", Some("s-exp"), "req-reuse-old");
+    reuse_old.input = vec![InputPart::Image {
+        blob_id: valid_meta.blob_id.clone(),
+    }];
+    assert!(matches!(
+        store
+            .create_run(reuse_old, 100, &[], vision_on)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // 8. 100 MiB unused limit per plugin: expired unused blobs do NOT count,
+    // used blobs do NOT count, and other plugins have independent quotas.
+    const MIB: usize = 1024 * 1024;
+    // Upload 10 expired blobs of 5 MiB each (50 MiB total, expired) -> should not count!
+    for _ in 0..10 {
+        let res = store
+            .upload_blob("quota", "image/png", vec![0u8; 5 * MIB], expired_ts)
+            .await
+            .unwrap();
+        assert!(matches!(res, UploadBlob::Created(_)));
+    }
+    // Upload 20 fresh blobs of 5 MiB each (100 MiB exact) -> all succeed!
+    let mut quota_ids = Vec::new();
+    for _ in 0..20 {
+        let UploadBlob::Created(m) = store
+            .upload_blob("quota", "image/png", vec![0u8; 5 * MIB], now)
+            .await
+            .unwrap()
+        else {
+            panic!("expected Created within 100 MiB");
+        };
+        quota_ids.push(m.blob_id);
+    }
+    // 21st upload (even 1 byte) for "quota" fails with Overloaded!
+    assert_eq!(
+        store
+            .upload_blob("quota", "image/png", vec![1u8], now)
+            .await
+            .unwrap(),
+        UploadBlob::Overloaded
+    );
+    // Another plugin is unaffected!
+    assert!(matches!(
+        store
+            .upload_blob("other", "image/png", vec![1u8], now)
+            .await
+            .unwrap(),
+        UploadBlob::Created(_)
+    ));
+    // Using one of "quota"'s 5 MiB blobs frees 5 MiB of unused quota!
+    let mut use_quota = new_run("quota", "bot", Some("s-q"), "req-q-1");
+    use_quota.input = vec![InputPart::Image {
+        blob_id: quota_ids[0].clone(),
+    }];
+    assert!(matches!(
+        store
+            .create_run(use_quota, 100, &[], vision_on)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+    assert!(matches!(
+        store
+            .upload_blob("quota", "image/png", vec![0u8; 5 * MIB], now)
+            .await
+            .unwrap(),
+        UploadBlob::Created(_)
     ));
 }

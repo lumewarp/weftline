@@ -47,7 +47,7 @@ All identifiers (model, plugin, tool server, and agent names) may only contain l
 | `api_key` | none | Sent as `Authorization: Bearer <api_key>` when set |
 | `model` | required | Model identifier sent to the endpoint |
 | `echo_reasoning` | `false` | Whether to pass `reasoning_content` back on subsequent turns of the same run |
-| `vision` | `false` | Whether to forward images to the model: tool-returned images in the current run and, once enabled (**Reserved**), user images from history. Keep `false` for text-only models; image inputs return `invalid` while `false`, and stored images are sent as text markers if it is turned off later |
+| `vision` | `false` | Whether to forward images to the model: tool-returned images in the current run and user images from history. Keep `false` for text-only models; image inputs return `invalid` while `false`, and stored images are sent as text markers if it is turned off later |
 | `idle_timeout` | `120s` | Maximum wait between consecutive streaming chunks |
 | `total_timeout` | `15m` | Total deadline for a single LLM call including retries |
 | `max_retries` | `3` | Retry count after the initial attempt; `0` disables retries |

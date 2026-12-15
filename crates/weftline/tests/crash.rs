@@ -2694,3 +2694,224 @@ agents:
         );
     }
 }
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn crash_points_upload_blob_and_create_run_with_blob() {
+    use sqlx::Row;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9];
+    let http = reqwest::Client::new();
+
+    let count_blobs = |db_path: std::path::PathBuf| async move {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .read_only(true),
+            )
+            .await
+            .expect("open db");
+        let rows: Vec<(String, i64)> = sqlx::query("SELECT id, used FROM blobs")
+            .fetch_all(&pool)
+            .await
+            .expect("query blobs")
+            .into_iter()
+            .map(|r| (r.get("id"), r.get("used")))
+            .collect();
+        pool.close().await;
+        rows
+    };
+
+    // 1. upload_blob.before_commit & upload_blob.after_commit
+    for point in ["upload_blob.before_commit", "upload_blob.after_commit"] {
+        let llm = FakeLlm::start(Arc::new(|_req: &ChatRequest| Reply::text("ok"))).await;
+        let cfg = format!(
+            r#"
+server:
+  listen: "127.0.0.1:0"
+  database: weftline.sqlite
+  cancel_grace: 200ms
+models:
+  main:
+    base_url: "{}"
+    model: "fake-vision"
+    vision: true
+plugins:
+  cli:
+    token: "{CLI_TOKEN}"
+    allow: [trigger, subscribe]
+    agents: [assistant]
+agents:
+  assistant:
+    model: main
+    prompt: prompt.md
+"#,
+            llm.base_url()
+        );
+        let mut core = CoreHarness::new(&cfg, &[("prompt.md", "You are helpful.")]);
+        core.set_env("WEFTLINE_TEST_CRASH_AT", point);
+        core.start().await;
+
+        let _ = http
+            .post(core.http_url("/v1/blobs"))
+            .bearer_auth(CLI_TOKEN)
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+            .await;
+        let crash_status = core.wait_exit(DEFAULT_TIMEOUT).await;
+        assert!(!crash_status.success(), "[{point}] expected crash");
+
+        core.clear_env("WEFTLINE_TEST_CRASH_AT");
+        core.restart().await;
+
+        let rows = count_blobs(core.db_path().to_path_buf()).await;
+        if point == "upload_blob.before_commit" {
+            assert!(
+                rows.is_empty(),
+                "[{point}] uncommitted blob must not exist: {rows:?}"
+            );
+        } else {
+            assert_eq!(rows.len(), 1, "[{point}] committed blob must persist");
+            assert_eq!(rows[0].1, 0, "[{point}] committed blob must have used=0");
+        }
+
+        let status = core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(0));
+    }
+
+    // 2. create_run.before_commit & create_run.after_commit with an image blob
+    for point in ["create_run.before_commit", "create_run.after_commit"] {
+        let saw_image = Arc::new(AtomicBool::new(false));
+        let llm = FakeLlm::start({
+            let saw_image = Arc::clone(&saw_image);
+            Arc::new(move |req: &ChatRequest| {
+                if !req.images().is_empty() {
+                    saw_image.store(true, Ordering::SeqCst);
+                }
+                Reply::text("done-with-img")
+            })
+        })
+        .await;
+        let cfg = format!(
+            r#"
+server:
+  listen: "127.0.0.1:0"
+  database: weftline.sqlite
+  cancel_grace: 200ms
+models:
+  main:
+    base_url: "{}"
+    model: "fake-vision"
+    vision: true
+plugins:
+  cli:
+    token: "{CLI_TOKEN}"
+    allow: [trigger, subscribe]
+    agents: [assistant]
+agents:
+  assistant:
+    model: main
+    prompt: prompt.md
+"#,
+            llm.base_url()
+        );
+        let mut core = CoreHarness::new(&cfg, &[("prompt.md", "You are helpful.")]);
+        core.start().await;
+
+        // Upload the blob cleanly first.
+        let resp = http
+            .post(core.http_url("/v1/blobs"))
+            .bearer_auth(CLI_TOKEN)
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+            .await
+            .expect("upload blob");
+        assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+        let blob_id = resp.json::<Value>().await.unwrap()["blob_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Restart with crash point armed for create_run.
+        let status = core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(0));
+        core.set_env("WEFTLINE_TEST_CRASH_AT", point);
+        core.restart().await;
+
+        let run_params = json!({
+            "agent": "assistant",
+            "session": "s-blob-crash",
+            "request_id": "req-blob-crash",
+            "input": [{ "type": "image", "blob_id": blob_id }],
+        });
+
+        let mut cli = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli.initialize(&[]).await;
+        let _ = cli
+            .request_or_disconnect("run.start", run_params.clone())
+            .await;
+        let crash_status = core.wait_exit(DEFAULT_TIMEOUT).await;
+        assert!(!crash_status.success(), "[{point}] expected crash");
+        cli.close();
+
+        // Inspect DB right after crash before restart!
+        let rows = count_blobs(core.db_path().to_path_buf()).await;
+        assert_eq!(rows.len(), 1);
+        if point == "create_run.before_commit" {
+            assert_eq!(rows[0].1, 0, "[{point}] blob must stay unused on rollback");
+        } else {
+            assert_eq!(
+                rows[0].1, 1,
+                "[{point}] blob must be marked used atomically"
+            );
+        }
+
+        // Restart cleanly and retry the exact same request_id!
+        core.clear_env("WEFTLINE_TEST_CRASH_AT");
+        core.restart().await;
+        let mut cli2 = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli2.initialize(&[]).await;
+        let retry = cli2.start_run(run_params).await;
+        if point == "create_run.before_commit" {
+            assert_eq!(retry["duplicate"], json!(false), "[{point}] {retry}");
+        } else {
+            assert_eq!(retry["duplicate"], json!(true), "[{point}] {retry}");
+        }
+        let run_id = retry["run_id"].as_str().unwrap().to_owned();
+
+        let cli2_shared = Arc::new(Mutex::new(cli2));
+        wait_until(DEFAULT_TIMEOUT, "blob run completed", || {
+            let cli2_shared = Arc::clone(&cli2_shared);
+            let run_id = run_id.clone();
+            async move {
+                let g = cli2_shared
+                    .lock()
+                    .await
+                    .request_ok("run.get", json!({ "run_id": run_id }))
+                    .await;
+                (g["status"].as_str() == Some("completed")).then_some(())
+            }
+        })
+        .await;
+        let cli2 = Arc::try_unwrap(cli2_shared).ok().unwrap().into_inner();
+        cli2.close();
+
+        assert!(
+            saw_image.load(Ordering::SeqCst),
+            "[{point}] model must have received the uploaded image"
+        );
+        let rows_after = count_blobs(core.db_path().to_path_buf()).await;
+        assert_eq!(
+            rows_after[0].1, 1,
+            "[{point}] blob must be used after completion"
+        );
+
+        let status = core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(0));
+    }
+}

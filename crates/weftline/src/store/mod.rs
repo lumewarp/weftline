@@ -2,7 +2,7 @@
 
 mod codec;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,16 +16,16 @@ use tokio::sync::watch;
 use crate::fault;
 use crate::ports::{
     CancelRun, CreateRun, OpenSubscription, ResetSession, ResolveHook, SteerPolicy, Store,
-    StoreError, StoreResult, SuspendHook,
+    StoreError, StoreResult, SuspendHook, UploadBlob,
 };
 use crate::settings::{PerContextLimit, Replay};
 use crate::types::{
-    CallId, ChatReply, Context, Cursor, Event, EventBatch, EventFilter, EventType, HookDecision,
-    HookId, HookRecord, HookSlot, HookState, Injections, InputPart, JsonObject,
-    MAX_PENDING_STEERED, MessageId, NewRun, PastRun, QualifiedTool, Run, RunError, RunId,
-    RunImages, RunState, RunStatus, RunView, SessionKey, SessionReplacement, SteeredMessage,
-    SubscribeFrom, Timestamp, ToolCall, ToolCallStatus, ToolImage, ToolResult, Turn, Usage,
-    WhenBusy,
+    BLOB_TTL_SECS, BlobId, BlobMeta, CallId, ChatReply, Context, Cursor, Event, EventBatch,
+    EventFilter, EventType, HookDecision, HookId, HookRecord, HookSlot, HookState, Injections,
+    InputPart, JsonObject, MAX_PENDING_STEERED, MAX_UNUSED_BLOB_BYTES_PER_PLUGIN, MessageId,
+    NewRun, PastRun, QualifiedTool, Run, RunError, RunId, RunState, RunStatus, RunView, SessionKey,
+    SessionReplacement, SteeredMessage, SubscribeFrom, Timestamp, ToolCall, ToolCallStatus,
+    ToolImage, ToolImageMeta, ToolResult, Turn, Usage, WhenBusy,
 };
 
 use codec::{
@@ -66,6 +66,14 @@ impl SqliteStore {
 
         sqlx::migrate!("./migrations")
             .run(&writer)
+            .await
+            .map_err(db_err)?;
+
+        // Clean up expired unused blobs on startup (no extra background task).
+        let cutoff = format_timestamp(Utc::now() - chrono::Duration::seconds(BLOB_TTL_SECS));
+        sqlx::query("DELETE FROM blobs WHERE used = 0 AND created_at <= ?1")
+            .bind(cutoff)
+            .execute(&writer)
             .await
             .map_err(db_err)?;
 
@@ -436,6 +444,39 @@ impl Store for SqliteStore {
             return Ok(CreateRun::Conflict);
         }
 
+        // 1a. Validate any referenced image blobs (ownership + expiry) and model vision
+        // AFTER request_id deduplication so retries of accepted requests always succeed.
+        let mut blob_ids: Vec<&BlobId> = Vec::new();
+        for part in &new.input {
+            if let InputPart::Image { blob_id } = part
+                && !blob_ids.contains(&blob_id)
+            {
+                blob_ids.push(blob_id);
+            }
+        }
+        if !blob_ids.is_empty() {
+            let cutoff = format_timestamp(Utc::now() - chrono::Duration::seconds(BLOB_TTL_SECS));
+            for blob_id in &blob_ids {
+                let row = sqlx::query("SELECT plugin, used, created_at FROM blobs WHERE id = ?1")
+                    .bind(blob_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                let Some(row) = row else {
+                    return Ok(CreateRun::BlobNotFound);
+                };
+                let owner: String = row.try_get("plugin").map_err(db_err)?;
+                let used: i64 = row.try_get("used").map_err(db_err)?;
+                let created_at: String = row.try_get("created_at").map_err(db_err)?;
+                if owner != new.plugin || (used == 0 && created_at <= cutoff) {
+                    return Ok(CreateRun::BlobNotFound);
+                }
+            }
+            if !steer.is_some_and(|policy| policy.model_vision) {
+                return Ok(CreateRun::VisionDisabled);
+            }
+        }
+
         // 1b. Try steering into an active run when `when_busy: "steer"`.
         if new.when_busy == WhenBusy::Steer
             && let (Some(session_name), Some(policy)) = (new.session.as_deref(), steer)
@@ -506,6 +547,15 @@ impl Store for SqliteStore {
                         .execute(&mut *tx)
                         .await
                         .map_err(db_err)?;
+
+                        for blob_id in &blob_ids {
+                            sqlx::query("UPDATE blobs SET used = 1 WHERE id = ?1 AND plugin = ?2")
+                                .bind(blob_id.as_str())
+                                .bind(&new.plugin)
+                                .execute(&mut *tx)
+                                .await
+                                .map_err(db_err)?;
+                        }
 
                         fault::point("steer_run.before_commit");
                         tx.commit().await.map_err(db_err)?;
@@ -644,6 +694,15 @@ impl Store for SqliteStore {
             &json!({}),
         )
         .await?;
+
+        for blob_id in &blob_ids {
+            sqlx::query("UPDATE blobs SET used = 1 WHERE id = ?1 AND plugin = ?2")
+                .bind(blob_id.as_str())
+                .bind(&new.plugin)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
 
         fault::point("create_run.before_commit");
         tx.commit().await.map_err(db_err)?;
@@ -1089,81 +1148,190 @@ impl Store for SqliteStore {
         Ok(past_runs)
     }
 
-    async fn load_run_images(
+    async fn upload_blob(
         &self,
-        run_id: &RunId,
-        min_turn: u32,
-        max_images: usize,
-        max_bytes: usize,
-    ) -> StoreResult<RunImages> {
-        let mut tx = self.readers.begin().await.map_err(db_err)?;
+        plugin: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+        now: Timestamp,
+    ) -> StoreResult<UploadBlob> {
+        let mut tx = self.begin_write().await?;
 
-        let meta_rows = sqlx::query(
-            "SELECT i.call_id, i.position, LENGTH(i.data) AS byte_len \
-             FROM tool_result_images i \
-             JOIN tool_calls tc ON tc.id = i.call_id \
-             WHERE tc.run_id = ?1 AND tc.turn_number >= ?2 \
-             ORDER BY tc.turn_number DESC, tc.position DESC, i.position DESC",
-        )
-        .bind(run_id.as_str())
-        .bind(i64::from(min_turn))
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-        if meta_rows.is_empty() {
-            return Ok(RunImages::default());
-        }
-
-        let mut selected: Vec<(String, i64)> = Vec::new();
-        let mut kept_bytes: usize = 0;
-        let mut stopped = false;
-        let mut omitted: usize = 0;
-
-        for row in meta_rows {
-            let call_id: String = row.try_get("call_id").map_err(db_err)?;
-            let position: i64 = row.try_get("position").map_err(db_err)?;
-            let len_i64: i64 = row.try_get("byte_len").map_err(db_err)?;
-            let byte_len = usize::try_from(len_i64)
-                .map_err(|_| corrupt_err(format!("invalid image byte length: {len_i64}")))?;
-
-            if !stopped
-                && selected.len() < max_images
-                && kept_bytes.saturating_add(byte_len) <= max_bytes
-            {
-                kept_bytes += byte_len;
-                selected.push((call_id, position));
-            } else {
-                stopped = true;
-                omitted += 1;
-            }
-        }
-
-        // Restore chronological order (oldest to newest, ascending position within each call).
-        selected.reverse();
-
-        let mut by_call: BTreeMap<CallId, Vec<ToolImage>> = BTreeMap::new();
-        for (call_id, position) in selected {
-            let row = sqlx::query(
-                "SELECT mime_type, data \
-                 FROM tool_result_images \
-                 WHERE call_id = ?1 AND position = ?2",
-            )
-            .bind(&call_id)
-            .bind(position)
-            .fetch_one(&mut *tx)
+        let cutoff = format_timestamp(now - chrono::Duration::seconds(BLOB_TTL_SECS));
+        sqlx::query("DELETE FROM blobs WHERE used = 0 AND created_at <= ?1")
+            .bind(&cutoff)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
 
-            let mime_type: String = row.try_get("mime_type").map_err(db_err)?;
-            let data: Vec<u8> = row.try_get("data").map_err(db_err)?;
-            by_call
-                .entry(CallId(call_id))
-                .or_default()
-                .push(ToolImage { mime_type, data });
+        let unused_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(size), 0) FROM blobs \
+             WHERE plugin = ?1 AND used = 0 AND created_at > ?2",
+        )
+        .bind(plugin)
+        .bind(&cutoff)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let current_unused = usize::try_from(unused_bytes).unwrap_or(usize::MAX);
+        if current_unused.saturating_add(data.len()) > MAX_UNUSED_BLOB_BYTES_PER_PLUGIN {
+            return Ok(UploadBlob::Overloaded);
         }
 
-        Ok(RunImages { by_call, omitted })
+        let blob_id = BlobId::generate();
+        let size = data.len();
+        let size_i64 = i64::try_from(size).map_err(db_err)?;
+        let created_at = format_timestamp(now);
+
+        sqlx::query(
+            "INSERT INTO blobs (id, plugin, mime_type, size, data, created_at, used) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+        )
+        .bind(blob_id.as_str())
+        .bind(plugin)
+        .bind(mime_type)
+        .bind(size_i64)
+        .bind(data)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        fault::point("upload_blob.before_commit");
+        tx.commit().await.map_err(db_err)?;
+        fault::point("upload_blob.after_commit");
+
+        Ok(UploadBlob::Created(BlobMeta {
+            blob_id,
+            mime_type: mime_type.to_owned(),
+            size,
+        }))
+    }
+
+    async fn blob_metadata(&self, blob_ids: &[BlobId]) -> StoreResult<HashMap<BlobId, BlobMeta>> {
+        if blob_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT id, mime_type, size FROM blobs WHERE id IN (");
+        let mut sep = qb.separated(", ");
+        for id in blob_ids {
+            sep.push_bind(id.as_str());
+        }
+        qb.push(")");
+
+        let rows = qb.build().fetch_all(&self.readers).await.map_err(db_err)?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("id").map_err(db_err)?;
+            let mime_type: String = row.try_get("mime_type").map_err(db_err)?;
+            let size_i64: i64 = row.try_get("size").map_err(db_err)?;
+            let size = usize::try_from(size_i64)
+                .map_err(|_| corrupt_err(format!("invalid blob size: {size_i64}")))?;
+            let blob_id = BlobId(id);
+            map.insert(
+                blob_id.clone(),
+                BlobMeta {
+                    blob_id,
+                    mime_type,
+                    size,
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    async fn load_blobs(&self, blob_ids: &[BlobId]) -> StoreResult<HashMap<BlobId, ToolImage>> {
+        if blob_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT id, mime_type, data FROM blobs WHERE id IN (");
+        let mut sep = qb.separated(", ");
+        for id in blob_ids {
+            sep.push_bind(id.as_str());
+        }
+        qb.push(")");
+
+        let rows = qb.build().fetch_all(&self.readers).await.map_err(db_err)?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("id").map_err(db_err)?;
+            let mime_type: String = row.try_get("mime_type").map_err(db_err)?;
+            let data: Vec<u8> = row.try_get("data").map_err(db_err)?;
+            map.insert(BlobId(id), ToolImage { mime_type, data });
+        }
+        Ok(map)
+    }
+
+    async fn tool_image_metadata(
+        &self,
+        run_id: &RunId,
+        min_turn: u32,
+    ) -> StoreResult<Vec<ToolImageMeta>> {
+        let rows = sqlx::query(
+            "SELECT i.call_id, i.position, i.mime_type, LENGTH(i.data) AS byte_len \
+             FROM tool_result_images i \
+             JOIN tool_calls tc ON tc.id = i.call_id \
+             WHERE tc.run_id = ?1 AND tc.turn_number >= ?2 \
+             ORDER BY tc.turn_number ASC, tc.position ASC, i.position ASC",
+        )
+        .bind(run_id.as_str())
+        .bind(i64::from(min_turn))
+        .fetch_all(&self.readers)
+        .await
+        .map_err(db_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let call_id: String = row.try_get("call_id").map_err(db_err)?;
+            let pos_i64: i64 = row.try_get("position").map_err(db_err)?;
+            let position = usize::try_from(pos_i64)
+                .map_err(|_| corrupt_err(format!("invalid image position: {pos_i64}")))?;
+            let mime_type: String = row.try_get("mime_type").map_err(db_err)?;
+            let len_i64: i64 = row.try_get("byte_len").map_err(db_err)?;
+            let size = usize::try_from(len_i64)
+                .map_err(|_| corrupt_err(format!("invalid image byte length: {len_i64}")))?;
+            out.push(ToolImageMeta {
+                call_id: CallId(call_id),
+                position,
+                mime_type,
+                size,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn load_selected_tool_images(
+        &self,
+        keys: &[(CallId, usize)],
+    ) -> StoreResult<BTreeMap<CallId, Vec<ToolImage>>> {
+        if keys.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut tx = self.readers.begin().await.map_err(db_err)?;
+        let mut by_call: BTreeMap<CallId, Vec<ToolImage>> = BTreeMap::new();
+        for (call_id, position) in keys {
+            let row = sqlx::query(
+                "SELECT mime_type, data FROM tool_result_images \
+                 WHERE call_id = ?1 AND position = ?2",
+            )
+            .bind(call_id.as_str())
+            .bind(i64::try_from(*position).map_err(db_err)?)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if let Some(row) = row {
+                let mime_type: String = row.try_get("mime_type").map_err(db_err)?;
+                let data: Vec<u8> = row.try_get("data").map_err(db_err)?;
+                by_call
+                    .entry(call_id.clone())
+                    .or_default()
+                    .push(ToolImage { mime_type, data });
+            }
+        }
+        Ok(by_call)
     }
 
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {

@@ -1,39 +1,49 @@
 //! Pure prompt construction and tool-result formatting helpers.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::tools::is_valid_wire_name;
 use crate::types::{
-    ChatMessage, Injections, InputPart, JsonObject, ModelToolCall, PastRun, RunImages, RunState,
-    SessionReplacement, ToolImage, ToolOutcome, ToolResult, Turn,
+    BlobId, CallId, ChatMessage, Injections, InputPart, JsonObject, ModelToolCall, PastRun,
+    RunImages, RunState, SessionReplacement, ToolImage, ToolImageMeta, ToolOutcome, ToolResult,
+    Turn, UserContentPart,
 };
 
 const UNKNOWN_WARNING: &str = "Outcome unknown: the tool may already have taken effect. Check the current state before trying again.";
 
-/// Builds the full message list for an LLM call from the agent's prompt,
-/// past runs (oldest first), optional session replacement, and the current run's state.
-pub(crate) fn build_messages(
-    agent_prompt: &str,
+/// An image slot in chronological conversation order, used for unified size-first
+/// budget selection before loading any image bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ImageCandidate {
+    UserBlob { occurrence: usize, blob_id: BlobId },
+    ToolImage { call_id: CallId, position: usize },
+}
+
+/// Images selected to be attached to one model request, plus MIME types for
+/// omitted user images so their markers stay informative.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RequestImages {
+    pub kept_user_occurrences: HashSet<usize>,
+    pub blobs: HashMap<BlobId, ToolImage>,
+    pub blob_mimes: HashMap<BlobId, String>,
+    pub tool_images: RunImages,
+}
+
+/// Walks the visible conversation in exact `build_messages` order and returns
+/// all candidate user and tool images (oldest first) without loading bytes.
+pub(crate) fn collect_image_candidates(
     state: &RunState,
     history: &[PastRun],
     replacement: Option<&SessionReplacement>,
-    run_images: &RunImages,
-) -> Vec<ChatMessage> {
-    let mut messages = Vec::new();
+    tool_meta: &[ToolImageMeta],
+) -> Vec<ImageCandidate> {
+    let mut out = Vec::new();
+    let mut user_occurrence = 0usize;
 
-    if let Some(system) = build_system_message(agent_prompt, state.injections.as_ref()) {
-        messages.push(ChatMessage::System(system));
-    }
-
-    if let Some(rep) = replacement
-        && !rep.text.is_empty()
-    {
-        push_user_message(&mut messages, rep.text.clone());
-    }
-
-    let mut omission_noted = false;
     for past in history {
         let input_replaced = replacement.is_some_and(|rep| past.seq <= rep.through_run_seq);
         if !input_replaced {
-            push_user_message(&mut messages, format_input(&past.input));
+            push_input_candidates(&mut out, &mut user_occurrence, &past.input);
         }
         let max_past_turn = past.turns.last().map_or(0, |t| t.number);
         for turn in &past.turns {
@@ -47,7 +57,125 @@ pub(crate) fn build_messages(
                 .iter()
                 .filter(|m| m.delivered_turn == Some(turn.number))
             {
-                push_user_message(&mut messages, format_input(&msg.input));
+                push_input_candidates(&mut out, &mut user_occurrence, &msg.input);
+            }
+        }
+        let trailing_replaced = replacement.is_some_and(|rep| past.seq < rep.through_run_seq);
+        if !trailing_replaced {
+            for msg in past
+                .steered
+                .iter()
+                .filter(|m| m.delivered_turn.is_none_or(|t| t > max_past_turn))
+            {
+                push_input_candidates(&mut out, &mut user_occurrence, &msg.input);
+            }
+        }
+    }
+
+    push_input_candidates(&mut out, &mut user_occurrence, &state.run.input);
+    let max_current_turn = state.turns.last().map_or(0, |t| t.number);
+    for turn in &state.turns {
+        if replacement.is_some_and(|rep| {
+            (state.run.seq, turn.number) <= (rep.through_run_seq, rep.through_turn_number)
+        }) {
+            continue;
+        }
+        for msg in state
+            .steered
+            .iter()
+            .filter(|m| m.delivered_turn == Some(turn.number))
+        {
+            push_input_candidates(&mut out, &mut user_occurrence, &msg.input);
+        }
+        for call in &turn.calls {
+            for meta in tool_meta.iter().filter(|m| m.call_id == call.id) {
+                out.push(ImageCandidate::ToolImage {
+                    call_id: meta.call_id.clone(),
+                    position: meta.position,
+                });
+            }
+        }
+    }
+    for msg in state
+        .steered
+        .iter()
+        .filter(|m| m.delivered_turn.is_some_and(|t| t > max_current_turn))
+    {
+        push_input_candidates(&mut out, &mut user_occurrence, &msg.input);
+    }
+
+    out
+}
+
+fn push_input_candidates(
+    out: &mut Vec<ImageCandidate>,
+    user_occurrence: &mut usize,
+    parts: &[InputPart],
+) {
+    for part in parts {
+        if let InputPart::Image { blob_id } = part {
+            out.push(ImageCandidate::UserBlob {
+                occurrence: *user_occurrence,
+                blob_id: blob_id.clone(),
+            });
+            *user_occurrence += 1;
+        }
+    }
+}
+
+/// Builds the full message list for an LLM call from the agent's prompt,
+/// past runs (oldest first), optional session replacement, and the current run's state.
+pub(crate) fn build_messages(
+    agent_prompt: &str,
+    state: &RunState,
+    history: &[PastRun],
+    replacement: Option<&SessionReplacement>,
+    images: &RequestImages,
+) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    let mut user_occurrence = 0usize;
+
+    if let Some(system) = build_system_message(agent_prompt, state.injections.as_ref()) {
+        messages.push(ChatMessage::System(system));
+    }
+
+    if let Some(rep) = replacement
+        && !rep.text.is_empty()
+    {
+        push_user_text(&mut messages, rep.text.clone());
+    }
+
+    let mut omission_noted = false;
+    for past in history {
+        let input_replaced = replacement.is_some_and(|rep| past.seq <= rep.through_run_seq);
+        if !input_replaced {
+            push_user_input(
+                &mut messages,
+                &past.input,
+                None,
+                images,
+                &mut user_occurrence,
+            );
+        }
+        let max_past_turn = past.turns.last().map_or(0, |t| t.number);
+        for turn in &past.turns {
+            if replacement.is_some_and(|rep| {
+                (past.seq, turn.number) <= (rep.through_run_seq, rep.through_turn_number)
+            }) {
+                continue;
+            }
+            for msg in past
+                .steered
+                .iter()
+                .filter(|m| m.delivered_turn == Some(turn.number))
+            {
+                push_user_input(
+                    &mut messages,
+                    &msg.input,
+                    None,
+                    images,
+                    &mut user_occurrence,
+                );
             }
             push_turn(&mut messages, turn, false, None, &mut omission_noted);
         }
@@ -60,14 +188,24 @@ pub(crate) fn build_messages(
                 .iter()
                 .filter(|m| m.delivered_turn.is_none_or(|t| t > max_past_turn))
             {
-                push_user_message(&mut messages, format_input(&msg.input));
+                push_user_input(
+                    &mut messages,
+                    &msg.input,
+                    None,
+                    images,
+                    &mut user_occurrence,
+                );
             }
         }
     }
 
-    push_user_message(
+    let bg = format_background(state.injections.as_ref());
+    push_user_input(
         &mut messages,
-        format_current_input(&state.run.input, state.injections.as_ref()),
+        &state.run.input,
+        bg.as_deref(),
+        images,
+        &mut user_occurrence,
     );
     let max_current_turn = state.turns.last().map_or(0, |t| t.number);
     for turn in &state.turns {
@@ -81,13 +219,19 @@ pub(crate) fn build_messages(
             .iter()
             .filter(|m| m.delivered_turn == Some(turn.number))
         {
-            push_user_message(&mut messages, format_input(&msg.input));
+            push_user_input(
+                &mut messages,
+                &msg.input,
+                None,
+                images,
+                &mut user_occurrence,
+            );
         }
         push_turn(
             &mut messages,
             turn,
             true,
-            Some(run_images),
+            Some(&images.tool_images),
             &mut omission_noted,
         );
     }
@@ -97,7 +241,13 @@ pub(crate) fn build_messages(
         .iter()
         .filter(|m| m.delivered_turn.is_some_and(|t| t > max_current_turn))
     {
-        push_user_message(&mut messages, format_input(&msg.input));
+        push_user_input(
+            &mut messages,
+            &msg.input,
+            None,
+            images,
+            &mut user_occurrence,
+        );
     }
 
     messages
@@ -125,18 +275,7 @@ fn build_system_message(agent_prompt: &str, injections: Option<&Injections>) -> 
     }
 }
 
-fn format_input(parts: &[InputPart]) -> String {
-    parts
-        .iter()
-        .map(|part| match part {
-            InputPart::Text { text } => text.as_str(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn format_current_input(parts: &[InputPart], injections: Option<&Injections>) -> String {
-    let input = format_input(parts);
+fn format_background(injections: Option<&Injections>) -> Option<String> {
     let bg_items: Vec<_> = injections
         .into_iter()
         .flat_map(|i| i.background.iter())
@@ -144,7 +283,7 @@ fn format_current_input(parts: &[InputPart], injections: Option<&Injections>) ->
         .collect();
 
     if bg_items.is_empty() {
-        return input;
+        return None;
     }
 
     let mut out =
@@ -158,25 +297,145 @@ fn format_current_input(parts: &[InputPart], injections: Option<&Injections>) ->
         out.push('\n');
     }
     out.push_str("</background>");
-
-    if !input.is_empty() {
-        out.push_str("\n\n");
-        out.push_str(&input);
-    }
-
-    out
+    Some(out)
 }
 
-fn push_user_message(messages: &mut Vec<ChatMessage>, text: String) {
-    if let Some(ChatMessage::User(prev)) = messages.last_mut() {
-        if prev.is_empty() {
-            *prev = text;
-        } else if !text.is_empty() {
-            prev.push_str("\n\n");
-            prev.push_str(&text);
+fn push_user_text(messages: &mut Vec<ChatMessage>, text: String) {
+    match messages.last_mut() {
+        Some(ChatMessage::User(prev)) => {
+            if prev.is_empty() {
+                *prev = text;
+            } else if !text.is_empty() {
+                prev.push_str("\n\n");
+                prev.push_str(&text);
+            }
         }
-    } else {
-        messages.push(ChatMessage::User(text));
+        Some(ChatMessage::UserParts(parts)) => {
+            if !text.is_empty() {
+                if let Some(UserContentPart::Text(prev)) = parts.last_mut() {
+                    if prev.is_empty() {
+                        *prev = text;
+                    } else {
+                        prev.push_str("\n\n");
+                        prev.push_str(&text);
+                    }
+                } else {
+                    parts.push(UserContentPart::Text(text));
+                }
+            }
+        }
+        _ => messages.push(ChatMessage::User(text)),
+    }
+}
+
+fn push_user_input(
+    messages: &mut Vec<ChatMessage>,
+    input: &[InputPart],
+    background: Option<&str>,
+    images: &RequestImages,
+    user_occurrence: &mut usize,
+) {
+    let mut parts: Vec<UserContentPart> = Vec::new();
+    let mut has_image = false;
+
+    if let Some(bg) = background {
+        parts.push(UserContentPart::Text(bg.to_owned()));
+    }
+
+    let mut first_input_part = true;
+    for item in input {
+        let sep = if first_input_part && background.is_some() {
+            "\n\n"
+        } else {
+            "\n"
+        };
+        first_input_part = false;
+        match item {
+            InputPart::Text { text } => {
+                if let Some(UserContentPart::Text(prev)) = parts.last_mut() {
+                    if !text.is_empty() {
+                        if !prev.is_empty() {
+                            prev.push_str(sep);
+                        }
+                        prev.push_str(text);
+                    }
+                } else {
+                    parts.push(UserContentPart::Text(text.clone()));
+                }
+            }
+            InputPart::Image { blob_id } => {
+                let occ = *user_occurrence;
+                *user_occurrence += 1;
+                if images.kept_user_occurrences.contains(&occ)
+                    && let Some(img) = images.blobs.get(blob_id)
+                {
+                    has_image = true;
+                    parts.push(UserContentPart::Image(img.clone()));
+                } else {
+                    let marker = match images.blob_mimes.get(blob_id) {
+                        Some(mime) => format!("[image {mime} omitted]"),
+                        None => "[image omitted]".to_owned(),
+                    };
+                    if let Some(UserContentPart::Text(prev)) = parts.last_mut() {
+                        if !prev.is_empty() {
+                            prev.push_str(sep);
+                        }
+                        prev.push_str(&marker);
+                    } else {
+                        parts.push(UserContentPart::Text(marker));
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_image {
+        let text = match parts.pop() {
+            Some(UserContentPart::Text(t)) => t,
+            _ => String::new(),
+        };
+        push_user_text(messages, text);
+        return;
+    }
+
+    match messages.last_mut() {
+        Some(ChatMessage::User(prev)) => {
+            let prev_text = std::mem::take(prev);
+            let mut merged = Vec::with_capacity(1 + parts.len());
+            if !prev_text.is_empty() {
+                merged.push(UserContentPart::Text(prev_text));
+            }
+            for part in parts {
+                match (merged.last_mut(), part) {
+                    (Some(UserContentPart::Text(p)), UserContentPart::Text(t)) => {
+                        if !t.is_empty() {
+                            if !p.is_empty() {
+                                p.push_str("\n\n");
+                            }
+                            p.push_str(&t);
+                        }
+                    }
+                    (_, other) => merged.push(other),
+                }
+            }
+            *messages.last_mut().unwrap() = ChatMessage::UserParts(merged);
+        }
+        Some(ChatMessage::UserParts(prev_parts)) => {
+            for part in parts {
+                match (prev_parts.last_mut(), part) {
+                    (Some(UserContentPart::Text(p)), UserContentPart::Text(t)) => {
+                        if !t.is_empty() {
+                            if !p.is_empty() {
+                                p.push_str("\n\n");
+                            }
+                            p.push_str(&t);
+                        }
+                    }
+                    (_, other) => prev_parts.push(other),
+                }
+            }
+        }
+        _ => messages.push(ChatMessage::UserParts(parts)),
     }
 }
 
@@ -352,7 +611,7 @@ mod tests {
     #[test]
     fn empty_prompt_and_no_instructions_omits_system_message() {
         let state = make_state("hello", None, Vec::new());
-        let msgs = build_messages("", &state, &[], None, &RunImages::default());
+        let msgs = build_messages("", &state, &[], None, &RequestImages::default());
         assert_eq!(msgs, vec![ChatMessage::User("hello".to_owned())]);
     }
 
@@ -375,7 +634,7 @@ mod tests {
             }],
         };
         let state = make_state("recommend a song", Some(inj), Vec::new());
-        let msgs = build_messages("Base prompt.", &state, &[], None, &RunImages::default());
+        let msgs = build_messages("Base prompt.", &state, &[], None, &RequestImages::default());
         assert_eq!(msgs.len(), 2);
         assert_eq!(
             msgs[0],
@@ -433,7 +692,7 @@ mod tests {
             usage: None,
         };
         let state = make_state("new q", None, vec![cur_turn]);
-        let msgs = build_messages("sys", &state, &[past], None, &RunImages::default());
+        let msgs = build_messages("sys", &state, &[past], None, &RequestImages::default());
         assert_eq!(
             msgs,
             vec![
@@ -495,7 +754,7 @@ mod tests {
             &state,
             &[past_no_turns, past_empty_turn],
             None,
-            &RunImages::default(),
+            &RequestImages::default(),
         );
         assert_eq!(
             msgs,

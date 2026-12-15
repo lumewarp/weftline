@@ -44,6 +44,7 @@ struct FakeCoreState {
     get_reply: Option<Result<RunView, ApiError>>,
     reset_reply: Option<Result<(), ApiError>>,
     resolve_reply: Option<Result<(), ApiError>>,
+    upload_reply: Option<Result<weftline::types::BlobMeta, ApiError>>,
     last_reset: Option<SessionKey>,
     last_resolve: Option<(String, HookId, HookDecision, Option<String>)>,
 }
@@ -76,6 +77,10 @@ impl FakeCoreApi {
 
     fn set_resolve_reply(&self, reply: Result<(), ApiError>) {
         self.state.lock().unwrap().resolve_reply = Some(reply);
+    }
+
+    fn set_upload_reply(&self, reply: Option<Result<weftline::types::BlobMeta, ApiError>>) {
+        self.state.lock().unwrap().upload_reply = reply;
     }
 
     fn started_runs(&self) -> Vec<NewRun> {
@@ -157,6 +162,22 @@ impl CoreApi for FakeCoreApi {
         _max_message_bytes: usize,
     ) -> Result<weftline::types::HookReadPage, ApiError> {
         Err(ApiError::NotFound)
+    }
+
+    async fn upload_blob(
+        &self,
+        _plugin: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+    ) -> Result<weftline::types::BlobMeta, ApiError> {
+        if let Some(reply) = self.state.lock().unwrap().upload_reply.clone() {
+            return reply;
+        }
+        Ok(weftline::types::BlobMeta {
+            blob_id: weftline::types::BlobId::generate(),
+            mime_type: mime_type.to_owned(),
+            size: data.len(),
+        })
     }
 }
 
@@ -742,8 +763,20 @@ async fn validation_table_ws_and_http_and_fingerprint() {
                 StatusCode::BAD_REQUEST,
             ),
             (
-                "reserved input type",
-                json!({"agent": "bot", "request_id": "r7", "input": [{"type": "image", "url": "http://x"}]}),
+                "unsupported input type",
+                json!({"agent": "bot", "request_id": "r7", "input": [{"type": "audio", "url": "http://x"}]}),
+                "invalid",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "empty image blob_id",
+                json!({"agent": "bot", "request_id": "r7b", "input": [{"type": "image", "blob_id": ""}]}),
+                "invalid",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "more than 10 image parts",
+                json!({"agent": "bot", "request_id": "r7c", "input": (0..11).map(|i| json!({"type": "image", "blob_id": format!("blob_{i}")})).collect::<Vec<_>>()}),
                 "invalid",
                 StatusCode::BAD_REQUEST,
             ),
@@ -2417,6 +2450,7 @@ async fn steer_http_status_and_ws_run_steered_observer_and_own_view() {
                 Some(SteerPolicy {
                     has_run_before_gate: false,
                     max_turns: 10,
+                    model_vision: false,
                 }),
             )
             .await
@@ -2451,6 +2485,293 @@ async fn steer_http_status_and_ws_run_steered_observer_and_own_view() {
         assert_eq!(obs_ev["run_id"], run_id.as_str());
         assert_eq!(obs_ev["data"], json!({ "turn": 1 }));
         assert!(obs_ev.get("metadata").is_none());
+
+        h.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn post_blobs_validation_limits_auth_chunked_and_image_inputs_ws_http() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use weftline::types::MAX_TOOL_IMAGE_BYTES;
+
+    timeout(TEST_TIMEOUT, async {
+        // Use a small max_message_bytes (64 KiB) to prove /v1/blobs has its own 5 MiB limit.
+        let h = Harness::start_with_max_bytes(64 * 1024).await;
+        let http = reqwest::Client::new();
+        let blobs_url = h.http_url("/v1/blobs");
+
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let webp = b"RIFF\x04\x00\x00\x00WEBP\x01\x02".to_vec();
+
+        // 1. Auth errors: no token and wrong token -> 401.
+        let r = http
+            .post(&blobs_url)
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("wrong-token-0123456789")
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Permission error: plugin without trigger -> 403.
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("tok-observer")
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        // 3. Valid PNG, JPEG, WebP -> 201 Created with { blob_id, mime_type, size }.
+        for (mime, body) in [
+            ("image/png", png.clone()),
+            ("image/jpeg", jpeg.clone()),
+            ("image/webp", webp.clone()),
+        ] {
+            let r = http
+                .post(&blobs_url)
+                .bearer_auth("tok-discord")
+                .header("content-type", mime)
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::CREATED, "mime={mime}");
+            let v: Value = r.json().await.unwrap();
+            assert!(v["blob_id"].as_str().unwrap().starts_with("blob_"));
+            assert_eq!(v["mime_type"], mime);
+            assert_eq!(v["size"], body.len());
+        }
+
+        // 4. Missing Content-Type, unsupported Content-Type, empty body, magic-byte mismatch -> 400 invalid.
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("tok-discord")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "invalid");
+
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("tok-discord")
+            .header("content-type", "image/gif")
+            .body(b"GIF89a".to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "invalid");
+
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("tok-discord")
+            .header("content-type", "image/png")
+            .body(Vec::<u8>::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "invalid");
+
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("tok-discord")
+            .header("content-type", "image/jpeg")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "invalid");
+
+        // 5. Exactly 5 MiB succeeds even though max_message_bytes is 64 KiB!
+        let mut exact_5mib = png.clone();
+        exact_5mib.resize(MAX_TOOL_IMAGE_BYTES, 0x42);
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("tok-discord")
+            .header("content-type", "image/png")
+            .body(exact_5mib)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["size"],
+            MAX_TOOL_IMAGE_BYTES
+        );
+
+        // 6. 5 MiB + 1 byte WITH Content-Length -> 413 invalid.
+        let mut over_5mib = png.clone();
+        over_5mib.resize(MAX_TOOL_IMAGE_BYTES + 1, 0x42);
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("tok-discord")
+            .header("content-type", "image/png")
+            .body(over_5mib)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "invalid");
+
+        // 7. 5 MiB + 1 byte WITHOUT Content-Length (Transfer-Encoding: chunked) -> 413 invalid.
+        {
+            let mut stream = tokio::net::TcpStream::connect(h.addr).await.unwrap();
+            let headers = format!(
+                "POST /v1/blobs HTTP/1.1\r\n\
+                 Host: {}\r\n\
+                 Authorization: Bearer tok-discord\r\n\
+                 Content-Type: image/png\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Connection: close\r\n\r\n",
+                h.addr
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            let chunk_size = 64 * 1024;
+            let mut first = png.clone();
+            first.resize(chunk_size, 0x55);
+            let chunk = vec![0x55u8; chunk_size];
+            // 80 * 64 KiB = 5 MiB; send 81 chunks (5 MiB + 64 KiB) or stop early if server closes.
+            let mut sent_all = true;
+            for idx in 0..81 {
+                let data = if idx == 0 { &first } else { &chunk };
+                let prefix = format!("{:x}\r\n", data.len());
+                if stream.write_all(prefix.as_bytes()).await.is_err()
+                    || stream.write_all(data).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    sent_all = false;
+                    break;
+                }
+            }
+            if sent_all {
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+            let mut resp_buf = Vec::new();
+            let _ = stream.read_to_end(&mut resp_buf).await;
+            let resp_text = String::from_utf8_lossy(&resp_buf);
+            assert!(
+                resp_text.starts_with("HTTP/1.1 413"),
+                "expected 413 for chunked >5 MiB, got: {resp_text}"
+            );
+            assert!(
+                resp_text.contains("\"code\":\"invalid\""),
+                "expected invalid error code: {resp_text}"
+            );
+        }
+
+        // 8. Overloaded -> 429 overloaded.
+        h.api.set_upload_reply(Some(Err(ApiError::Overloaded)));
+        let r = http
+            .post(&blobs_url)
+            .bearer_auth("tok-discord")
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            r.json::<Value>().await.unwrap()["error"]["code"],
+            "overloaded"
+        );
+        h.api.set_upload_reply(None);
+
+        // 9. Image-only, mixed order, and 10-image inputs accepted on both WS and HTTP.
+        let mut ws = h.connect("tok-discord").await;
+        ws.call("initialize", json!({ "versions": [1], "hooks": [] }))
+            .await
+            .unwrap();
+
+        let image_only = json!({
+            "agent": "bot",
+            "request_id": "img-only-ws",
+            "input": [{ "type": "image", "blob_id": "blob_1" }]
+        });
+        ws.call("run.start", image_only)
+            .await
+            .expect("ws image-only must succeed");
+
+        let mixed = json!({
+            "agent": "bot",
+            "request_id": "img-mixed-http",
+            "input": [
+                { "type": "text", "text": "before" },
+                { "type": "image", "blob_id": "blob_a" },
+                { "type": "text", "text": "middle" },
+                { "type": "image", "blob_id": "blob_b" },
+                { "type": "text", "text": "after" }
+            ]
+        });
+        let r = http
+            .post(h.http_url("/v1/runs"))
+            .bearer_auth("tok-discord")
+            .json(&mixed)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+
+        let ten_images = json!({
+            "agent": "bot",
+            "request_id": "img-10-http",
+            "input": (0..10).map(|i| json!({ "type": "image", "blob_id": format!("blob_{i}") })).collect::<Vec<_>>()
+        });
+        let r = http
+            .post(h.http_url("/v1/runs"))
+            .bearer_auth("tok-discord")
+            .json(&ten_images)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+
+        // Check that FakeCoreApi received the exact mixed part order.
+        let started = h.api.started_runs();
+        let mixed_run = started
+            .iter()
+            .find(|r| r.request_id == "img-mixed-http")
+            .unwrap();
+        assert_eq!(
+            mixed_run.input,
+            vec![
+                InputPart::Text {
+                    text: "before".into()
+                },
+                InputPart::Image {
+                    blob_id: weftline::types::BlobId("blob_a".into())
+                },
+                InputPart::Text {
+                    text: "middle".into()
+                },
+                InputPart::Image {
+                    blob_id: weftline::types::BlobId("blob_b".into())
+                },
+                InputPart::Text {
+                    text: "after".into()
+                },
+            ]
+        );
 
         h.shutdown().await;
     })
