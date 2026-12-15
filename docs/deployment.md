@@ -51,6 +51,12 @@ curl http://127.0.0.1:8787/healthz
 - **Volume permissions.** Docker named volumes inherit `/data` ownership (`uid 10001`). If you use a host bind mount instead, ensure `uid 10001` has write access.
 - **Non-root container.** Core runs as `uid 10001`, not root.
 
+## Upgrading
+
+New SQLite migrations run automatically at the first start of a newer core. Migration `0004` rebuilds the `events` table, so starting a large database can take a while. Back up the database (and any `-wal`/`-shm` files) first. Once a newer core has started, older versions cannot open the database.
+
+If a plugin subscribes without a `types` filter, it now receives the new event types `model.completed`, `session.reset`, and `run.steered`. `session.reset` has `run_id: null` and no `metadata`. Subscribers should allow a null `run_id` and ignore unknown event types; see [protocol.md](protocol.md#5-subscribe) for their payloads.
+
 ## Releasing
 
 Run this from a clean `main`. It sets the version in `Cargo.toml`, `Cargo.lock`, and the Python client, then commits and tags. Nothing is pushed:
@@ -79,6 +85,9 @@ Core writes structured logs to `stderr`. Every step of a run shares the same `ru
 | `calling tool` / `tool finished` | MCP tool invocation started / finished |
 | `tool not run` | Tool call skipped (blocked by hook or unknown tool) |
 | `run suspended until the plugin decides` / `hook decided` | Gate hook suspended the run / resolved |
+| `run steered` | A message joined an active run via `when_busy: "steer"` |
+| `session reset` | Session history boundary and stored `model.before` replacement cleared |
+| `blob uploaded` | Image blob stored: blob id, plugin, MIME type, size |
 | `run completed` / `run failed` / `run cancelled` | Terminal run state |
 
 Logs never include conversation content, tool arguments, tool outputs, or API keys. The only exception is upstream error text returned by the model endpoint, which appears verbatim in `reason`.
@@ -99,6 +108,8 @@ To test crash recovery yourself, see [testing.md](testing.md#5-kill--9-core-mid-
 |---|---|
 | `run.start` acknowledged | Persisted in SQLite before replying; resumes in original queue order without duplicate execution. |
 | Mid-LLM response | Re-queries the model with a new `message_id`; the previous partial delta stream will never complete. |
+| `model.before` replacement | Replacement and answered mark commit atomically. Before that commit, core asks the hook again with the same `hook_id`; after it, core reuses the stored answer. |
+| Steered message delivery | One transaction assigns the turn and emits `run.steered`. A committed delivery is never repeated or renumbered; pending messages wait for the next turn. |
 | `tool.started` written, no result (`replay: unsafe`) | Does not re-run; records outcome `unknown` and informs the model that the action may have already taken effect. |
 | `tool.started` written, no result (`replay: safe`) | Re-runs with the same `call_id`; tools should deduplicate on `call_id`. |
 | Suspended on gate hook | Decision state lives in SQLite and survives core restarts. Hooks past `expires_at` resolve as `block`. |

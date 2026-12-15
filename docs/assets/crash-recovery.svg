@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 210" width="760" height="210" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
-  <rect x="0.5" y="0.5" width="759" height="209" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 316" width="760" height="316" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <rect x="0.5" y="0.5" width="759" height="315" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
@@ -7,9 +7,9 @@
   </defs>
   <text x="24" y="28" font-size="12.5" font-weight="700" fill="#0f172a">Core Restart &amp; Crash Recovery</text>
 
-  <rect x="24" y="86" width="136" height="48" rx="8" fill="#0f172a"/>
-  <text x="92" y="107" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">Core Restart</text>
-  <text x="92" y="123" text-anchor="middle" font-size="10" fill="#94a3b8">SQLite WAL</text>
+  <rect x="24" y="140" width="136" height="48" rx="8" fill="#0f172a"/>
+  <text x="92" y="161" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">Core Restart</text>
+  <text x="92" y="177" text-anchor="middle" font-size="10" fill="#94a3b8">SQLite WAL</text>
 
   <rect x="228" y="34" width="174" height="34" rx="7" fill="#f8fafc" stroke="#94a3b8"/>
   <text x="315" y="56" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">Mid-LLM response</text>
@@ -17,27 +17,43 @@
   <text x="589" y="56" text-anchor="middle" font-size="11" fill="#0c4a6e">Re-query LLM with new message_id</text>
 
   <rect x="228" y="78" width="174" height="34" rx="7" fill="#f8fafc" stroke="#94a3b8"/>
-  <text x="315" y="100" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">tool.started (safe)</text>
-  <rect x="444" y="78" width="290" height="34" rx="7" fill="#f0fdf4" stroke="#16a34a"/>
-  <text x="589" y="100" text-anchor="middle" font-size="11" fill="#14532d">Replay MCP call with same call_id</text>
+  <text x="315" y="100" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">model.before reply</text>
+  <rect x="444" y="78" width="290" height="34" rx="7" fill="#fdf4ff" stroke="#a21caf"/>
+  <text x="589" y="100" text-anchor="middle" font-size="11" fill="#701a75">Re-ask before commit; reuse after commit</text>
 
   <rect x="228" y="122" width="174" height="34" rx="7" fill="#f8fafc" stroke="#94a3b8"/>
-  <text x="315" y="144" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">tool.started (unsafe)</text>
-  <rect x="444" y="122" width="290" height="34" rx="7" fill="#fff7ed" stroke="#ea580c"/>
-  <text x="589" y="144" text-anchor="middle" font-size="11" fill="#9a3412">Record outcome = unknown; inform model</text>
+  <text x="315" y="144" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">steered delivery</text>
+  <rect x="444" y="122" width="290" height="34" rx="7" fill="#fdf4ff" stroke="#a21caf"/>
+  <text x="589" y="144" text-anchor="middle" font-size="11" fill="#701a75">Committed turn kept; pending next turn</text>
 
   <rect x="228" y="166" width="174" height="34" rx="7" fill="#f8fafc" stroke="#94a3b8"/>
-  <text x="315" y="188" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">suspended hook</text>
-  <rect x="444" y="166" width="290" height="34" rx="7" fill="#fdf4ff" stroke="#a21caf"/>
-  <text x="589" y="188" text-anchor="middle" font-size="11" fill="#701a75">Keep waiting (or block if past expires_at)</text>
+  <text x="315" y="188" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">tool.started (safe)</text>
+  <rect x="444" y="166" width="290" height="34" rx="7" fill="#f0fdf4" stroke="#16a34a"/>
+  <text x="589" y="188" text-anchor="middle" font-size="11" fill="#14532d">Replay MCP call with same call_id</text>
 
-  <path d="M 160 110 L 194 110 L 194 51 L 226 51" fill="none" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
-  <path d="M 194 95 L 226 95" fill="none" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
-  <path d="M 194 110 L 194 183 L 226 183" fill="none" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
-  <path d="M 194 139 L 226 139" fill="none" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <rect x="228" y="210" width="174" height="34" rx="7" fill="#f8fafc" stroke="#94a3b8"/>
+  <text x="315" y="232" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">tool.started (unsafe)</text>
+  <rect x="444" y="210" width="290" height="34" rx="7" fill="#fff7ed" stroke="#ea580c"/>
+  <text x="589" y="232" text-anchor="middle" font-size="11" fill="#9a3412">Record outcome = unknown; inform model</text>
+
+  <rect x="228" y="254" width="174" height="34" rx="7" fill="#f8fafc" stroke="#94a3b8"/>
+  <text x="315" y="276" text-anchor="middle" font-size="11.5" font-weight="600" fill="#0f172a">suspended hook</text>
+  <rect x="444" y="254" width="290" height="34" rx="7" fill="#fdf4ff" stroke="#a21caf"/>
+  <text x="589" y="276" text-anchor="middle" font-size="11" fill="#701a75">Keep waiting (or block if past expires_at)</text>
+
+  <line x1="160" y1="164" x2="194" y2="164" stroke="#475569" stroke-width="1.4"/>
+  <line x1="194" y1="51" x2="194" y2="271" stroke="#475569" stroke-width="1.4"/>
+  <line x1="194" y1="51" x2="226" y2="51" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="194" y1="95" x2="226" y2="95" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="194" y1="139" x2="226" y2="139" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="194" y1="183" x2="226" y2="183" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="194" y1="227" x2="226" y2="227" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="194" y1="271" x2="226" y2="271" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
 
   <line x1="402" y1="51" x2="442" y2="51" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
   <line x1="402" y1="95" x2="442" y2="95" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
   <line x1="402" y1="139" x2="442" y2="139" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
   <line x1="402" y1="183" x2="442" y2="183" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="402" y1="227" x2="442" y2="227" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
+  <line x1="402" y1="271" x2="442" y2="271" stroke="#475569" stroke-width="1.4" marker-end="url(#a)"/>
 </svg>

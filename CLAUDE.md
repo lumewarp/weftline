@@ -14,13 +14,16 @@ Ask in this order:
 
 Removing something from core is progress when the guarantees still hold.
 
-Known misfit: history trimming (`history_runs`, halving on overflow) is policy that lives in core because plugins can replace it only in part (`history_runs: 0` plus text from `run.before`). Do not build more on top of it.
+Known misfit: history trimming (`history_runs`, halving on overflow) is policy that lives in core. A `model.before` plugin can replace earlier conversation completely; core still applies `history_runs` before hooks see history and halves on overflow as the fallback when no plugin answers. Do not build more on top of it.
 
 ## Guarantees that must not break
 
 - State is committed to SQLite before core replies or acts on it.
 - `tool.started` is committed before the MCP request is sent. An `unsafe` call is never sent twice; a lost result is recorded as `unknown`.
 - Arguments are frozen before the first gate hook. What is approved is what runs.
+- A stored `model.before` replacement commits with the hook's answer and never changes stored turns or events.
+- An accepted steered message is delivered once or stays in history.
+- Image bytes never appear in events, hooks, or logs.
 - The model sees only allow-listed tools and never sees or sets bound parameters.
 - A plugin can reach only its own sessions and runs; anything else is `not_found`.
 - One run at a time per session, in order. Exactly one terminal event per run, and nothing after it.
@@ -47,7 +50,7 @@ Run one core suite with `cargo test -p weftline --all-features --test <name>`.
 
 - Tests use local fake LLMs. Never call a real endpoint from a test.
 - A new or changed SQLite transaction needs `fault::point` calls around its commit and a case in `crates/weftline/tests/crash.rs`. `test-hooks` is for tests only, never for a release build.
-- Reserved protocol features return `invalid`; they never fall back silently.
+- Reserved features are rejected (`invalid` on the protocol, or a configuration error) and never fall back silently.
 - Plugins are single-file `uv` scripts that declare their own dependencies. A new plugin gets its own folder under `plugins/`, a `README.md` (what it does, how to start it, environment variables, tests) and a row in `plugins/README.md`. Keep plugin docs and images there, not in `docs/`, which is for core. Its test goes into both `Makefile` and `.github/workflows/ci.yml`.
 - Run `make test-e2e` before a release that changes `plugins/workspace*`.
 - Write docs in plain English. Describe what works now, and mark what is reserved.

@@ -3,7 +3,8 @@
 # starting weftline. Plugin tokens are yours to choose: `openssl rand -hex 24`
 # makes a good one. The workspace and workspace-slim tool servers, the skills
 # and browser servers, and the context plugin are optional at run time; core
-# starts without them.
+# starts without them. The optional compact plugin and its summarizer are
+# commented out below; enabling them also needs COMPACT_PLUGIN_TOKEN.
 server:
   listen: 127.0.0.1:8787
   database: weftline.sqlite
@@ -14,13 +15,23 @@ models:
     api_key: ${LLM_API_KEY}
     model: ${LLM_DEFAULT_MODEL}
     # Uncomment only if the model accepts OpenAI-format image_url inputs.
+    # When true, user images (including the CLI's /image command) and
+    # current-run tool images are sent to the model.
     # vision: true
+  # Optional model for the compact plugin's summarizer. Uncomment together with
+  # the compact block below; point it at a cheaper model if you have one.
+  # cheap:
+  #   base_url: ${LLM_BASE_URL}
+  #   api_key: ${LLM_API_KEY}
+  #   model: ${LLM_DEFAULT_MODEL}
 
 plugins:
   cli:
     token: ${CLI_PLUGIN_TOKEN}
     allow: [trigger, subscribe]
     agents: [assistant, assistant-slim]
+    # The CLI sends lines with when_busy: "steer", so a line typed during a
+    # run joins that run instead of starting a new one.
   approval:
     token: ${APPROVAL_PLUGIN_TOKEN}
     allow: [subscribe, "hook:tool.before"]
@@ -30,6 +41,16 @@ plugins:
     allow: ["hook:run.before"]
     agents: []
     context: [cli.user_id]
+  # Optional conversation compaction. To enable it, add COMPACT_PLUGIN_TOKEN to
+  # .env, uncomment this block, the cheap model, the summarizer agent, and the
+  # model.before hook on the agents you want compacted, then run
+  # plugins/compact/compact.py (or `make compact`). Existing setups start
+  # unchanged without this plugin or token. See plugins/compact/README.md for
+  # concurrency and reserve settings.
+  # compact:
+  #   token: ${COMPACT_PLUGIN_TOKEN}
+  #   allow: [trigger, "hook:model.before"]
+  #   agents: [summarizer]
 
 tools:
   demo:
@@ -49,6 +70,13 @@ tools:
     url: http://127.0.0.1:8004/mcp
 
 agents:
+  # Optional summarizer for the compact plugin; uncomment with the compact
+  # plugin. It is tool-free and runs at most one model turn per summary.
+  # summarizer:
+  #   model: cheap
+  #   prompt: prompts/summarizer.md
+  #   history_runs: 0
+  #   max_turns: 1
   assistant:
     model: main
     prompt: prompts/assistant.md
@@ -120,6 +148,16 @@ agents:
         match: [demo.deploy]
         timeout: 5s
         on_failure: block
+      # Uncomment to compact this agent (enable compact above and raise
+      # history_runs, for example to 200, so older turns reach the hook).
+      # If the compact plugin is offline, every model call waits up to the
+      # timeout before continuing; keep it no longer than the summarizer needs.
+      # - plugin: compact
+      #   point: model.before
+      #   mode: mutate
+      #   timeout: 120s
+      #   on_failure: continue
+      #   max_added_bytes: 32768
   # Do not give one agent both workspaces: each has its own /work, and the
   # model cannot tell which files are in which one.
   assistant-slim:
@@ -193,6 +231,16 @@ agents:
         match: [demo.deploy]
         timeout: 5s
         on_failure: block
+      # Uncomment to compact this agent (enable compact above and raise
+      # history_runs, for example to 200, so older turns reach the hook).
+      # If the compact plugin is offline, every model call waits up to the
+      # timeout before continuing; keep it no longer than the summarizer needs.
+      # - plugin: compact
+      #   point: model.before
+      #   mode: mutate
+      #   timeout: 120s
+      #   on_failure: continue
+      #   max_added_bytes: 32768
 
 limits:
   llm:

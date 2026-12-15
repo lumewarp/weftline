@@ -14,7 +14,7 @@ One question decides: **can this be built outside core without breaking a guaran
 |---|---|
 | Agent loop and durable state | A crash loses a run, or repeats an action that already happened |
 | Tool allow-list and parameter binding | The model can reach tools, or pose as sessions, that it should not |
-| Hook gates, suspend and resume | What runs may differ from what was approved, or an approval is lost on restart |
+| Hook gates, history replacement, suspend and resume | What runs may differ from what was approved, a replacement is lost or applied twice, or an approval is lost on restart |
 | Session ownership, ordering and limits | Conversations leak into each other, or two runs race in one session |
 | Event log | Plugins cannot catch up on what they missed |
 
@@ -22,30 +22,34 @@ Everything else is a plugin: a separate process, in any language. It uses one or
 
 | Interface | A plugin uses it to | Transport |
 |---|---|---|
-| **Trigger** | Start or cancel a run | WebSocket / JSON-RPC, or one HTTP request |
+| **Trigger** | Start, steer, or cancel a run; reset a session | WebSocket / JSON-RPC, or one HTTP request |
 | **Subscribe** | Follow events and streamed text | WebSocket / JSON-RPC |
-| **Hook** | Add context, change arguments, block, or wait for a person | WebSocket / JSON-RPC |
+| **Hook** | Add context, replace earlier conversation, change arguments, block, or wait for a person | WebSocket / JSON-RPC |
 | **Tool** | Give the agent something to do | MCP over HTTP |
 
-The chat CLI, approval prompt, personality and user notes, skills, sandboxes, and web browser in [plugins/](plugins) are all built this way. They are working examples and can each be replaced; none of them gets special treatment from core.
+The chat CLI, approval prompt, personality and user notes, conversation compaction, skills, sandboxes, and web browser in [plugins/](plugins) are all built this way. They are working examples and can each be replaced; none of them gets special treatment from core.
 
 ## Core Guarantees
 
 - **Runs survive crashes.** State is committed to SQLite before core replies. After a restart, unfinished runs continue on their own.
 - **Unsafe actions are never repeated.** A tool call is recorded before it is sent. If core dies before the result arrives, an `unsafe` tool is not called again; the model is told that the outcome is unknown.
 - **What is approved is what runs.** Arguments are frozen before a gate sees them, and a suspended run waits in SQLite, not in memory.
+- **History changes are atomic.** A stored `model.before` replacement commits with the hook's answer and never changes stored turns or events.
+- **Steered messages are delivered once or kept.** An accepted steered message is delivered to one turn once, or stays in session history.
+- **Image bytes stay out of events, hooks, and logs.** For image data, events, hooks, and logs carry only ids, MIME types, sizes, and text markers.
 - **The model sees only what you list.** Bound parameters such as `core.session_id` are filled in by core and hidden from the model.
 - **Sessions are isolated.** A conversation belongs to the plugin that created it.
 
 ## Where the Kernel Falls Short
 
-Some harness features still cannot be built fully as plugins. These are gaps in the interface:
+A few limits remain in v1 that no plugin can work around:
 
-- **Nothing can act before each model call.** `model.before` is reserved. A plugin cannot shorten a long run while it is going on, or stop it at a spending limit.
-- **Token usage is only logged.** No event carries it, so a plugin cannot count what a run costs.
-- **History can be replaced only in part.** With `history_runs: 0`, a plugin can keep its own history and add a summary in `run.before`. It arrives as plain text in the user message, not as separate messages, and no event reports a `session.reset`. Otherwise core sends the last `history_runs` runs and halves them if the model reports an overflow.
-- **A running run cannot be steered.** `when_busy: "steer"` is reserved.
-- **User input is text only.** Attachments through `/v1/blobs` are reserved.
+- **Spending limits have no pre-call gate.** `model.before` can only mutate the conversation, not block a model call. A plugin can count token usage from `model.completed` and cancel the run, but only after the call has completed.
+- **Steering only joins a matching active run.** `when_busy: "steer"` works only for a `running`, `suspended`, or `resuming` run of the same agent and context, and not for an agent with a `run.before` gate hook; otherwise core queues a new run.
+- **Input is text and images, not audio or video.** User images work through `POST /v1/blobs` and `vision: true`; real-time audio and video streaming are out of scope.
+- **Core internals are not plugin-replaceable.** The agent loop, LLM provider, and storage backend are extended in Rust.
+- **One core per database.** Multi-replica core sharing a single SQLite database is out of scope.
+- **Events are never pruned automatically.** Events, tool images, and used image blobs stay in SQLite in v1; unused uploaded blobs expire after one hour.
 
 This is Protocol v1. See [v1 Scope](#v1-scope) for the other limits.
 
@@ -75,6 +79,7 @@ LLM_DEFAULT_MODEL=your-model
 CLI_PLUGIN_TOKEN=$(openssl rand -hex 24)
 APPROVAL_PLUGIN_TOKEN=$(openssl rand -hex 24)
 CONTEXT_PLUGIN_TOKEN=$(openssl rand -hex 24)
+COMPACT_PLUGIN_TOKEN=$(openssl rand -hex 24)
 WORKSPACE_TOKEN=$(openssl rand -hex 24)
 WORKSPACE_FILES_TOKEN=$(openssl rand -hex 24)
 CAMOFOX_API_KEY=$(openssl rand -hex 24)
@@ -83,7 +88,7 @@ EOF
 
 - `LLM_BASE_URL` must include the version prefix (core appends `/chat/completions`).
 - If your endpoint does not require a key, set `LLM_API_KEY` to any non-empty string.
-- Plugin tokens must be unique and at least 16 characters.
+- Plugin tokens must be unique and at least 16 characters. `COMPACT_PLUGIN_TOKEN` is only needed when you enable the commented `compact` plugin in `examples/config/weftline.yaml`.
 
 Load `.env` in each terminal before starting processes:
 
@@ -129,7 +134,7 @@ Once core logs `listening on http://127.0.0.1:8787` and the CLI shows `>`, try:
 - `Check the status of billing` — invokes `demo.lookup`
 - `deploy web v9` — pauses at `[waiting for approval]`; enter `y` in Terminal 3 to execute
 
-In the CLI, `/reset` clears session history, `/quit` exits, and `Ctrl-C` cancels an active run. Optional plugins not started in this quick start do not block core.
+Lines typed while a run is active are sent with `when_busy: "steer"` and join that run. In the CLI, `/reset` clears session history, `/image <path>` uploads an image and attaches it to the next message (the model needs `vision: true`), `/quit` exits, and `Ctrl-C` cancels an active run. Optional plugins not started in this quick start do not block core; to try conversation compaction, uncomment the compact example in `examples/config/weftline.yaml` and run `uv run plugins/compact/compact.py` (see [plugins/compact/README.md](plugins/compact/README.md)).
 
 ## Documentation
 
@@ -139,7 +144,7 @@ In the CLI, `/reset` clears session history, `/quit` exits, and `Ctrl-C` cancels
 |---|---|
 | Plugin Protocol v1 specification | [docs/protocol.md](docs/protocol.md) |
 | Configuration reference (`weftline.yaml`) | [docs/configuration.md](docs/configuration.md) |
-| Docker deployment, logging, and crash recovery | [docs/deployment.md](docs/deployment.md) |
+| Docker deployment, upgrading, logging, and crash recovery | [docs/deployment.md](docs/deployment.md) |
 | Manual verification and core test suite | [docs/testing.md](docs/testing.md) |
 
 ### Plugins
@@ -157,8 +162,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 ## v1 Scope
 
 - Single-writer SQLite deployment (one core replica per database).
-- Text user inputs (MCP tool-returned images are supported when `vision: true` is enabled on the model).
-- Events and tool images are retained indefinitely in SQLite (no automatic pruning in v1).
+- Text and image user inputs (PNG, JPEG, and WebP up to 5 MiB each; at most 10 images and 12 MiB per model request). MCP tool-returned images are supported when `vision: true` is enabled on the model.
+- Events, tool images, and used uploaded image blobs are retained indefinitely in SQLite (no automatic pruning in v1); unused uploaded blobs expire after one hour.
 - Core internals (agent loop, LLM provider, storage backend) are extended in Rust rather than via plugins.
 
 See [docs/protocol.md](docs/protocol.md#12-out-of-scope-for-v1) for protocol-level boundaries.

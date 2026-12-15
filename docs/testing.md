@@ -55,6 +55,14 @@ Restart core in Terminal 2. Connected plugins reconnect automatically and the ru
 
 Send `deploy web v9`. Once the approval prompt appears, kill and restart core **before** answering. Type `y` once after reconnect—`demo.deploy` executes **exactly once**.
 
+### 7. Steering
+
+Send a prompt that produces a long response. While it streams, type another line. The CLI sends it with `when_busy: "steer"` and prints `[steered] added to the running answer`; the new input appears in the next turn of the same run.
+
+### 8. Image Input (Optional)
+
+Uncomment `vision: true` in `examples/config/weftline.yaml`, restart core, and run `/image path/to/image.png` in the CLI. Then type a question about the image and press Enter. The request model must accept OpenAI-format `image_url` input. Events, hooks, and logs show text markers only, never image bytes.
+
 ### Filing a Bug Report
 
 Include `stderr` from core and plugins, any upstream LLM error response, and `./target/release/weftline --version`. Strip `.env`, tokens, API keys, endpoint URLs, and private prompts before sharing.

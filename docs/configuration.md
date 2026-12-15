@@ -37,7 +37,7 @@ All identifiers (model, plugin, tool server, and agent names) may only contain l
 | `server.database` | `weftline.sqlite` | SQLite database path, relative to the config directory |
 | `server.cancel_grace` | `10s` | Grace period to wait for an in-flight tool when cancelling a run |
 | `server.max_suspend` | `24h` | Upper bound for `expires_at` on suspended gate hooks |
-| `server.max_message_bytes` | `1048576` | Maximum size of a single plugin WebSocket message (1 MiB). `hook.read` pages stay below it; image uploads have their own 5 MiB limit |
+| `server.max_message_bytes` | `1048576` | Maximum size of a single plugin WebSocket message (1 MiB) and the `POST /v1/runs` request body. `hook.read` pages stay below it; image uploads have their own 5 MiB limit |
 
 ## `models.<name>`
 
@@ -47,7 +47,7 @@ All identifiers (model, plugin, tool server, and agent names) may only contain l
 | `api_key` | none | Sent as `Authorization: Bearer <api_key>` when set |
 | `model` | required | Model identifier sent to the endpoint |
 | `echo_reasoning` | `false` | Whether to pass `reasoning_content` back on subsequent turns of the same run |
-| `vision` | `false` | Whether to forward images to the model: tool-returned images in the current run and user images from history. Keep `false` for text-only models; image inputs return `invalid` while `false`, and stored images are sent as text markers if it is turned off later |
+| `vision` | `false` | Whether to forward images to the model: user images from the current input and history, and tool-returned images from the current run. Keep `false` for text-only models; user image input returns `invalid` while `false`, and stored user images are sent as text markers if it is turned off later |
 | `idle_timeout` | `120s` | Maximum wait between consecutive streaming chunks |
 | `total_timeout` | `15m` | Total deadline for a single LLM call including retries |
 | `max_retries` | `3` | Retry count after the initial attempt; `0` disables retries |
@@ -59,7 +59,7 @@ All identifiers (model, plugin, tool server, and agent names) may only contain l
 | `token` | required | At least 16 characters, unique across all plugins |
 | `allow` | `[]` | Allowed capabilities: `trigger`, `subscribe`, `hook:run.before`, `hook:tool.before`, and `hook:model.before` |
 | `agents` | `[]` | Agents this plugin is permitted to trigger |
-| `observe` | `[]` | Agents whose runs this plugin may observe with `origin: any`; also receives `session.reset` for sessions whose newest run uses the agent (**Reserved**) |
+| `observe` | `[]` | Agents whose runs this plugin may observe with `origin: any`; also receives `session.reset` for sessions whose newest run uses the agent (with `run_id: null`) |
 | `context` | `[]` | Namespaced context keys from other plugins visible to this plugin's hooks |
 
 ## `tools.<name>`
@@ -110,11 +110,11 @@ Any parameter listed in `bind` is stripped from the schema shown to the model. A
 | `point` | required | `run.before`, `tool.before`, or `model.before` |
 | `mode` | required | `mutate` or `gate`; `model.before` accepts only `mutate` (`gate` is rejected by config validation as reserved) |
 | `match` | none | Tool list filter (valid for `tool.before` only; omit to match all tools; not allowed for `run.before` or `model.before`) |
-| `timeout` | `5s` | Deadline for a single hook response. An offline `model.before` plugin delays every turn by this timeout; make it no longer than the plugin needs |
+| `timeout` | `5s` | Deadline for a single hook response. An offline `model.before` plugin delays each model call until this timeout; make it no longer than the plugin needs |
 | `on_failure` | `gate` → `block`; `mutate` → `continue` | Action taken on hook timeout or error |
-| `max_added_bytes` | `32768` | Maximum text a `run.before` hook may append, or a `model.before` hook may return as replacement text (32 KiB) |
+| `max_added_bytes` | `32768` | Maximum UTF-8 bytes a `run.before` hook may append (names and texts), or a `model.before` hook may return as replacement text (32 KiB) |
 
-`model.before` runs in config order, once before each model call, and supports only `mutate`. On a hook failure, `continue` leaves the conversation unchanged and `block` fails the run with `blocked_by_hook`. Configuring a `model.before` hook grants that plugin read access to the session's conversation through `hook.read` while each hook call is open; configure only trusted plugins. See the `model.before` section of [protocol.md](protocol.md) for its data and replacement rules.
+`model.before` runs in config order before each model call (and again with `reason: "too_long"` on a context-overflow retry), and supports only `mutate`. On a hook failure, `continue` skips that hook and leaves the conversation unchanged by it, while `block` fails the run with `blocked_by_hook`. Configuring a `model.before` hook grants that plugin read access to the session's conversation through `hook.read` while each hook call is open; configure only trusted plugins. See the `model.before` section of [protocol.md](protocol.md#modelbefore) for its data and replacement rules.
 
 ## `limits`
 

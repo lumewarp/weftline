@@ -6,7 +6,7 @@ Every plugin lives in its own folder here, with a README that explains what it d
 |---|---|---|
 | [`approval`](approval/README.md) | Hook (`tool.before`) | Asks a person in a terminal before a tool runs |
 | [`browser`](browser/README.md) | Tool (MCP) | Per-session web browser backed by camofox |
-| [`cli`](cli/README.md) | Trigger, Subscribe | Interactive terminal chat with file upload and download |
+| [`cli`](cli/README.md) | Trigger, Subscribe | Interactive terminal chat with steering, image attachments, and file upload and download |
 | [`compact`](compact/README.md) | Hook (`model.before`), Trigger | Summarizes older conversation turns to keep long sessions short |
 | [`context`](context/README.md) | Hook (`run.before`) | Adds `SOUL.md` and per-user `USER.md` before each run |
 | [`demo_tools`](demo_tools/README.md) | Tool (MCP) | Sample tools `demo.lookup` and `demo.deploy` |
@@ -119,6 +119,9 @@ Every plugin folder has a `README.md`: what the plugin does, how to start it, it
 - **Deduplicate hooks by `hook_id`**: `hook.call` is also at-least-once. Persist or cache decisions so replays return the same answer. The first `hook.resolve` wins; duplicates return `already_resolved`.
 - **Treat `message.delta` as ephemeral**: Deltas have no `cursor`, are not persisted, and never replay. Rely on `message.completed` for authoritative text.
 - **Subscription filters are immutable**: Call `events.unsubscribe` before re-subscribing with a different `filter` (otherwise core returns `conflict`).
+- **`model.before` hooks**: Register `model.before` in `initialize` and request `hook:model.before` in `allow`. Reply `{ "action": "continue" }` or `{ "action": "modify", "data": { "replace_through": "<message_id>", "text": "…" } }`; while the call is open, `hook.read` pages the conversation. See [compact](compact/README.md) for a full example and [protocol §6](../docs/protocol.md#6-hook) for the rules.
+- **Image inputs**: Upload with `POST /v1/blobs` and send `{ "type": "image", "blob_id": "…" }` parts in `input`; hooks and events show text markers only, never image bytes. See [protocol §4](../docs/protocol.md#4-trigger).
+- **Event types**: Subscribers without a `types` filter also receive `model.completed`, `session.reset` (`run_id: null`), and `run.steered`; ignore unknown event types and allow a null `run_id`.
 
 ## Plugin Automated Tests
 
