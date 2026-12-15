@@ -14,7 +14,7 @@ Ask in this order:
 
 Removing something from core is progress when the guarantees still hold.
 
-Known misfit: history trimming (`history_runs`, halving on overflow) is policy that lives in core because no interface can replace it yet. Do not build more on top of it.
+Known misfit: history trimming (`history_runs`, halving on overflow) is policy that lives in core because plugins can replace it only in part (`history_runs: 0` plus text from `run.before`). Do not build more on top of it.
 
 ## Guarantees that must not break
 

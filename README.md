@@ -39,10 +39,11 @@ The chat CLI, approval prompt, personality and user notes, skills, sandboxes, an
 
 ## Where the Kernel Falls Short
 
-Some harness features still cannot be built as plugins. These are gaps in the interface:
+Some harness features still cannot be built fully as plugins. These are gaps in the interface:
 
-- **History is trimmed by core.** It sends the last `history_runs` runs and halves them if the model reports an overflow. A plugin cannot summarize or replace history, because `run.before` can only add text.
-- **Nothing can act before each model call.** `model.before` is reserved, so a plugin cannot cap spending per turn.
+- **Nothing can act before each model call.** `model.before` is reserved. A plugin cannot shorten a long run while it is going on, or stop it at a spending limit.
+- **Token usage is only logged.** No event carries it, so a plugin cannot count what a run costs.
+- **History can be replaced only in part.** With `history_runs: 0`, a plugin can keep its own history and add a summary in `run.before`. It arrives as plain text in the user message, not as separate messages, and no event reports a `session.reset`. Otherwise core sends the last `history_runs` runs and halves them if the model reports an overflow.
 - **A running run cannot be steered.** `when_busy: "steer"` is reserved.
 - **User input is text only.** Attachments through `/v1/blobs` are reserved.
 
