@@ -35,7 +35,7 @@ CAMOFOX_IMAGE := ghcr.io/redf0x1/camofox-browser:2.4.5
 ENV := set -a; source ./.env; set +a;
 
 .DEFAULT_GOAL := help
-.PHONY: help up down build image images core demo approval skills context \
+.PHONY: help up down build image images core demo approval skills context compact \
         browser camofox workspace chat check test test-e2e
 
 help: ## List the targets
@@ -62,6 +62,9 @@ skills: ## Run the skills server
 
 context: .env ## Run the context plugin
 	@$(ENV) exec uv run plugins/context/context.py
+
+compact: .env ## Run the compact plugin
+	@$(ENV) exec uv run plugins/compact/compact.py
 
 browser: .env ## Run the browser tools
 	@$(ENV) exec uv run plugins/browser/browser.py
@@ -106,7 +109,7 @@ test: ## Run the core and plugin tests
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 	cargo test --workspace --all-features
 	cargo build
-	for t in plugins cli_files skills context browser knowledge_e2e; do uv run plugins/tests/test_$$t.py; done
+	for t in plugins cli_files skills context compact browser knowledge_e2e; do uv run plugins/tests/test_$$t.py; done
 
 test-e2e: build images ## Rebuild the images and run both end-to-end suites
 	uv run plugins/workspace/test_e2e.py

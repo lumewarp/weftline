@@ -38,7 +38,7 @@ jobs:
       - run: cargo build --locked
       - name: Plugin tests
         run: |
-          for test in plugins cli_files skills context browser knowledge_e2e; do
+          for test in plugins cli_files skills context compact browser knowledge_e2e; do
             echo "::group::test_${test}"
             uv run "plugins/tests/test_${test}.py"
             echo "::endgroup::"

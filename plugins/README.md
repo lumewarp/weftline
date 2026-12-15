@@ -7,6 +7,7 @@ Every plugin lives in its own folder here, with a README that explains what it d
 | [`approval`](approval/README.md) | Hook (`tool.before`) | Asks a person in a terminal before a tool runs |
 | [`browser`](browser/README.md) | Tool (MCP) | Per-session web browser backed by camofox |
 | [`cli`](cli/README.md) | Trigger, Subscribe | Interactive terminal chat with file upload and download |
+| [`compact`](compact/README.md) | Hook (`model.before`), Trigger | Summarizes older conversation turns to keep long sessions short |
 | [`context`](context/README.md) | Hook (`run.before`) | Adds `SOUL.md` and per-user `USER.md` before each run |
 | [`demo_tools`](demo_tools/README.md) | Tool (MCP) | Sample tools `demo.lookup` and `demo.deploy` |
 | [`skills`](skills/README.md) | Tool (MCP) | Read-only skill catalog with hot reload |
@@ -125,7 +126,7 @@ Every plugin folder has a `README.md`: what the plugin does, how to start it, it
 
 ```bash
 cargo build
-for test in plugins cli_files skills context browser knowledge_e2e; do
+for test in plugins cli_files skills context compact browser knowledge_e2e; do
   uv run plugins/tests/test_$test.py
 done
 ```
