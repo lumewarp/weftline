@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use testkit::wait_until;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Barrier, Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use weftline::ports::{RunExecutor, RunExit, Scheduler};
 use weftline::scheduler::FairScheduler;
@@ -941,18 +943,27 @@ async fn llm_slots_fairness_greedy_session_cannot_starve_others() {
         first_acquired.notified().await;
 
         // Spawn 20 other sessions while greedy holds the slot so they contend directly.
+        // Fairness is between waiters, so all of them must be queued before greedy loops.
+        let queued = Arc::new(Barrier::new(21));
         let mut others = Vec::new();
         for i in 0..20usize {
             let sched = sched.clone();
             let total_grants = total_grants.clone();
+            let queued = queued.clone();
             others.push(tokio::spawn(async move {
-                let permit = sched.llm_slot("a", &sess(&format!("other_{i}"))).await;
+                let session = sess(&format!("other_{i}"));
+                let mut slot = sched.llm_slot("a", &session);
+                let first = poll_fn(|cx| Poll::Ready(slot.as_mut().poll(cx))).await;
+                assert!(first.is_pending(), "greedy still holds the only slot");
+                queued.wait().await;
+                let permit = slot.await;
                 let grant_no = total_grants.fetch_add(1, Ordering::SeqCst) + 1;
                 drop(permit);
                 grant_no
             }));
         }
 
+        queued.wait().await;
         // Release greedy into its tight loop.
         start_loop.notify_one();
 
