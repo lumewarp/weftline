@@ -90,7 +90,7 @@ Also keep `limits.queue.max` high enough that summarizer runs are not rejected w
 ## How It Works
 
 1. **Fast path**: if `reason` is `"turn"` and `usage.prompt_tokens` is at or below `COMPACT_TRIGGER_TOKENS` (or, when `usage` is missing, `sum(bytes) // 3` is at or below the limit), the plugin replies `continue` immediately without calling `hook.read`.
-2. **Keeping recent turns**: it keeps the newest turns verbatim up to `COMPACT_KEEP_BYTES` (always at least the newest turn). On `reason: "too_long"`, it always compacts and uses the smaller `COMPACT_TOO_LONG_KEEP_BYTES` budget. If nothing can be replaced, it replies `continue`.
+2. **Keeping recent turns**: it keeps the newest turns verbatim up to `COMPACT_KEEP_BYTES` (always at least the newest turn). On `reason: "too_long"`, it always compacts, uses the smaller `COMPACT_TOO_LONG_KEEP_BYTES` budget, and also replaces the newest turn when that alone exceeds the budget. If nothing can be replaced, it replies `continue`.
 3. **Reading and summarizing**: it pages through `hook.read`, takes everything up to and including the chosen `replace_through` turn (including any earlier replacement so facts survive repeated compaction, and excluding kept turns), shortens very long tool arguments/results in the middle, and wraps the text in `<conversation_data>` tags marked strictly as data, not instructions.
 4. **Large conversations**: if the prompt would exceed `COMPACT_MAX_REQUEST_BYTES`, it summarizes in deterministic steps, passing `<summary_so_far>` into each subsequent step.
 5. **Restart safety**: `request_id` and `session` are derived deterministically from `hook_id` and step index. If core or the plugin restarts mid-hook and core re-sends `hook.call` with the same `hook_id`, `run.start` deduplicates against the existing summarizer run instead of paying twice.
@@ -123,6 +123,8 @@ Also keep `limits.queue.max` high enough that summarizer runs are not rejected w
 ## Trust Note
 
 Configuring `compact` as a `model.before` hook on an agent grants it read access (via `hook.read`) to that agent's conversation across all sessions while each hook call is open, bypassing normal plugin session isolation. Configure `compact` only for agents whose conversations you trust it and the `summarizer` model endpoint to read.
+
+The conversation text becomes the input of a summarizer run: core stores it with that run, and any plugin with a hook on the `summarizer` agent or `observe` access to it can read the input or the summary. Use a dedicated `summarizer` agent without tools, extra hooks, or observers. Text in a conversation can try to steer the summarizer; without tools, it can only affect the summary.
 
 ## Tests
 

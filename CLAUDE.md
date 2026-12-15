@@ -25,7 +25,7 @@ Known misfit: history trimming (`history_runs`, halving on overflow) is policy t
 - An accepted steered message is delivered once or stays in history.
 - Image bytes never appear in events, hooks, or logs.
 - The model sees only allow-listed tools and never sees or sets bound parameters.
-- A plugin can reach only its own sessions and runs; anything else is `not_found`.
+- A plugin can reach only its own sessions and runs; anything else is `not_found`. The one exception is `hook.read`: a configured `model.before` hook can read the conversation while its call is open.
 - One run at a time per session, in order. Exactly one terminal event per run, and nothing after it.
 - Plugin identity comes only from the token.
 - Logs never contain conversation content, tool arguments, tool output or keys. The one exception is error text from the model endpoint.

@@ -304,7 +304,7 @@ async fn post_blobs(State(state): State<AppState>, request: Request) -> Response
 
     match state
         .api
-        .upload_blob(&plugin_name, mime_type, bytes.to_vec())
+        .upload_blob(&plugin_name, mime_type, bytes.into())
         .await
     {
         Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),

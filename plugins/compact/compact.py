@@ -241,10 +241,14 @@ def select_replace_through(
             return msg_id if isinstance(msg_id, str) and msg_id else None
         return None
 
-    # Always keep at least the newest turn; walk backwards while fitting the budget.
-    kept_bytes = int(conversation[-1].get("bytes", 0))
-    first_kept = len(conversation) - 1
-    for idx in range(len(conversation) - 2, -1, -1):
+    # Walk backwards while turns fit the budget. Normal turns always keep the newest
+    # one; on too_long it may be the very turn that does not fit.
+    kept_bytes = 0
+    first_kept = len(conversation)
+    if reason != "too_long":
+        first_kept -= 1
+        kept_bytes = int(conversation[-1].get("bytes", 0))
+    for idx in range(first_kept - 1, -1, -1):
         turn_bytes = int(conversation[idx].get("bytes", 0))
         if kept_bytes + turn_bytes <= budget:
             kept_bytes += turn_bytes
@@ -408,24 +412,26 @@ async def run_summarizer_step(
         return None
 
     step_id = make_step_id(hook_id, step)
+    request = {
+        "agent": config.summarizer_agent,
+        "session": step_id,
+        "request_id": step_id,
+        "input": [{"type": "text", "text": prompt}],
+        "when_busy": "reject",
+    }
     started = time.monotonic()
     try:
-        res = await client.request(
-            "run.start",
-            {
-                "agent": config.summarizer_agent,
-                "session": step_id,
-                "request_id": step_id,
-                "input": [{"type": "text", "text": prompt}],
-                "when_busy": "reject",
-            },
-            timeout=min(10.0, remaining),
-        )
+        res = await client.request("run.start", request, timeout=min(10.0, remaining))
     except WeftlineError as exc:
         log(f"hook={hook_id} step={step} run.start failed code={exc.code}")
         return None
     except TimeoutError:
-        log(f"hook={hook_id} step={step} run.start timed out")
+        log(f"hook={hook_id} step={step} run.start timed out; cancelling")
+        # Core may have accepted it. The same request_id returns that run.
+        timeout = min(2.0, max(0.2, hook_end - time.monotonic() - 0.5))
+        with contextlib.suppress(ConnectionLost, WeftlineError, TimeoutError):
+            res = await client.request("run.start", request, timeout=timeout)
+            await cancel_run_best_effort(client, res["run_id"], hook_end)
         return None
 
     run_id = res.get("run_id") if isinstance(res, dict) else None

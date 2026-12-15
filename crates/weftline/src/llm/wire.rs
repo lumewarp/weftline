@@ -345,6 +345,8 @@ struct ErrorBody {
 fn redact_base64(body: &str) -> String {
     // Longer than any ID or token worth reading.
     const MIN_RUN: usize = 100;
+    // How PNG, JPEG and WebP data starts, for short or shortened quotes.
+    const IMAGE_STARTS: [&str; 3] = ["iVBORw0KGgo", "/9j/", "UklGR"];
     let is_base64 = |c: char| c.is_ascii_alphanumeric() || "+/=-_\\".contains(c);
     let mut out = String::with_capacity(body.len().min(4096));
     let mut rest = body;
@@ -352,10 +354,14 @@ fn redact_base64(body: &str) -> String {
         out.push_str(&rest[..start]);
         rest = &rest[start..];
         let len = rest.find(|c| !is_base64(c)).unwrap_or(rest.len());
-        if len >= MIN_RUN || out.ends_with("base64,") {
+        let run = &rest[..len];
+        if len >= MIN_RUN
+            || out.ends_with("base64,")
+            || IMAGE_STARTS.iter().any(|start| run.contains(start))
+        {
             out.push_str("[data removed]");
         } else {
-            out.push_str(&rest[..len]);
+            out.push_str(run);
         }
         rest = &rest[len..];
     }

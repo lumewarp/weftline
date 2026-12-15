@@ -203,7 +203,7 @@ class Chat:
         except (ConnectionLost, TimeoutError):
             self.screen.line("[reset failed] not connected")
         except WeftlineError as exc:
-            self.screen.line(f"[reset failed] {exc.code}: {exc.message}")
+            self.screen.line(f"[reset failed] {exc.code}: {one_line(exc.message)}")
         else:
             self.screen.line("[session reset]")
 
@@ -387,7 +387,7 @@ class Chat:
                         )
                         for part in params.get("input", []):
                             if part["type"] == "text":
-                                self.screen.line(f"[image] your text was: {part['text']}")
+                                self.screen.line(f"[image] your text was: {one_line(part['text'])}")
                         if restored:
                             self.attachments = restored + self.attachments
                         self._prompt()
@@ -396,7 +396,7 @@ class Chat:
                         self.attachments = restored + self.attachments
                     if restored_images:
                         self.images = restored_images + self.images
-                    self.screen.line(f"[cannot start] {exc.code}: {exc.message}")
+                    self.screen.line(f"[cannot start] {exc.code}: {one_line(exc.message)}")
                     self._prompt()
                     return
                 self.pending.pop(request_id, None)
@@ -436,7 +436,7 @@ class Chat:
         except (ConnectionLost, TimeoutError):
             self.screen.line("[cancel not sent; core is unreachable]")
         except WeftlineError as exc:
-            self.screen.line(f"[cancel failed] {exc.code}: {exc.message}")
+            self.screen.line(f"[cancel failed] {exc.code}: {one_line(exc.message)}")
         else:
             self.screen.line("[cancelling]")
 
@@ -450,7 +450,7 @@ class Chat:
         except WeftlineError as exc:
             if exc.code in ("invalid", "not_found"):
                 return  # an event from before a reconnect; core sends it again
-            self.screen.line(f"[ack failed] {exc.code}: {exc.message}")
+            self.screen.line(f"[ack failed] {exc.code}: {one_line(exc.message)}")
 
     async def stop(self) -> None:
         self.quit.set()

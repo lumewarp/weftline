@@ -2633,6 +2633,37 @@ async fn hook_read_paging_escaping_utf8_truncation_and_access_rules() {
             )
             .await
             .unwrap();
+        // A reply whose size is all in tool names and in the number of calls.
+        let t2 = store
+            .record_reply(
+                &r1.id,
+                2,
+                &MessageId("msg_read_2".into()),
+                &ChatReply {
+                    text: None,
+                    reasoning: None,
+                    calls: (0..20)
+                        .map(|i| ModelToolCall {
+                            id: format!("c2-{i}"),
+                            name: "x".repeat(2000),
+                            arguments: "{}".into(),
+                        })
+                        .collect(),
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+        for call in &t2.calls {
+            store
+                .finish_tool(
+                    &call.id,
+                    "unknown",
+                    &ToolResult::text(ToolOutcome::Error, "no such tool"),
+                )
+                .await
+                .unwrap();
+        }
         store.complete_run(&r1.id).await.unwrap();
 
         let r2 = create_run_in_session(&store, "s-read", "read-2").await;
@@ -2770,7 +2801,7 @@ async fn hook_read_paging_escaping_utf8_truncation_and_access_rules() {
         // 2. Full read with large limit: exact order, no reasoning, no injections, tool resolved to `music.play`.
         let full = hooks.read_hook("reader", &hook_id, None, 65536).unwrap();
         assert_eq!(full.next, None);
-        assert_eq!(full.entries.len(), 4);
+        assert_eq!(full.entries.len(), 25);
         let full_json = serde_json::to_string(&full).unwrap();
         assert!(!full_json.contains("SECRET_REASONING"));
         assert!(!full_json.contains("SECRET_INSTRUCTION"));
@@ -2789,7 +2820,22 @@ async fn hook_read_paging_escaping_utf8_truncation_and_access_rules() {
             other => panic!("expected Reply, got {other:?}"),
         }
         assert!(matches!(full.entries[2], HookReadEntry::ToolResult { .. }));
-        assert!(matches!(full.entries[3], HookReadEntry::Input { .. }));
+        assert!(matches!(full.entries[24], HookReadEntry::Input { .. }));
+
+        // A mutate hook is answered by its reply, never by `hook.resolve`.
+        assert_eq!(
+            store
+                .resolve_hook(
+                    "reader",
+                    &hook_id,
+                    &HookDecision::Continue,
+                    None,
+                    Utc::now()
+                )
+                .await
+                .unwrap(),
+            ResolveHook::NotFound
+        );
 
         // 3. Tight max_message_bytes (512 bytes) forces paging AND UTF-8/JSON-escaped truncation!
         let tight_limit = 512usize;
@@ -2816,7 +2862,7 @@ async fn hook_read_paging_escaping_utf8_truncation_and_access_rules() {
             }
         }
         assert!(page_count >= 2, "expected multiple pages under tight limit");
-        assert_eq!(collected.len(), 4, "every entry must appear exactly once");
+        assert_eq!(collected.len(), 25, "every entry must appear exactly once");
         match &collected[1] {
             HookReadEntry::Reply {
                 text, truncated, ..
@@ -2827,6 +2873,13 @@ async fn hook_read_paging_escaping_utf8_truncation_and_access_rules() {
             }
             other => panic!("expected truncated Reply, got {other:?}"),
         }
+        assert!(matches!(
+            collected[3],
+            HookReadEntry::Reply {
+                truncated: Some(true),
+                ..
+            }
+        ));
 
         // 4. Release hook -> once answered, `hook.read` immediately returns NotFound.
         release.notify_one();

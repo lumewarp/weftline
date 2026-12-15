@@ -26,7 +26,9 @@ import signal
 import socket
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -664,6 +666,42 @@ class CompactUnitTests(unittest.TestCase):
             ),
             "m1",
         )
+        # too_long: the newest turn alone is over the budget -> replace it as well.
+        self.assertEqual(
+            compact_mod.select_replace_through(
+                conv, reason="too_long", keep_bytes=500, too_long_keep_bytes=50
+            ),
+            "m3",
+        )
+
+    def test_run_start_timeout_cancels_the_accepted_run(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        class SlowClient:
+            async def request(self, method: str, params: dict, timeout: float) -> dict:
+                calls.append((method, params))
+                if len(calls) == 1:
+                    raise TimeoutError
+                return {"run_id": "run_1"}
+
+        now = time.monotonic()
+        with unittest.mock.patch.dict(os.environ, {"COMPACT_PLUGIN_TOKEN": "t"}):
+            config = compact_mod.load_config()
+        result = asyncio.run(
+            compact_mod.run_summarizer_step(
+                SlowClient(),
+                config,
+                hook_id="hook_1",
+                step=1,
+                prompt="p",
+                deadline=now + 5,
+                hook_end=now + 10,
+            )
+        )
+        self.assertIsNone(result)
+        self.assertEqual([c[0] for c in calls], ["run.start", "run.start", "run.cancel"])
+        self.assertEqual(calls[0][1], calls[1][1])
+        self.assertEqual(calls[2][1], {"run_id": "run_1"})
 
     def test_estimate_tokens_fallback(self) -> None:
         conv = [{"bytes": 300}, {"bytes": 600}]

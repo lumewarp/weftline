@@ -883,7 +883,12 @@ async fn image_data_in_an_endpoint_error_is_removed() {
         }
         let data = req.images()[0].url.clone();
         let long = "QUJD".repeat(200);
-        Reply::status(400, format!("cannot read {data} or {long} in messages.3"))
+        let raw = data.rsplit(',').next().unwrap().to_owned();
+        let cut = &raw[..14];
+        Reply::status(
+            400,
+            format!("cannot read {data} or {long} or {raw} or {cut}... in messages.3"),
+        )
     }))
     .await;
     let mut core = CoreHarness::new(
@@ -896,7 +901,8 @@ async fn image_data_in_an_endpoint_error_is_removed() {
     let message = done["data"]["message"].as_str().unwrap();
     assert!(
         message.ends_with(
-            "cannot read data:image/png;base64,[data removed] or [data removed] in messages.3"
+            "cannot read data:image/png;base64,[data removed] or [data removed] \
+             or [data removed] or [data removed]... in messages.3"
         ),
         "{message}"
     );

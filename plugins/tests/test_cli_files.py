@@ -957,13 +957,13 @@ class CliImageTests(unittest.TestCase):
                 chat, client, out, task = await self._connect(core, blob)
                 core.run_start_error = "invalid"
                 await q.put(f"/image {f}")
-                await q.put("what is this?")
+                await q.put("what is this?\x1b[2J")
                 repl_task = asyncio.create_task(chat.repl(q.get))
                 first = await asyncio.wait_for(core.run_start_queue.get(), 10)
                 self.assertEqual(
                     first["input"],
                     [
-                        {"type": "text", "text": "what is this?"},
+                        {"type": "text", "text": "what is this?\x1b[2J"},
                         {"type": "image", "blob_id": "blob_1"},
                     ],
                 )
@@ -974,7 +974,8 @@ class CliImageTests(unittest.TestCase):
                 )
                 rendered = out.getvalue()
                 self.assertIn("[image] message not sent (invalid: test error)", rendered)
-                self.assertIn("[image] your text was: what is this?", rendered)
+                self.assertIn("[image] your text was: what is this?\\x1b[2J", rendered)
+                self.assertNotIn("\x1b[2J", rendered)
                 self.assertEqual(chat.images, [])
                 self.assertNotIn("SECRET_IMAGE_DATA", rendered)
                 self.assertNotIn(core.token, rendered)

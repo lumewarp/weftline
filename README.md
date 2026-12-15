@@ -38,7 +38,7 @@ The chat CLI, approval prompt, personality and user notes, conversation compacti
 - **Steered messages are delivered once or kept.** An accepted steered message is delivered to one turn once, or stays in session history.
 - **Image bytes stay out of events, hooks, and logs.** For image data, events, hooks, and logs carry only ids, MIME types, sizes, and text markers.
 - **The model sees only what you list.** Bound parameters such as `core.session_id` are filled in by core and hidden from the model.
-- **Sessions are isolated.** A conversation belongs to the plugin that created it.
+- **Sessions are isolated.** A conversation belongs to the plugin that created it. Another plugin can read it only if you configure it as a `model.before` hook on that agent.
 
 ## Where the Kernel Falls Short
 

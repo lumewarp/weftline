@@ -910,6 +910,8 @@ async fn every_store_crash_point_recovers_cleanly() {
         "finish_tool.after_commit",
         "complete_run.before_commit",
         "complete_run.after_commit",
+        "open_hook.before_commit",
+        "open_hook.after_commit",
         "suspend_hook.before_commit",
         "suspend_hook.after_commit",
         "resolve_hook.before_commit",

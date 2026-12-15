@@ -21,11 +21,11 @@ use crate::ports::{
 use crate::settings::{PerContextLimit, Replay};
 use crate::types::{
     BLOB_TTL_SECS, BlobId, BlobMeta, CallId, ChatReply, Context, Cursor, Event, EventBatch,
-    EventFilter, EventType, HookDecision, HookId, HookRecord, HookSlot, HookState, Injections,
-    InputPart, JsonObject, MAX_PENDING_STEERED, MAX_UNUSED_BLOB_BYTES_PER_PLUGIN, MessageId,
-    NewRun, PastRun, QualifiedTool, Run, RunError, RunId, RunState, RunStatus, RunView, SessionKey,
-    SessionReplacement, SteeredMessage, SubscribeFrom, Timestamp, ToolCall, ToolCallStatus,
-    ToolImage, ToolImageMeta, ToolResult, Turn, Usage, WhenBusy,
+    EventFilter, EventType, HookDecision, HookId, HookMode, HookRecord, HookSlot, HookState,
+    Injections, InputPart, JsonObject, MAX_PENDING_STEERED, MAX_UNUSED_BLOB_BYTES_PER_PLUGIN,
+    MessageId, NewRun, PastRun, QualifiedTool, Run, RunError, RunId, RunState, RunStatus, RunView,
+    SessionKey, SessionReplacement, SteeredMessage, SubscribeFrom, Timestamp, ToolCall,
+    ToolCallStatus, ToolImage, ToolImageMeta, ToolResult, Turn, Usage, WhenBusy,
 };
 
 use codec::{
@@ -2030,7 +2030,9 @@ impl Store for SqliteStore {
         .await
         .map_err(db_err)?;
 
+        fault::point("open_hook.before_commit");
         tx.commit().await.map_err(db_err)?;
+        fault::point("open_hook.after_commit");
 
         Ok(HookRecord {
             id: hook_id,
@@ -2343,8 +2345,8 @@ impl Store for SqliteStore {
         let mut tx = self.begin_write().await?;
 
         let row = sqlx::query(
-            "SELECT h.run_id, h.plugin AS hook_plugin, h.state AS hook_state, h.expires_at, \
-                    r.status AS run_status \
+            "SELECT h.run_id, h.plugin AS hook_plugin, h.mode, h.state AS hook_state, \
+                    h.expires_at, r.status AS run_status \
              FROM hooks h \
              JOIN runs r ON r.id = h.run_id \
              WHERE h.id = ?1",
@@ -2359,7 +2361,10 @@ impl Store for SqliteStore {
         };
 
         let hook_plugin: String = row.try_get("hook_plugin").map_err(db_err)?;
-        if hook_plugin != plugin {
+        // Only gates wait for a decision. Marking a mutate hook answered here
+        // would drop the change its reply still carries.
+        let mode: String = row.try_get("mode").map_err(db_err)?;
+        if hook_plugin != plugin || mode != hook_mode_str(HookMode::Gate) {
             return Ok(ResolveHook::NotFound);
         }
 

@@ -302,30 +302,15 @@ fn largest_nonempty_text_field(entry: &mut HookReadEntry) -> Option<&mut String>
         HookReadEntry::Input { input, .. } => (!input.is_empty()).then_some(input),
         HookReadEntry::Reply {
             text, tool_calls, ..
-        } => {
-            let mut best_idx: Option<usize> = None;
-            let mut best_len = if text.is_empty() {
-                0
-            } else {
-                json_byte_len(text)
-            };
-            for (i, call) in tool_calls.iter().enumerate() {
-                if !call.arguments.is_empty() {
-                    let len = json_byte_len(&call.arguments);
-                    if len > best_len {
-                        best_len = len;
-                        best_idx = Some(i);
-                    }
-                }
-            }
-            if best_len == 0 {
-                None
-            } else if let Some(i) = best_idx {
-                Some(&mut tool_calls[i].arguments)
-            } else {
-                Some(text)
-            }
-        }
+        } => std::iter::once(text)
+            // The model can write a tool name of any length too.
+            .chain(
+                tool_calls
+                    .iter_mut()
+                    .flat_map(|call| [&mut call.arguments, &mut call.tool]),
+            )
+            .filter(|field| !field.is_empty())
+            .max_by_key(json_byte_len),
     }
 }
 
@@ -372,6 +357,12 @@ fn truncate_entry_to_fit(mut entry: HookReadEntry, entry_budget: usize) -> HookR
         }
         let excess = current_len - entry_budget;
         let Some(field) = largest_nonempty_text_field(&mut entry) else {
+            // Only ids are left; a reply with very many calls can still be too big.
+            if let HookReadEntry::Reply { tool_calls, .. } = &mut entry
+                && tool_calls.pop().is_some()
+            {
+                continue;
+            }
             break;
         };
         let field_json_len = json_byte_len(&field.as_str());

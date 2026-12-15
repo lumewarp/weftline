@@ -144,7 +144,7 @@ A request is steered only when all of these hold:
 
 If any condition fails, core creates a new run with the behavior of `when_busy: "queue"` and replies with `"steered": false`. If the conditions hold, the message is added unless the run already has 32 pending steered messages; the 33rd returns `overloaded`. `request_id` deduplication happens before these checks: the same `request_id` returns the original run with `"duplicate": true` and the same `steered` value, even after that run has finished.
 
-A steered message waits until all tool calls requested in the current turn finish, then enters the next model request as a user input. At the start of that turn, before `model.before` hooks run, one SQLite transaction assigns every pending message that turn's number and emits one `run.steered` event per message in arrival order; a committed delivery is never repeated or renumbered after a crash. Messages that arrive after that transaction wait for the next turn. If a run is about to complete because its last turn requested no tools, a pending steered message keeps it alive for another turn. A suspended run can be steered, but steering does not resolve or answer its gate. `run.before` mutate hooks are not asked again for a steered message.
+A steered message waits until all tool calls requested in the current turn finish, then enters the next model request as a user input. At the start of that turn, before `model.before` hooks run, one SQLite transaction assigns every pending message that turn's number and emits one `run.steered` event per message in arrival order; a committed delivery is never repeated or renumbered after a crash. Messages that arrive after that transaction wait for the next turn; if core has to repeat the turn because it stopped before the reply was stored, the repeated turn also takes the messages that arrived in the meantime. If a run is about to complete because its last turn requested no tools, a pending steered message keeps it alive for another turn. A suspended run can be steered, but steering does not resolve or answer its gate. `run.before` mutate hooks are not asked again for a steered message.
 
 A delivered message belongs to the turn it was delivered for and sits directly before that turn's reply. A `model.before` replacement hides it only if it hides that reply, and a message whose turn has no reply yet is always sent (like the current input) and listed by `hook.read` as an `input` entry.
 
@@ -156,13 +156,13 @@ When a steered message is delivered for a turn, core emits `run.steered` (see [S
 
 ### Session Isolation
 
-Sessions belong strictly to the plugin that created them. No configuration option relaxes this boundary:
+Sessions belong to the plugin that created them, with one exception for `model.before` hooks, described below:
 
 - A plugin can only continue, query, or cancel **its own** sessions and runs. Accessing another plugin's session or run returns `not_found` without confirming existence.
 - Separate sessions within the same plugin share neither history nor context.
 - The model cannot see other sessions; core provides no cross-session search or merge APIs.
 
-One exception is deliberate: configuring another plugin's `model.before` hook grants that plugin read access to the session's conversation through `hook.read` while the hook call is open (see [Section 6](#6-hook)). Configure only trusted plugins.
+The exception is deliberate: configuring another plugin's `model.before` hook grants that plugin read access to the session's conversation through `hook.read` while the hook call is open (see [Section 6](#6-hook)). Configure only trusted plugins.
 
 ### Other Trigger Methods
 
@@ -198,7 +198,7 @@ Success returns `201` with the blob id, MIME type, and byte size:
 
 Errors are checked in this order: `401` for a missing or invalid token; `403` when the plugin lacks `trigger`; `413 invalid` when the body exceeds 5 MiB; `400 invalid` for a missing or unsupported `Content-Type`, an empty body, or bytes that do not match the declared type; `429 overloaded` when the upload would push the plugin's non-expired unused uploaded blobs above 100 MiB.
 
-Blobs belong to the uploading plugin. Expiry is checked when a blob is used: an unused blob created at least one hour ago is rejected with `not_found`, even before it is physically deleted. Expired unused blobs are deleted at core start and inside each upload transaction (no background sweep task), and do not count toward the 100 MiB unused limit. A blob referenced by an accepted run or steered message is marked used in the same transaction that accepts the request; once used, it never expires, is never deleted automatically, and may be reused by the same plugin in later requests. Another plugin's blob is treated as unknown (`not_found`).
+Blobs belong to the uploading plugin. Expiry is checked when a blob is used: an unused blob created at least one hour ago is rejected with `not_found`, even before it is physically deleted. Expired unused blobs are deleted at core start and with each accepted upload (no background sweep task), and do not count toward the 100 MiB unused limit. A blob referenced by an accepted run or steered message is marked used in the same transaction that accepts the request; once used, it never expires, is never deleted automatically, and may be reused by the same plugin in later requests. Another plugin's blob is treated as unknown (`not_found`).
 
 An input part may be `{ "type": "image", "blob_id": "blob_01" }`. An input needs at least one non-blank text part or at least one image part; text is not required when an image is present.
 
@@ -489,7 +489,7 @@ Only the plugin that owns the open `model.before` hook can read its conversation
 - Access: allowed only for the plugin that owns the hook, while the hook is unanswered and has not timed out; otherwise `not_found`. Malformed params use `-32602`; an invalid `after` token for an open hook returns `invalid`. Reading another plugin's session through this hook is intended: configuring the `model.before` hook grants it. This is a trust decision, and core does not apply session isolation to `hook.read`.
 - Entries are in conversation order with shapes `{ type: "replacement", text }`, `{ type: "input", run_id, input }`, `{ type: "reply", run_id, message_id, text, tool_calls }`, and `{ type: "tool_result", run_id, message_id, call_id, outcome, text }`. A replacement entry comes first when replacement text is non-empty. Each `input` joins its parts in order with `\n`: text parts as written and images as `[image]` markers. `reply.text` is a string, empty when the reply had no text. `tool_calls` lists the calls the model wrote, in order, each `{ call_id, tool, arguments }`: `tool` is the configured `server.tool` name (or the wire name if unknown), and `arguments` is the text exactly as the model wrote it, so it never contains values that core bound or a hook changed. A `reply` entry is followed by one `tool_result` entry per tool call in order; its `message_id` is the reply's `message_id` and `outcome` is one of `ok`, `error`, `blocked`, `cancelled`, or `unknown`. Images appear only as text markers, never bytes; reasoning is not included; the system prompt and `run.before` injections are not included.
 - The current run's input is included as an `input` entry at its position in the conversation. Steered messages are also `input` entries at their positions. Replies and parts hidden by `history_runs` or by an existing replacement are not included.
-- A page's serialized JSON stays below `server.max_message_bytes`. Entries are packed whole. If one text field (replacement text, input, reply text, a tool argument, or tool result text) is too large to fit in a page, core cuts it to fit and sets `"truncated": true` on that entry. If an entry still does not fit as the only entry, core also cuts its remaining text fields until the page fits, marking the entry `"truncated": true`. The cut text is not returned by later pages; `next` continues with the following entry.
+- A page's serialized JSON stays below `server.max_message_bytes`. Entries are packed whole. If one text field (replacement text, input, reply text, a tool name or argument, or tool result text) is too large to fit in a page, core cuts it to fit and sets `"truncated": true` on that entry. If an entry still does not fit as the only entry, core also cuts its remaining text fields, then drops tool calls from the end, until the page fits, marking the entry `"truncated": true`. The cut text is not returned by later pages; `next` continues with the following entry. The fixed fields of an entry need a few hundred bytes, so a limit below 1 KiB may be exceeded.
 
 `hook.read` on a hook that does not exist returns `not_found`.
 
@@ -512,6 +512,7 @@ A suspended run is stored in SQLite and consumes no active compute or concurrenc
 - `action` must be `continue` or `block`. The first resolution wins; subsequent calls return `already_resolved`.
 - A hook past `expires_at` resolves as `block` (including expirations that occurred while core was down). `expires_at` cannot exceed `server.max_suspend` (default `24h`); a later value makes the `suspend` reply a hook failure.
 - `hook.resolve` may arrive before the `suspend` response is processed and is still honored.
+- Only `gate` hooks can be resolved this way; a `mutate` hook returns `not_found` and is answered by its reply alone.
 - `by` is recorded for auditing; **authorizing the approver is the plugin's responsibility**.
 
 ### Retries & Offline Hooks
