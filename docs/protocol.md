@@ -112,22 +112,45 @@ Stateless callers do not need a WebSocket connection. Send an HTTP request with 
 
 Core **commits to SQLite before replying**. Receiving a response guarantees the run will not be lost.
 
+The reply has `{ run_id, status, duplicate }`. When `when_busy` is `steer`, it also has `"steered": true` when the message was added to an active run, or `"steered": false` when a new run was created; `steered` is absent for other `when_busy` values. With `steered: true`, `run_id` is the active run's id and `status` is its current status (`running`, `suspended`, or `resuming`).
+
 | Field | Rules |
 |---|---|
 | `session` | Automatically prefixed with `<plugin>/` (e.g. `cli/default`). Omit to create a fresh session per run. |
 | `request_id` | Required, unique per plugin. Resending returns the original run with `"duplicate": true`. Same ID with different payload returns `conflict`. |
-| `input` | Always treated as **untrusted** content. Currently supports `text` entries. |
+| `input` | Always treated as **untrusted** content. Supports `text` entries; `image` entries (`{ "type": "image", "blob_id": "…" }`) are **Reserved** (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved)). |
 | `context` | Automatically namespaced as `<plugin>.<key>` (e.g. `cli.user_id`). Plugins cannot write to other namespaces. Values must be strings, integers, or booleans (no `null`, floats, or nested objects). |
 | `metadata` | Attached verbatim to durable events for the originating plugin only. Not present on `message.delta` (correlate via `run_id`). Invisible to the model and other plugins. |
-| `when_busy` | `queue` (default): enqueue behind active run. `reject`: return `busy`. `steer` (inject into active run): **Reserved**. |
+| `when_busy` | `queue` (default): enqueue behind active run. `reject`: return `busy`. `steer`: add the message to the active run, or fall back to `queue`; **Reserved** (see [Steering](#steering-reserved)). |
 
-Validation order is fixed: **schema & permissions → `request_id` → `busy` → queue capacity**. Retrying an already-accepted `request_id` always returns the original run even when the session or queue is busy. Rejected requests do not consume `request_id`.
+Validation order is fixed: **schema & permissions → `request_id` → `busy` → queue capacity**. Retrying an already-accepted `request_id` always returns the original run even when the session or queue is busy. Rejected requests do not consume `request_id`. For `when_busy: "steer"`, `request_id` deduplication runs before the steering checks below.
 
-`POST /v1/runs` HTTP status mapping: created `201`, duplicate `200`, `invalid` `400`, `unauthorized` `401`, `forbidden` `403`, `not_found` `404`, `conflict`/`busy` `409`, `overloaded` `429`.
+`POST /v1/runs` HTTP status mapping: created `201`, steered or duplicate `200`, `invalid` `400`, `unauthorized` `401`, `forbidden` `403`, `not_found` `404`, `conflict`/`busy` `409`, `overloaded` `429`.
 
 `context` is scoped to a **run**, not a session, because different users may participate in the same session.
 
 > **Shared sessions**: Previous messages remain in session history and can influence later runs. `bind` guarantees parameter authenticity, but does not isolate conversational history. Use distinct sessions whenever users must be isolated from one another.
+
+### Steering (Reserved)
+
+`when_busy: "steer"` adds the input to the session's active run instead of creating a new run. The reply's `steered` field says which happened.
+
+A request is steered only when all of these hold:
+
+- The session has an active run in `running`, `suspended`, or `resuming`, and its agent is the request's `agent`. A `cancelling` run is never steered.
+- The request's `context` is identical to the active run's `context` (same keys and values). A plugin cannot steer with another caller's identity.
+- The agent has no `run.before` gate hook.
+- The number of turns already stored for the active run plus `2` does not exceed `max_turns`.
+
+If any condition fails, core creates a new run with the behavior of `when_busy: "queue"` and replies with `"steered": false`. If the conditions hold, the message is added unless the run already has 32 pending steered messages; the 33rd returns `overloaded`. `request_id` deduplication happens before these checks: the same `request_id` returns the original run with `"duplicate": true` and the same `steered` value, even after that run has finished.
+
+A steered message waits until all tool calls requested in the current turn finish, then enters the next model request as a user input. If a run is about to complete because its last turn requested no tools, a pending steered message keeps it alive for another turn. A suspended run can be steered, but steering does not resolve or answer its gate. `run.before` mutate hooks are not asked again for a steered message.
+
+Pending steered messages do not count against queue limits. Each run has its own limit of 32 pending messages.
+
+If a run is cancelled or fails, steered messages that were never included in a model request remain in session history after that run's turns.
+
+When a steered message first enters a model request, core emits `run.steered` (see [Section 5](#5-subscribe)). `POST /v1/runs` returns `200` when steered, `201` when a new run was created, and `200` for a duplicate. While this feature is reserved, `when_busy: "steer"` returns `invalid`.
 
 ### Session Isolation
 
@@ -137,13 +160,15 @@ Sessions belong strictly to the plugin that created them. No configuration optio
 - Separate sessions within the same plugin share neither history nor context.
 - The model cannot see other sessions; core provides no cross-session search or merge APIs.
 
+One exception is deliberate: configuring another plugin's `model.before` hook (**Reserved**) grants that plugin read access to the session's conversation through `hook.read` while the hook call is open (see [Section 6](#6-hook)). Configure only trusted plugins.
+
 ### Other Trigger Methods
 
 | Method | Behavior |
 |---|---|
 | `run.cancel { run_id }` | Cancels the run and returns `{ run_id, status }`. Terminal runs are unchanged. |
 | `run.get { run_id }` | Returns current run status and final result. |
-| `session.reset { session }` | Starts a fresh history boundary for future runs; returns `{}`. Returns `busy` if a run is active. |
+| `session.reset { session }` | Starts a fresh history boundary for future runs and clears any stored `model.before` replacement (**Reserved**); returns `{}`. Returns `busy` if a run is active. |
 
 Always pass the unprefixed `session` name (without `<plugin>/`).
 
@@ -153,13 +178,39 @@ Cancelling a `queued` or `suspended` run takes effect immediately. Cancelling a 
 
 Core sends the last `history_runs` runs of the session (default `20`) as whole runs. Every tool call has a matching tool result (including blocked, cancelled, or unknown calls). Oversized tool text is truncated to `max_tool_result_bytes` with a notice.
 
-When `vision: true` is enabled on the model, images returned by tools in the **current run** are attached in a `user` message following that turn's tool results (up to 10 images and 12 MiB total per request; newest retained on overflow). Images from prior runs are not re-sent—only their text markers remain.
+When `vision: true` is enabled on the model, images returned by tools in the **current run** are attached in a `user` message following that turn's tool results. Tool images from prior runs are not re-sent—only their text markers remain. Once image inputs are enabled (**Reserved**), user input images from included earlier runs are sent again (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved)). A model request never contains more than 10 images or 12 MiB in total; core keeps the newest images and replaces the rest with text markers.
 
-If the model reports context-length overflow, core halves the history window and retries down to zero history before failing with `context_too_long`.
+If the model reports context-length overflow, core follows the `too_long` path in [Section 6](#6-hook) (**Reserved** for `model.before`): with `model.before` hooks, it asks them once more for that turn; if nothing was replaced or it is still too long, it halves the history window and retries down to zero history before failing with `context_too_long`. Without `model.before` hooks, it halves the history as before.
 
 ### User-Uploaded Inputs (Reserved)
 
-Direct image/file attachments on user inputs are reserved for a future `POST /v1/blobs` upload endpoint scoped to the uploading plugin. Core never fetches arbitrary URLs supplied by plugins. Tool-returned images over MCP are already supported (see [Section 7](#7-tool)).
+Plugins can upload images and refer to them from `input`. Core never fetches arbitrary URLs supplied by plugins. Tool-returned images over MCP are already supported (see [Section 7](#7-tool)).
+
+`POST /v1/blobs` uploads one image. It uses the same Bearer plugin token as `POST /v1/runs` and requires the `trigger` permission. The request body is the raw image bytes, and `Content-Type` must be `image/png`, `image/jpeg`, or `image/webp` and must match the content. Each image is at most 5 MiB, independent of `server.max_message_bytes`.
+
+Success returns `201` with the blob id, MIME type, and byte size:
+
+```json
+{ "blob_id": "blob_01", "mime_type": "image/png", "size": 2048 }
+```
+
+Errors are checked in this order: `401` for a missing or invalid token; `403` when the plugin lacks `trigger`; `413 invalid` when the body exceeds 5 MiB; `400 invalid` for a missing or unsupported `Content-Type`, an empty body, or bytes that do not match the declared type; `429 overloaded` when the upload would push the plugin's unused uploaded blobs above 100 MiB.
+
+Blobs belong to the uploading plugin. A blob no run uses is deleted one hour after upload. A blob referenced by an accepted run (including a steered message) is used, and used blobs are never deleted automatically. Another plugin's blob is treated as unknown.
+
+An input part may be `{ "type": "image", "blob_id": "blob_01" }`. An input needs at least one non-blank text part or at least one image part; text is not required when an image is present.
+
+Image input is validated in this order:
+
+- More than 10 image parts in one input request returns `invalid`.
+- An unknown or foreign `blob_id` returns `not_found`.
+- If the agent's model has `vision: false`, the input returns `invalid`. If `vision` is turned off after the image was accepted, stored images in history are sent as text markers instead of failing.
+
+Accepted runs keep their blobs, including images from earlier runs in `history_runs`.
+
+User input images are sent again in later runs. Tool images stay current-run only. A model request never contains more than 10 images or 12 MiB together; the newest images are kept and older ones become text markers. Hooks that receive `input` see an image part only as `{ "type": "image", "blob_id": … }`. Hooks, events, and logs never contain image bytes; they may contain only `blob_id`, MIME type, size, and text markers.
+
+The upload endpoint and `image` input parts are **Reserved**; an `image` input part returns `invalid` while reserved.
 
 ## 5. Subscribe
 
@@ -192,7 +243,7 @@ Core delivers matching events as JSON-RPC notifications:
 }
 ```
 
-`filter` supports `origin` (`self` or `any`), `agents`, and `types`. By default, plugins only receive events for their own runs. Observing runs triggered by other plugins requires listing those agents in `plugins.<name>.observe`—this grants **read-only event access** and does not allow continuing the session.
+`filter` supports `origin` (`self` or `any`), `agents`, and `types`. `types` accepts exact event names and prefix patterns including `run.*`, `message.*`, `tool.*`, and, for the reserved events below, `model.*` and `session.*`. By default, plugins only receive events for their own runs. Observing runs triggered by other plugins requires listing those agents in `plugins.<name>.observe`—this grants **read-only event access** and does not allow continuing the session.
 
 Observed events from other plugins strip `metadata`, `context`, `bind` parameters, and hook-injected text. Observers see output messages, model-supplied tool arguments, and tool outcomes. On a plugin's own runs, `tool.started` reflects the actual executed arguments (including `mutate` hook changes).
 
@@ -216,6 +267,9 @@ Observed events from other plugins strip `metadata`, `context`, `bind` parameter
 | `run.completed`, `run.failed`, `run.cancelled` | Terminal events (exactly one per run) |
 | `message.delta` | Streaming text chunk. **Not persisted, no `cursor`, never replayed.** Sent only after caught-up replay finishes. |
 | `message.completed` | Authoritative full message; supersedes deltas with the same `message_id`. After a core restart, core re-queries the LLM with a new `message_id` and prior partial deltas never complete. |
+| `model.completed` (**Reserved**) | One for each stored model reply, in the same transaction and before `message.completed` |
+| `session.reset` (**Reserved**) | Session history reset succeeded |
+| `run.steered` (**Reserved**) | A steered message entered a model request for the first time |
 | `tool.started` | Committed to SQLite immediately before calling MCP |
 | `tool.completed` | `outcome` is `ok`, `error`, `blocked`, `cancelled`, or `unknown` |
 
@@ -229,8 +283,17 @@ Every `tool.started` is paired with a `tool.completed` prior to the terminal run
 | `run.completed` | `text` (final assistant message, may be `null`) |
 | `run.failed` | `code`, `message` |
 | `message.*` | `message_id`, `turn`, `text` (`delta` contains incremental text only) |
+| `model.completed` (**Reserved**) | `message_id`, `turn`, `usage` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`; unknown values are `null`; `null` when the endpoint reported none) |
+| `session.reset` (**Reserved**) | `{}`; `run_id` is `null`, no `metadata` |
+| `run.steered` (**Reserved**) | `request_id`, `turn` (observers see only `turn`) |
 | `tool.started` | `call_id`, `turn`, `tool`, `arguments` |
 | `tool.completed` | `call_id`, `turn`, `tool`, `outcome`, `text` (text markers only; no image bytes) |
+
+`model.completed` commits in the same transaction as the reply, before `message.completed`, and is emitted for every stored model reply, including replies that contain only tool calls. Failed and retried calls are not counted. Observers receive it too.
+
+`session.reset` is emitted only after a successful reset. Its `agent` is that of the session's newest run, so plugins that `observe` that agent receive it. `metadata` is never present and `run_id` is `null`.
+
+`run.steered` is emitted once for each steered message when it first enters a model request; `turn` is the number of that request. Its `metadata` is the metadata of the steering request. Observers from other plugins see only `{ "turn": … }`, without `request_id`, and never see metadata.
 
 `run.failed` `code` values: `blocked_by_hook`, `max_turns`, `context_too_long`, `llm_error`, `internal`. No events are emitted for a run after its terminal event.
 
@@ -241,7 +304,7 @@ Hooks pause execution to inspect, modify, or gate critical transitions:
 | Hook Point | Typical Use |
 |---|---|
 | `run.before` | Inject instructions/background, enforce quotas |
-| `model.before` (**Reserved**) | Per-turn spend caps |
+| `model.before` (**Reserved**) | Replace earlier conversation before each model call |
 | `tool.before` | Approval gates, argument validation |
 
 For passive observation (logging, metrics, notifications), use **Subscribe** instead of hooks.
@@ -280,7 +343,7 @@ In `tool.before`, a `mutate` hook may only return `{ "arguments": { … } }` and
 }
 ```
 
-`bound` contains core-injected parameters (read-only to the hook). `context` contains only namespaces authorized for this plugin. For `run.before`, `data` contains `{ "input": […] }` (and any prior injected text for gate hooks).
+`bound` contains core-injected parameters (read-only to the hook). `context` contains only namespaces authorized for this plugin. For `run.before`, `data` contains `{ "input": […] }` (and any prior injected text for gate hooks). The `model.before` payload is described below.
 
 | Response | Valid Mode | Effect |
 |---|---|---|
@@ -313,6 +376,120 @@ A `run.before` `mutate` hook can inject text into the run:
 - Hooks may only append text—they cannot alter the agent's `prompt`, model, tool allow-list, `bind` rules, or limits.
 - Injected content is persisted in the event log so restarts reuse the exact same snapshot.
 - Exceeding `max_added_bytes` (default 32 KiB) fails the hook.
+
+### `model.before` (Reserved)
+
+`model.before` runs once before each model call for a turn. It supports `mutate` only: `mode: gate` is rejected by config validation as reserved, and `match` is not allowed. The plugin registers `model.before` in `initialize` and needs `hook:model.before` in `plugins.<name>.allow`. Several hooks run in config order and each sees the conversation left by the one before. No LLM concurrency slot is held while waiting for the hook.
+
+```json
+{
+  "method": "hook.call",
+  "params": {
+    "hook_id": "hook_77",
+    "point": "model.before",
+    "mode": "mutate",
+    "agent": "assistant",
+    "run_id": "run_02",
+    "session": "cli/default",
+    "context": {},
+    "timeout_ms": 5000,
+    "data": {
+      "turn": 7,
+      "reason": "turn",
+      "usage": {
+        "prompt_tokens": 81234,
+        "completion_tokens": 512,
+        "cached_tokens": null,
+        "reasoning_tokens": null
+      },
+      "conversation": [
+        { "message_id": "msg_a", "run_id": "run_01", "bytes": 5120 },
+        { "message_id": "msg_b", "run_id": "run_02", "bytes": 70211 }
+      ]
+    }
+  }
+}
+```
+
+`data` fields:
+
+- `turn`: the 1-based number of the turn about to run.
+- `reason`: `turn`, or `too_long` for the retry described below.
+- `usage`: usage of the newest model reply in this run, or on turn 1 of the session's newest reply from an earlier run; `null` if unknown. The shape is the same as `model.completed` usage, with unknown fields `null`.
+- `conversation`: the model replies the request would contain, oldest first, each `{ message_id, run_id, bytes }`. Replies hidden by `history_runs` or an earlier replacement are not listed. `bytes` is the UTF-8 size of that turn's text: the text of the input sent just before the reply (the run input at turn 1, or steered messages before a later turn), the reply text, its tool arguments, and its tool results. No content is sent, and images do not count toward `bytes`.
+
+A hook replies `{ "action": "continue" }` or:
+
+```json
+{
+  "action": "modify",
+  "data": {
+    "replace_through": "msg_a",
+    "text": "Summary of the earlier conversation: …"
+  }
+}
+```
+
+- `replace_through` must be a `message_id` in `conversation` and `text` must be a string; anything else is a hook failure.
+- `text` may be empty, which drops the replaced part. Its UTF-8 size counts against `max_added_bytes`; exceeding it is a hook failure.
+- `block` and `suspend` are invalid replies for this `mutate` hook and count as hook failures.
+- Everything up to and including the chosen reply is replaced for the model: user inputs and steered messages, replies, tool calls and results, images, and any earlier replacement. A turn is never split, so tool calls keep their results. The current run's own input is always sent in full, even when turns of this run are replaced.
+- The model sees: system prompt and `run.before` instructions; replacement text as a user message (omitted when `text` is empty); kept earlier turns; current input; kept turns of this run.
+
+The replacement is stored with the session in the same SQLite transaction that marks the hook as answered. It applies to later turns and later runs until it is replaced again or the session is reset. Events and stored records are not changed or deleted. Each hook's accepted replacement commits with its answer, so a later hook's failure does not undo an earlier one.
+
+`on_failure` is `continue` by default, which skips the failed hook and leaves the conversation unchanged by it; `block` fails the run with `blocked_by_hook`. An offline hook plugin makes every turn wait for its `timeout`; set `timeout` short for this hook.
+
+`history_runs` still limits which earlier runs are considered at all. Use a high `history_runs` value for agents with this hook so the hook can see and replace older history.
+
+**Too long:** if the endpoint reports context overflow on a turn, core asks the `model.before` hooks again once for that turn with `reason: "too_long"` and the conversation after any earlier replacement. If the `too_long` pass makes no replacement, or the retry is still too long, core halves the history window on each overflow as before and finally fails with `context_too_long`; the stored replacement stays in the request. Transport retries within one call do not ask the hooks again.
+
+**Crash:** the replacement and the answered mark commit atomically. If core crashes before that commit, it asks the hook again with the same `hook_id` after restart. After the commit it does not ask that hook again for that turn and reason; it reuses the stored answer and replacement. The normal and `too_long` calls for one turn use different `hook_id`s.
+
+#### `hook.read`
+
+Only the plugin that owns the open `model.before` hook can read its conversation:
+
+```json
+{ "method": "hook.read", "params": { "hook_id": "hook_77" } }
+```
+
+```json
+{
+  "result": {
+    "entries": [
+      { "type": "replacement", "text": "Summary of the earlier conversation: …" },
+      { "type": "input", "run_id": "run_01", "input": "Check the status of billing" },
+      {
+        "type": "reply",
+        "run_id": "run_01",
+        "message_id": "msg_a",
+        "text": "",
+        "tool_calls": [
+          { "call_id": "call_01", "tool": "demo.lookup", "arguments": "{\"service\":\"billing\"}" }
+        ]
+      },
+      {
+        "type": "tool_result",
+        "run_id": "run_01",
+        "message_id": "msg_a",
+        "call_id": "call_01",
+        "outcome": "ok",
+        "text": "Billing is degraded."
+      }
+    ],
+    "next": null
+  }
+}
+```
+
+- Request: `{ hook_id, after }`. `after` is the opaque string from the previous page's `next`; omit it for the first page. Result: `{ entries, next }`; `next` is `null` on the last page.
+- Access: allowed only for the plugin that owns the hook, while the hook is unanswered and has not timed out; otherwise `not_found`. Malformed params use `-32602`; an invalid `after` token for an open hook returns `invalid`. Reading another plugin's session through this hook is intended: configuring the `model.before` hook grants it. This is a trust decision, and core does not apply session isolation to `hook.read`.
+- Entries are in conversation order with shapes `{ type: "replacement", text }`, `{ type: "input", run_id, input }`, `{ type: "reply", run_id, message_id, text, tool_calls }`, and `{ type: "tool_result", run_id, message_id, call_id, outcome, text }`. A replacement entry comes first when replacement text is non-empty. Each `input` is a string as the model sees it: text parts and image markers in order, separated by `\n`. `reply.text` is a string, empty when the reply had no text. `tool_calls` lists the calls the model wrote, in order, each `{ call_id, tool, arguments }`: `tool` is the configured `server.tool` name (or the wire name if unknown), and `arguments` is the text exactly as the model wrote it, so it never contains values that core bound or a hook changed. A `reply` entry is followed by one `tool_result` entry per tool call in order; its `message_id` is the reply's `message_id` and `outcome` is one of `ok`, `error`, `blocked`, `cancelled`, or `unknown`. Images appear only as text markers, never bytes; reasoning is not included; the system prompt and `run.before` injections are not included.
+- The current run's input is included as an `input` entry at its position in the conversation. Steered messages are also `input` entries at their positions. Replies and parts hidden by `history_runs` or by an existing replacement are not included.
+- A page's serialized JSON stays below `server.max_message_bytes`. Entries are packed whole. If one text field (replacement text, input, reply text, a tool argument, or tool result text) is too large to fit in a page, core cuts it to fit and sets `"truncated": true` on that entry. If an entry still does not fit as the only entry, core also cuts its remaining text fields until the page fits, marking the entry `"truncated": true`. The cut text is not returned by later pages; `next` continues with the following entry.
+
+This interface is **Reserved**; `hook.read` on a hook that does not exist returns `not_found`.
 
 ### Context Visibility
 
@@ -368,7 +545,7 @@ Timeouts and mid-flight transport drops also record `unknown` (only definite pre
 
 - **Tool list refresh**: Core re-reads `tools/list` after every reconnect, on `notifications/tools/list_changed`, and every 60 seconds. A stateless server can send no notifications, so after it restarts with new tools or changed schemas, allow up to a minute. A tool that is not listed under `agents.<name>.tools` still needs a config change and a core restart.
 - **Correlation metadata**: Core passes `weftline/run_id` and `weftline/call_id` in MCP `_meta`. Replayed calls reuse the exact `call_id` for idempotency.
-- **Tool-returned images**: When `models.<name>.vision` is `false` (default), images are replaced with `[image <mime> omitted]`. When `true`, core accepts PNG, JPEG, and WebP (verified against magic bytes, up to 5 MiB per image, subject to the 10-image / 12 MiB per-request cap) and commits them atomically with the tool result. Invalid or oversized images degrade to text markers without failing the run. Events and logs never contain image bytes.
+- **Tool-returned images**: When `models.<name>.vision` is `false` (default), images are replaced with `[image <mime> omitted]`. When `true`, core accepts PNG, JPEG, and WebP (verified against magic bytes, up to 5 MiB per image, subject to the 10-image / 12 MiB per-model-request cap shared with user input images, **Reserved**) and commits them atomically with the tool result. Invalid or oversized images degrade to text markers without failing the run. Tool images are sent only in the current run. Hooks, events, and logs never contain image bytes.
 
 ## 8. Concurrency & Limits
 
@@ -383,6 +560,8 @@ Runs in different sessions execute concurrently; runs within the same session ex
 | `limits.queue.max` | Returns `overloaded` without persisting |
 
 Suspended runs release execution slots while holding their session lock. Upon resolution, they re-acquire slots ahead of newly queued runs without being subject to `queue.max`.
+
+Pending steered messages (**Reserved**) do not count against queue limits; each run allows at most 32 pending messages.
 
 ## 9. Example Configuration
 
@@ -440,10 +619,10 @@ Malformed framing uses standard JSON-RPC codes (`-32700`, `-32600`, `-32601`, `-
 | `unauthorized`, `forbidden` | Invalid token / missing capability |
 | `unsupported_version` | No overlapping protocol version |
 | `invalid` | Validation failure or reserved feature used |
-| `not_found` | Missing or unauthorized agent, run, session, hook, or subscription |
+| `not_found` | Missing or unauthorized agent, run, session, hook, subscription, or blob |
 | `conflict` | Reused `request_id` with different payload, or subscription `filter` mismatch |
 | `busy` | Session already has an active run |
-| `overloaded` | Queue limit reached; retry later |
+| `overloaded` | Queue, steering, or upload limit reached; retry later |
 | `already_resolved` | Hook already resolved, expired, or run cancelled |
 | `internal` | Core internal error; safe to retry |
 
@@ -477,5 +656,6 @@ Before accepting new work, core recovers incomplete runs from SQLite: expired ho
 - Real-time audio or video streaming
 - Plugin-replaceable agent loops, LLM providers, or storage engines (extended via Rust traits in core)
 - Multi-replica core sharing a single database
-- Reserved protocol features: `when_busy: "steer"`, `model.before`, user input attachments (`/v1/blobs`)
-- Automatic event and image retention pruning (all records are retained in v1)
+- Reserved protocol features: `model.before` hooks (including replacement storage and `hook.read`), `model.completed`, `session.reset`, and `run.steered` events, `when_busy: "steer"`, and user image inputs with `POST /v1/blobs`
+- `model.before` gates (`mode: gate`) and spending caps
+- Automatic event retention pruning (all records are retained in v1); uploaded blobs not used by a run are deleted after one hour (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved))
