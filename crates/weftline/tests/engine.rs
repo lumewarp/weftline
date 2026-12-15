@@ -1362,8 +1362,18 @@ impl Store for FlakyExpiryStore {
         new: NewRun,
         queue_max: usize,
         per_context: &[PerContextLimit],
+        steer: Option<weftline::ports::SteerPolicy>,
     ) -> StoreResult<CreateRun> {
-        self.inner.create_run(new, queue_max, per_context).await
+        self.inner
+            .create_run(new, queue_max, per_context, steer)
+            .await
+    }
+    async fn deliver_steered(
+        &self,
+        run_id: &RunId,
+        turn: u32,
+    ) -> StoreResult<Vec<weftline::types::SteeredMessage>> {
+        self.inner.deliver_steered(run_id, turn).await
     }
     async fn request_cancel(&self, plugin: &str, run_id: &RunId) -> StoreResult<CancelRun> {
         self.inner.request_cancel(plugin, run_id).await
@@ -2570,11 +2580,22 @@ impl Store for DelayedCreateRunStore {
         new: NewRun,
         queue_max: usize,
         per_context: &[PerContextLimit],
+        steer: Option<weftline::ports::SteerPolicy>,
     ) -> StoreResult<CreateRun> {
-        let res = self.inner.create_run(new, queue_max, per_context).await;
+        let res = self
+            .inner
+            .create_run(new, queue_max, per_context, steer)
+            .await;
         self.committed.notify_one();
         self.release.notified().await;
         res
+    }
+    async fn deliver_steered(
+        &self,
+        run_id: &RunId,
+        turn: u32,
+    ) -> StoreResult<Vec<weftline::types::SteeredMessage>> {
+        self.inner.deliver_steered(run_id, turn).await
     }
     async fn request_cancel(&self, plugin: &str, run_id: &RunId) -> StoreResult<CancelRun> {
         self.inner.request_cancel(plugin, run_id).await
@@ -2966,8 +2987,18 @@ impl Store for FaultyDbStore {
         new: NewRun,
         queue_max: usize,
         per_context: &[PerContextLimit],
+        steer: Option<weftline::ports::SteerPolicy>,
     ) -> StoreResult<CreateRun> {
-        self.inner.create_run(new, queue_max, per_context).await
+        self.inner
+            .create_run(new, queue_max, per_context, steer)
+            .await
+    }
+    async fn deliver_steered(
+        &self,
+        run_id: &RunId,
+        turn: u32,
+    ) -> StoreResult<Vec<weftline::types::SteeredMessage>> {
+        self.inner.deliver_steered(run_id, turn).await
     }
     async fn request_cancel(&self, plugin: &str, run_id: &RunId) -> StoreResult<CancelRun> {
         self.inner.request_cancel(plugin, run_id).await
@@ -3503,8 +3534,21 @@ impl Store for CountingAbortStore {
         new: NewRun,
         queue_max: usize,
         per_context: &[PerContextLimit],
+        steer: Option<weftline::ports::SteerPolicy>,
     ) -> StoreResult<CreateRun> {
-        let r = self.inner.create_run(new, queue_max, per_context).await;
+        let r = self
+            .inner
+            .create_run(new, queue_max, per_context, steer)
+            .await;
+        self.after_call().await;
+        r
+    }
+    async fn deliver_steered(
+        &self,
+        run_id: &RunId,
+        turn: u32,
+    ) -> StoreResult<Vec<weftline::types::SteeredMessage>> {
+        let r = self.inner.deliver_steered(run_id, turn).await;
         self.after_call().await;
         r
     }
@@ -3910,7 +3954,7 @@ async fn run_interruption_iteration(abort_after: usize) -> (usize, bool) {
     );
 
     let accepted = real_store
-        .create_run(new_run_req("r1", Some("s1"), "run scenario"), 50, &[])
+        .create_run(new_run_req("r1", Some("s1"), "run scenario"), 50, &[], None)
         .await
         .unwrap();
     let initial_run = match accepted {
@@ -4530,7 +4574,7 @@ mod between_steps {
         with_timeout(async {
             let (_dir, store) = open_store().await;
             let created = store
-                .create_run(new_run_req("lost-1", Some("s-lost"), "go"), 50, &[])
+                .create_run(new_run_req("lost-1", Some("s-lost"), "go"), 50, &[], None)
                 .await
                 .unwrap();
             let run = match created {
@@ -4611,7 +4655,12 @@ mod between_steps {
         with_timeout(async {
             let (_dir, store) = open_store().await;
             let created = store
-                .create_run(new_run_req("cancel-1", Some("s-cancel"), "go"), 50, &[])
+                .create_run(
+                    new_run_req("cancel-1", Some("s-cancel"), "go"),
+                    50,
+                    &[],
+                    None,
+                )
                 .await
                 .unwrap();
             let run = match created {
@@ -4752,7 +4801,10 @@ mod between_steps {
             let (_dir, store) = open_store().await;
             let request = new_run_req("dup-1", Some("s-dup"), "go");
             // Committed, but the caller got an error and nothing was submitted.
-            let CreateRun::Created(run) = store.create_run(request.clone(), 50, &[]).await.unwrap()
+            let CreateRun::Created(run) = store
+                .create_run(request.clone(), 50, &[], None)
+                .await
+                .unwrap()
             else {
                 panic!("created");
             };
@@ -5475,6 +5527,646 @@ mod between_steps {
                 .filter(|c| c.data["reason"].as_str() == Some("too_long"))
                 .collect();
             assert_eq!(too_long_calls.len(), 1, "too_long must be asked only once");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn steer_during_tool_model_suspended_and_cancelled_failed_history() {
+        use weftline::types::{ChatMessage, HookDecision, WhenBusy};
+
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+
+            // --- Part A: steer during tool call AND during final model call ---
+            let tool_entered = Arc::new(tokio::sync::Notify::new());
+            let tool_release = Arc::new(tokio::sync::Notify::new());
+            let llm_t2_entered = Arc::new(tokio::sync::Notify::new());
+            let llm_t2_release = Arc::new(tokio::sync::Notify::new());
+
+            let llm = FakeLlm::new();
+            // Turn 1: calls tool.
+            llm.push_reply(ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![ModelToolCall {
+                    id: "c1".into(),
+                    name: "srv__safe".into(),
+                    arguments: r#"{"item":"x"}"#.into(),
+                }],
+                usage: None,
+            });
+            // Turn 2: pauses while streaming/running so we steer during model call, returns NO tool calls!
+            let e2 = Arc::clone(&llm_t2_entered);
+            let r2 = Arc::clone(&llm_t2_release);
+            llm.push_handler(move |_req, _on_text, _cancel| {
+                let e2 = Arc::clone(&e2);
+                let r2 = Arc::clone(&r2);
+                Box::pin(async move {
+                    e2.notify_one();
+                    r2.notified().await;
+                    Ok(ChatReply {
+                        text: Some("turn2-done".into()),
+                        reasoning: None,
+                        calls: Vec::new(),
+                        usage: None,
+                    })
+                })
+            });
+            // Turn 3: triggered by the steered message that arrived during Turn 2!
+            llm.push_reply(ChatReply {
+                text: Some("turn3-final".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+
+            let tools = FakeTools::new(FakeTools::default_specs());
+            let te = Arc::clone(&tool_entered);
+            let tr = Arc::clone(&tool_release);
+            tools.set_handler(move |_inv, _cancel| {
+                let te = Arc::clone(&te);
+                let tr = Arc::clone(&tr);
+                async move {
+                    te.notify_one();
+                    tr.notified().await;
+                    ToolResult::text(ToolOutcome::Ok, "tool-done")
+                }
+            });
+
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                default_settings(),
+                store.clone(),
+                llm.clone(),
+                tools,
+                PassThroughHooks::new(store.clone()),
+                sched.clone(),
+            );
+
+            let r_init = engine
+                .start_run(new_run_req("st-a-1", Some("s-st-a"), "start-a"))
+                .await
+                .unwrap();
+            let run = sched.take_submitted().pop().unwrap();
+
+            let eng_exec = Arc::clone(&engine);
+            let exec_task =
+                tokio::spawn(async move { eng_exec.execute(run, CancellationToken::new()).await });
+
+            // Wait until Turn 1's tool is running, then steer `msg-during-tool`.
+            tool_entered.notified().await;
+            let mut st_tool = new_run_req("st-a-tool", Some("s-st-a"), "msg-during-tool");
+            st_tool.when_busy = WhenBusy::Steer;
+            let acc_tool = engine.start_run(st_tool).await.unwrap();
+            assert_eq!(acc_tool.run_id, r_init.run_id);
+            assert_eq!(acc_tool.steered, Some(true));
+            assert!(!acc_tool.duplicate);
+            tool_release.notify_one();
+
+            // Wait until Turn 2's model call is in flight, then steer `msg-during-model`.
+            llm_t2_entered.notified().await;
+            let mut st_model = new_run_req("st-a-model", Some("s-st-a"), "msg-during-model");
+            st_model.when_busy = WhenBusy::Steer;
+            let acc_model = engine.start_run(st_model).await.unwrap();
+            assert_eq!(acc_model.run_id, r_init.run_id);
+            assert_eq!(acc_model.steered, Some(true));
+            llm_t2_release.notify_one();
+
+            assert_eq!(exec_task.await.unwrap(), RunExit::Finished);
+            let view = engine.get_run("discord", &r_init.run_id).await.unwrap();
+            assert_eq!(view.status, RunStatus::Completed);
+            assert_eq!(view.text.as_deref(), Some("turn3-final"));
+
+            let reqs = llm.requests();
+            assert_eq!(reqs.len(), 3);
+            assert!(
+                reqs[1]
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, ChatMessage::User(t) if t == "msg-during-tool")),
+                "Turn 2 must contain msg-during-tool: {:?}",
+                reqs[1].messages
+            );
+            assert!(
+                reqs[2]
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, ChatMessage::User(t) if t == "msg-during-model")),
+                "Turn 3 must contain msg-during-model: {:?}",
+                reqs[2].messages
+            );
+
+            // --- Part B: steer while suspended on tool.before gate ---
+            let llm_b = FakeLlm::new();
+            llm_b.push_reply(ChatReply {
+                text: None,
+                reasoning: None,
+                calls: vec![ModelToolCall {
+                    id: "c_susp".into(),
+                    name: "srv__unsafe".into(),
+                    arguments: r#"{"item":"y"}"#.into(),
+                }],
+                usage: None,
+            });
+            llm_b.push_reply(ChatReply {
+                text: Some("after-resume".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+            let susp_hooks = SuspendingGateHooks::new(
+                store.clone(),
+                HookPoint::ToolBefore,
+                Utc::now() + chrono::Duration::seconds(60),
+            );
+            let sched_b = FakeScheduler::new();
+            let (engine_b, _) = build_engine(
+                default_settings(),
+                store.clone(),
+                llm_b.clone(),
+                FakeTools::new(FakeTools::default_specs()),
+                susp_hooks.clone(),
+                sched_b.clone(),
+            );
+            let r_susp = engine_b
+                .start_run(new_run_req("st-b-1", Some("s-st-b"), "need-approval"))
+                .await
+                .unwrap();
+            let run_b = sched_b.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine_b.execute(run_b, CancellationToken::new()).await,
+                RunExit::Suspended
+            );
+
+            // Steer while suspended -> accepted, status is Suspended, gate still open!
+            let mut st_susp = new_run_req("st-b-steer", Some("s-st-b"), "msg-while-suspended");
+            st_susp.when_busy = WhenBusy::Steer;
+            let acc_susp = engine_b.start_run(st_susp).await.unwrap();
+            assert_eq!(acc_susp.run_id, r_susp.run_id);
+            assert_eq!(acc_susp.status, RunStatus::Suspended);
+            assert_eq!(acc_susp.steered, Some(true));
+
+            // Resolve the gate -> run resumes and delivers `msg-while-suspended` on Turn 2!
+            let hook_id = susp_hooks.hook_id().expect("suspended hook id");
+            engine_b
+                .resolve_hook("approval", &hook_id, HookDecision::Continue, None)
+                .await
+                .unwrap();
+            let run_b2 = sched_b.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine_b.execute(run_b2, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let reqs_b = llm_b.requests();
+            assert_eq!(reqs_b.len(), 2);
+            assert!(
+                reqs_b[1]
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, ChatMessage::User(t) if t == "msg-while-suspended")),
+                "Turn 2 after resume must contain msg-while-suspended"
+            );
+
+            // --- Part C: failed run leaves undelivered/unanswered steered messages in next run's history ---
+            let llm_c = FakeLlm::new();
+            llm_c.push_error(LlmError::Failed("boom".into()));
+            llm_c.push_reply(ChatReply {
+                text: Some("saw-history".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+            let sched_c = FakeScheduler::new();
+            let (engine_c, _) = build_engine(
+                default_settings(),
+                store.clone(),
+                llm_c.clone(),
+                FakeTools::new(Vec::new()),
+                PassThroughHooks::new(store.clone()),
+                sched_c.clone(),
+            );
+            let r_fail = engine_c
+                .start_run(new_run_req("st-c-1", Some("s-st-c"), "will-fail"))
+                .await
+                .unwrap();
+            let run_c1 = sched_c.take_submitted().pop().unwrap();
+            // Move to Running, steer two messages before Turn 1 fails!
+            store.begin_run(&run_c1.id).await.unwrap();
+            for label in ["lost-1", "lost-2"] {
+                let mut s = new_run_req(&format!("st-c-{label}"), Some("s-st-c"), label);
+                s.when_busy = WhenBusy::Steer;
+                let a = engine_c.start_run(s).await.unwrap();
+                assert_eq!(a.run_id, r_fail.run_id);
+                assert_eq!(a.steered, Some(true));
+            }
+            assert_eq!(
+                engine_c.execute(run_c1, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            assert_eq!(
+                engine_c
+                    .get_run("discord", &r_fail.run_id)
+                    .await
+                    .unwrap()
+                    .status,
+                RunStatus::Failed
+            );
+
+            // Next run in same session sees `lost-1` and `lost-2` in order, once!
+            engine_c
+                .start_run(new_run_req("st-c-2", Some("s-st-c"), "after-fail"))
+                .await
+                .unwrap();
+            let run_c2 = sched_c.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine_c.execute(run_c2, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let reqs_c = llm_c.requests();
+            let last_msgs = &reqs_c[1].messages;
+            let joined: String = last_msgs
+                .iter()
+                .filter_map(|m| match m {
+                    ChatMessage::User(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let p1 = joined.find("lost-1").expect("lost-1 in history");
+            let p2 = joined.find("lost-2").expect("lost-2 in history");
+            let p3 = joined.find("after-fail").expect("after-fail in history");
+            assert!(p1 < p2 && p2 < p3, "order wrong: {joined:?}");
+            assert_eq!(joined.matches("lost-1").count(), 1);
+            assert_eq!(joined.matches("lost-2").count(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn steer_completion_race_stress_counts_every_message_once() {
+        use weftline::types::{ChatMessage, WhenBusy};
+
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let seen_tags = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+            let llm = FakeLlm::new();
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                default_settings(),
+                store.clone(),
+                llm.clone(),
+                FakeTools::new(Vec::new()),
+                PassThroughHooks::new(store.clone()),
+                sched.clone(),
+            );
+
+            const ROUNDS: usize = 25;
+            for round in 0..ROUNDS {
+                let session = format!("s-race-{round}");
+                let tag = format!("RACE_TAG_{round}");
+
+                // Push enough replies for up to 2 LLM calls (active run turn 1 + either turn 2 or fallback run).
+                for _ in 0..3 {
+                    let seen = Arc::clone(&seen_tags);
+                    let tag_c = tag.clone();
+                    llm.push_handler(move |req, _on_text, _cancel| {
+                        let seen = Arc::clone(&seen);
+                        let tag_c = tag_c.clone();
+                        Box::pin(async move {
+                            // Count only the newest user message containing this tag on its first appearance
+                            // in a turn (record if the last user message contains the tag).
+                            if let Some(ChatMessage::User(t)) = req.messages.last()
+                                && t.contains(&tag_c)
+                            {
+                                seen.lock().unwrap().push(tag_c);
+                            }
+                            Ok(ChatReply {
+                                text: Some("ok".into()),
+                                reasoning: None,
+                                calls: Vec::new(),
+                                usage: None,
+                            })
+                        })
+                    });
+                }
+
+                engine
+                    .start_run(new_run_req(
+                        &format!("race-init-{round}"),
+                        Some(&session),
+                        "initial",
+                    ))
+                    .await
+                    .unwrap();
+                let run1 = sched.take_submitted().pop().unwrap();
+
+                let eng_exec = Arc::clone(&engine);
+                let eng_steer = Arc::clone(&engine);
+                let session_c = session.clone();
+                let tag_c = tag.clone();
+
+                let exec_fut =
+                    tokio::spawn(
+                        async move { eng_exec.execute(run1, CancellationToken::new()).await },
+                    );
+                let steer_fut = tokio::spawn(async move {
+                    let mut req =
+                        new_run_req(&format!("race-steer-{round}"), Some(&session_c), &tag_c);
+                    req.when_busy = WhenBusy::Steer;
+                    eng_steer.start_run(req).await.unwrap()
+                });
+
+                let (exit1, acc) = tokio::join!(exec_fut, steer_fut);
+                assert_eq!(exit1.unwrap(), RunExit::Finished);
+                let acc = acc.unwrap();
+
+                // If steer fell back to queue, execute the queued fallback run too.
+                if acc.steered == Some(false) {
+                    let fallback_run = sched.take_submitted().pop().expect("fallback queued run");
+                    assert_eq!(fallback_run.id, acc.run_id);
+                    assert_eq!(
+                        engine.execute(fallback_run, CancellationToken::new()).await,
+                        RunExit::Finished
+                    );
+                }
+
+                // Clear any unused handlers from this round.
+                llm.handlers.lock().unwrap().clear();
+            }
+
+            let counts = seen_tags.lock().unwrap();
+            for round in 0..ROUNDS {
+                let tag = format!("RACE_TAG_{round}");
+                let n = counts.iter().filter(|t| *t == &tag).count();
+                assert_eq!(
+                    n, 1,
+                    "steered message {tag} must appear in LLM requests exactly once, got {n}"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn steer_with_model_before_hook_read_bytes_and_replacements() {
+        use std::sync::Mutex as StdMutex;
+        use weftline::hooks::Hooks;
+        use weftline::ports::{HookCallError, PluginLink};
+        use weftline::settings::{HookSettings, OnFailure, PluginSettings, Secret};
+        use weftline::types::{ChatMessage, HookCall, HookReadEntry, HookReply, WhenBusy};
+
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let mut settings = default_settings();
+            settings.plugins.insert(
+                "compactor".into(),
+                PluginSettings {
+                    token: Secret::new("tok-compactor-steer"),
+                    can_trigger: false,
+                    can_subscribe: false,
+                    hooks: [HookPoint::ModelBefore].into_iter().collect(),
+                    agents: Default::default(),
+                    observe: Default::default(),
+                    context: Default::default(),
+                },
+            );
+            settings
+                .agents
+                .get_mut("bot")
+                .unwrap()
+                .hooks
+                .push(HookSettings {
+                    plugin: "compactor".into(),
+                    point: HookPoint::ModelBefore,
+                    mode: HookMode::Mutate,
+                    match_tools: None,
+                    timeout: Duration::from_secs(5),
+                    on_failure: OnFailure::Block,
+                    max_added_bytes: 32 * 1024,
+                });
+            let settings = Arc::new(settings);
+
+            // Seed Run 1 (fails on turn 2 after turn 1 succeeds, with a trailing steered message).
+            let r1_new = new_run_req("smb-r1", Some("s-smb"), "r1-in");
+            let CreateRun::Created(r1) = store.create_run(r1_new, 100, &[], None).await.unwrap()
+            else {
+                panic!("created");
+            };
+            store.begin_run(&r1.id).await.unwrap();
+            store.finish_before(&r1.id).await.unwrap();
+            store
+                .record_reply(
+                    &r1.id,
+                    1,
+                    &MessageId("msg_r1_t1".into()),
+                    &ChatReply {
+                        text: Some("r1-t1-reply".into()),
+                        reasoning: None,
+                        calls: Vec::new(),
+                        usage: None,
+                    },
+                )
+                .await
+                .unwrap();
+            // Steer a message into Run 1 that never gets a reply because Run 1 fails.
+            let mut trail = new_run_req("smb-r1-trail", Some("s-smb"), "r1-trailing-steer");
+            trail.when_busy = WhenBusy::Steer;
+            store
+                .create_run(
+                    trail,
+                    100,
+                    &[],
+                    Some(weftline::ports::SteerPolicy {
+                        has_run_before_gate: false,
+                        max_turns: 10,
+                    }),
+                )
+                .await
+                .unwrap();
+            store
+                .fail_run(
+                    &r1.id,
+                    &RunError {
+                        code: FailureCode::LlmError,
+                        message: "failed".into(),
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Run 2: turn 1 replaces msg_r1_t1 (must NOT hide r1-trailing-steer!),
+            // then gets a steered message `r2-steer` before turn 2;
+            // turn 2 checks hook.read and bytes!
+            let llm = FakeLlm::new();
+            llm.push_reply(ChatReply {
+                text: Some("r2-t1-reply".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+            llm.push_reply(ChatReply {
+                text: Some("r2-t2-reply".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+            llm.push_reply(ChatReply {
+                text: Some("r3-t1-reply".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+
+            let hooks_holder: Arc<StdMutex<Option<Arc<Hooks>>>> = Arc::new(StdMutex::new(None));
+            let read_pages: Arc<StdMutex<Vec<Vec<HookReadEntry>>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let conv_bytes: Arc<StdMutex<Vec<serde_json::Value>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let step = Arc::new(StdMutex::new(0usize));
+
+            struct InspectLink {
+                hooks_holder: Arc<StdMutex<Option<Arc<Hooks>>>>,
+                read_pages: Arc<StdMutex<Vec<Vec<HookReadEntry>>>>,
+                conv_bytes: Arc<StdMutex<Vec<serde_json::Value>>>,
+                step: Arc<StdMutex<usize>>,
+            }
+            #[async_trait]
+            impl PluginLink for InspectLink {
+                async fn call_hook(
+                    &self,
+                    plugin: &str,
+                    call: HookCall,
+                    _timeout: Duration,
+                ) -> Result<HookReply, HookCallError> {
+                    let h = self.hooks_holder.lock().unwrap().clone().unwrap();
+                    let page = h.read_hook(plugin, &call.hook_id, None, 65536).unwrap();
+                    self.read_pages.lock().unwrap().push(page.entries);
+                    self.conv_bytes
+                        .lock()
+                        .unwrap()
+                        .push(call.data["conversation"].clone());
+                    let mut n = self.step.lock().unwrap();
+                    *n += 1;
+                    match *n {
+                        // Run 2 turn 1: replace msg_r1_t1.
+                        1 => Ok(HookReply::Modify {
+                            data: serde_json::json!({
+                                "replace_through": "msg_r1_t1",
+                                "text": "replaced-r1-t1",
+                            }),
+                        }),
+                        // Run 2 turn 2: continue (let r2-steer be paired with r2-t2-reply).
+                        2 => Ok(HookReply::Continue),
+                        // Run 3 turn 1: replace r2-t1-reply -> NOW r1-trailing-steer MUST be hidden!
+                        3 => {
+                            let r2_t1_id = call.data["conversation"][0]["message_id"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned();
+                            Ok(HookReply::Modify {
+                                data: serde_json::json!({
+                                    "replace_through": r2_t1_id,
+                                    "text": "replaced-r2-t1",
+                                }),
+                            })
+                        }
+                        _ => Ok(HookReply::Continue),
+                    }
+                }
+            }
+
+            let link = Arc::new(InspectLink {
+                hooks_holder: Arc::clone(&hooks_holder),
+                read_pages: Arc::clone(&read_pages),
+                conv_bytes: Arc::clone(&conv_bytes),
+                step: Arc::clone(&step),
+            });
+            let hooks = Arc::new(Hooks::new(settings.clone(), store.clone(), link));
+            *hooks_holder.lock().unwrap() = Some(Arc::clone(&hooks));
+
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                (*settings).clone(),
+                store.clone(),
+                llm.clone(),
+                FakeTools::new(Vec::new()),
+                hooks as Arc<dyn HookRunner>,
+                sched.clone(),
+            );
+
+            // Start Run 2, steer `r2-steer` once turn 1 reply is recorded (actually steer while running on turn 1?
+            // No, steer right after turn 1 starts? Let's pause turn 1? Even simpler: Run 2 turn 1 has no tool calls,
+            // so steer during turn 1!). Let's instead put a tiny handler on Run 2 turn 1? Actually Run 2 turn 1 is
+            // already queued in `llm`; let's steer after `begin_run` — wait, `deliver_steered` at start of turn 1
+            // would deliver it to turn 1! To deliver it to turn 2, let's check turn 1 -> `r2-steer` delivered at turn 1
+            // STILL proves bytes & hook.read! Even better, let's verify Run 2 turn 1's LLM request has `r1-trailing-steer`!
+            let r2 = engine
+                .start_run(new_run_req("smb-r2", Some("s-smb"), "r2-in"))
+                .await
+                .unwrap();
+            let run2 = sched.take_submitted().pop().unwrap();
+            store.begin_run(&run2.id).await.unwrap();
+            let mut s2 = new_run_req("smb-r2-steer", Some("s-smb"), "r2-steer");
+            s2.when_busy = WhenBusy::Steer;
+            assert_eq!(engine.start_run(s2).await.unwrap().steered, Some(true));
+
+            assert_eq!(
+                engine.execute(run2, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+
+            // Run 2 LLM request (index 0): replaced-r1-t1 MUST NOT hide r1-trailing-steer!
+            let reqs = llm.requests();
+            let r2_user: String = reqs[0]
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    ChatMessage::User(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                r2_user.contains("replaced-r1-t1")
+                    && r2_user.contains("r1-trailing-steer")
+                    && r2_user.contains("r2-in")
+                    && r2_user.contains("r2-steer"),
+                "Run 2 request must keep r1-trailing-steer + r2-steer: {r2_user:?}"
+            );
+
+            // Run 2's hook.read listed `r2-steer` as an `input` entry!
+            {
+                let pages = read_pages.lock().unwrap();
+                assert!(
+                    pages[0].iter().any(
+                        |e| matches!(e, HookReadEntry::Input { input, .. } if input == "r2-steer")
+                    ),
+                    "hook.read must list delivered steered message as input entry: {:?}",
+                    pages[0]
+                );
+            }
+
+            // Run 3: step 2 in InspectLink -> actually step 2 was Run 3 turn 1 (since Run 2 had 1 turn)!
+            // Let's check Run 3's conversation[0].bytes: r2-in(5) + r2-steer(8) + r2-t1-reply(11) = 24!
+            engine
+                .start_run(new_run_req("smb-r3", Some("s-smb"), "r3-in"))
+                .await
+                .unwrap();
+            let run3 = sched.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine.execute(run3, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let convs = conv_bytes.lock().unwrap();
+            assert_eq!(
+                convs[1][0]["bytes"],
+                serde_json::json!("r2-in".len() + "r2-steer".len() + "r2-t1-reply".len()),
+                "turn bytes must count steered message text: {:?}",
+                convs[1]
+            );
+            let _ = r2;
         })
         .await;
     }

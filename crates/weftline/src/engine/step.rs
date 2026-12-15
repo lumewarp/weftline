@@ -91,7 +91,24 @@ pub(crate) fn next_step(state: &RunState, settings: &Settings) -> NextStep {
         }
         Some(last_turn) => {
             if last_turn.calls.is_empty() {
-                return NextStep::CompleteRun;
+                let has_unanswered_steered = state
+                    .steered
+                    .iter()
+                    .any(|m| m.delivered_turn.is_none_or(|turn| turn > last_turn.number));
+                if !has_unanswered_steered {
+                    return NextStep::CompleteRun;
+                }
+                let next_turn = last_turn.number.saturating_add(1);
+                return if next_turn > agent.max_turns {
+                    NextStep::Fail(RunError {
+                        code: FailureCode::MaxTurns,
+                        message: format!("exceeded maximum turns ({})", agent.max_turns),
+                    })
+                } else {
+                    NextStep::CallLlm {
+                        turn_number: next_turn,
+                    }
+                };
             }
 
             let turn_index = state.turns.len() - 1;
@@ -242,6 +259,7 @@ mod tests {
             injections: None,
             before_done: false,
             turns: Vec::new(),
+            steered: Vec::new(),
         }
     }
 

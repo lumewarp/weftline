@@ -121,7 +121,7 @@ The reply has `{ run_id, status, duplicate }`. When `when_busy` is `steer`, it a
 | `input` | Always treated as **untrusted** content. Supports `text` entries; `image` entries (`{ "type": "image", "blob_id": "…" }`) are **Reserved** (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved)). |
 | `context` | Automatically namespaced as `<plugin>.<key>` (e.g. `cli.user_id`). Plugins cannot write to other namespaces. Values must be strings, integers, or booleans (no `null`, floats, or nested objects). |
 | `metadata` | Attached verbatim to durable events for the originating plugin only. Not present on `message.delta` (correlate via `run_id`). Invisible to the model and other plugins. |
-| `when_busy` | `queue` (default): enqueue behind active run. `reject`: return `busy`. `steer`: add the message to the active run, or fall back to `queue`; **Reserved** (see [Steering](#steering-reserved)). |
+| `when_busy` | `queue` (default): enqueue behind active run. `reject`: return `busy`. `steer`: add the message to the active run, or fall back to `queue` (see [Steering](#steering)). |
 
 Validation order is fixed: **schema & permissions → `request_id` → `busy` → queue capacity**. Retrying an already-accepted `request_id` always returns the original run even when the session or queue is busy. Rejected requests do not consume `request_id`. For `when_busy: "steer"`, `request_id` deduplication runs before the steering checks below.
 
@@ -131,7 +131,7 @@ Validation order is fixed: **schema & permissions → `request_id` → `busy` �
 
 > **Shared sessions**: Previous messages remain in session history and can influence later runs. `bind` guarantees parameter authenticity, but does not isolate conversational history. Use distinct sessions whenever users must be isolated from one another.
 
-### Steering (Reserved)
+### Steering
 
 `when_busy: "steer"` adds the input to the session's active run instead of creating a new run. The reply's `steered` field says which happened.
 
@@ -144,13 +144,15 @@ A request is steered only when all of these hold:
 
 If any condition fails, core creates a new run with the behavior of `when_busy: "queue"` and replies with `"steered": false`. If the conditions hold, the message is added unless the run already has 32 pending steered messages; the 33rd returns `overloaded`. `request_id` deduplication happens before these checks: the same `request_id` returns the original run with `"duplicate": true` and the same `steered` value, even after that run has finished.
 
-A steered message waits until all tool calls requested in the current turn finish, then enters the next model request as a user input. If a run is about to complete because its last turn requested no tools, a pending steered message keeps it alive for another turn. A suspended run can be steered, but steering does not resolve or answer its gate. `run.before` mutate hooks are not asked again for a steered message.
+A steered message waits until all tool calls requested in the current turn finish, then enters the next model request as a user input. At the start of that turn, before `model.before` hooks run, one SQLite transaction assigns every pending message that turn's number and emits one `run.steered` event per message in arrival order; a committed delivery is never repeated or renumbered after a crash. Messages that arrive after that transaction wait for the next turn. If a run is about to complete because its last turn requested no tools, a pending steered message keeps it alive for another turn. A suspended run can be steered, but steering does not resolve or answer its gate. `run.before` mutate hooks are not asked again for a steered message.
+
+A delivered message belongs to the turn it was delivered for and sits directly before that turn's reply. A `model.before` replacement hides it only if it hides that reply, and a message whose turn has no reply yet is always sent (like the current input) and listed by `hook.read` as an `input` entry.
 
 Pending steered messages do not count against queue limits. Each run has its own limit of 32 pending messages.
 
-If a run is cancelled or fails, steered messages that were never included in a model request remain in session history after that run's turns.
+If a run is cancelled or fails, steered messages that were never delivered, or were delivered for a turn that never got a reply, remain in session history after that run's turns. A replacement of the last reply of that run does not hide them while that run is the newest one covered by the replacement; they are hidden once a reply of a later run is replaced.
 
-When a steered message first enters a model request, core emits `run.steered` (see [Section 5](#5-subscribe)). `POST /v1/runs` returns `200` when steered, `201` when a new run was created, and `200` for a duplicate. While this feature is reserved, `when_busy: "steer"` returns `invalid`.
+When a steered message is delivered for a turn, core emits `run.steered` (see [Section 5](#5-subscribe)). `POST /v1/runs` returns `200` when steered, `201` when a new run was created, and `200` for a duplicate.
 
 ### Session Isolation
 
@@ -269,7 +271,7 @@ Observed events from other plugins strip `metadata`, `context`, `bind` parameter
 | `message.completed` | Authoritative full message; supersedes deltas with the same `message_id`. After a core restart, core re-queries the LLM with a new `message_id` and prior partial deltas never complete. |
 | `model.completed` | One for each stored model reply, in the same transaction and before `message.completed` |
 | `session.reset` | Session history reset succeeded |
-| `run.steered` (**Reserved**) | A steered message entered a model request for the first time |
+| `run.steered` | A steered message entered a model request for the first time |
 | `tool.started` | Committed to SQLite immediately before calling MCP |
 | `tool.completed` | `outcome` is `ok`, `error`, `blocked`, `cancelled`, or `unknown` |
 
@@ -285,7 +287,7 @@ Every `tool.started` is paired with a `tool.completed` prior to the terminal run
 | `message.*` | `message_id`, `turn`, `text` (`delta` contains incremental text only) |
 | `model.completed` | `message_id`, `turn`, `usage` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`; unknown values are `null`; `null` when the endpoint reported none) |
 | `session.reset` | `{}`; `run_id` is `null`, no `metadata` |
-| `run.steered` (**Reserved**) | `request_id`, `turn` (observers see only `turn`) |
+| `run.steered` | `request_id`, `turn` (observers see only `turn`) |
 | `tool.started` | `call_id`, `turn`, `tool`, `arguments` |
 | `tool.completed` | `call_id`, `turn`, `tool`, `outcome`, `text` (text markers only; no image bytes) |
 
@@ -561,7 +563,7 @@ Runs in different sessions execute concurrently; runs within the same session ex
 
 Suspended runs release execution slots while holding their session lock. Upon resolution, they re-acquire slots ahead of newly queued runs without being subject to `queue.max`.
 
-Pending steered messages (**Reserved**) do not count against queue limits; each run allows at most 32 pending messages.
+Pending steered messages do not count against queue limits; each run allows at most 32 pending messages.
 
 ## 9. Example Configuration
 
@@ -656,6 +658,6 @@ Before accepting new work, core recovers incomplete runs from SQLite: expired ho
 - Real-time audio or video streaming
 - Plugin-replaceable agent loops, LLM providers, or storage engines (extended via Rust traits in core)
 - Multi-replica core sharing a single database
-- Reserved protocol features: `run.steered` events, `when_busy: "steer"`, and user image inputs with `POST /v1/blobs`
+- Reserved protocol features: user image inputs with `POST /v1/blobs`
 - `model.before` gates (`mode: gate`) and spending caps
 - Automatic event retention pruning (all records are retained in v1); uploaded blobs not used by a run are deleted after one hour (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved))

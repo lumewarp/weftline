@@ -35,13 +35,33 @@ pub(crate) fn build_messages(
         if !input_replaced {
             push_user_message(&mut messages, format_input(&past.input));
         }
+        let max_past_turn = past.turns.last().map_or(0, |t| t.number);
         for turn in &past.turns {
             if replacement.is_some_and(|rep| {
                 (past.seq, turn.number) <= (rep.through_run_seq, rep.through_turn_number)
             }) {
                 continue;
             }
+            for msg in past
+                .steered
+                .iter()
+                .filter(|m| m.delivered_turn == Some(turn.number))
+            {
+                push_user_message(&mut messages, format_input(&msg.input));
+            }
             push_turn(&mut messages, turn, false, None, &mut omission_noted);
+        }
+        // Steered messages never delivered or delivered for a turn with no reply
+        // appear after this run's turns, hidden only once a later run's reply is replaced.
+        let trailing_replaced = replacement.is_some_and(|rep| past.seq < rep.through_run_seq);
+        if !trailing_replaced {
+            for msg in past
+                .steered
+                .iter()
+                .filter(|m| m.delivered_turn.is_none_or(|t| t > max_past_turn))
+            {
+                push_user_message(&mut messages, format_input(&msg.input));
+            }
         }
     }
 
@@ -49,11 +69,19 @@ pub(crate) fn build_messages(
         &mut messages,
         format_current_input(&state.run.input, state.injections.as_ref()),
     );
+    let max_current_turn = state.turns.last().map_or(0, |t| t.number);
     for turn in &state.turns {
         if replacement.is_some_and(|rep| {
             (state.run.seq, turn.number) <= (rep.through_run_seq, rep.through_turn_number)
         }) {
             continue;
+        }
+        for msg in state
+            .steered
+            .iter()
+            .filter(|m| m.delivered_turn == Some(turn.number))
+        {
+            push_user_message(&mut messages, format_input(&msg.input));
         }
         push_turn(
             &mut messages,
@@ -62,6 +90,14 @@ pub(crate) fn build_messages(
             Some(run_images),
             &mut omission_noted,
         );
+    }
+    // Delivered steered messages for the turn about to run are always sent.
+    for msg in state
+        .steered
+        .iter()
+        .filter(|m| m.delivered_turn.is_some_and(|t| t > max_current_turn))
+    {
+        push_user_message(&mut messages, format_input(&msg.input));
     }
 
     messages
@@ -309,6 +345,7 @@ mod tests {
             injections,
             before_done: true,
             turns,
+            steered: Vec::new(),
         }
     }
 
@@ -376,6 +413,7 @@ mod tests {
                 calls: Vec::new(),
                 usage: None,
             }],
+            steered: Vec::new(),
         };
         let cur_turn = Turn {
             number: 1,
@@ -433,6 +471,7 @@ mod tests {
                 text: "first".to_owned(),
             }],
             turns: Vec::new(),
+            steered: Vec::new(),
         };
         let past_empty_turn = PastRun {
             id: RunId("run_p2".to_owned()),
@@ -448,6 +487,7 @@ mod tests {
                 calls: Vec::new(),
                 usage: None,
             }],
+            steered: Vec::new(),
         };
         let state = make_state("third", None, Vec::new());
         let msgs = build_messages(

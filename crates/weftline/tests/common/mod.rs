@@ -1018,6 +1018,9 @@ pub fn assert_legal_run_event_order(events: &[DbEvent]) {
                 assert_eq!(state, "suspended", "run.resumed must follow run.suspended");
                 state = "running";
             }
+            "run.steered" => {
+                assert_eq!(state, "running", "run.steered must occur while running");
+            }
             "model.completed" => {
                 assert_eq!(state, "running", "model.completed must occur while running");
             }

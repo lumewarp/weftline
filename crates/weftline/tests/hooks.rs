@@ -213,7 +213,7 @@ async fn create_running_run(store: &SqliteStore, context: Context) -> RunState {
         metadata: None,
         when_busy: WhenBusy::Queue,
     };
-    let CreateRun::Created(run) = store.create_run(new, 200, &[]).await.unwrap() else {
+    let CreateRun::Created(run) = store.create_run(new, 200, &[], None).await.unwrap() else {
         panic!("expected Created");
     };
     store.begin_run(&run.id).await.unwrap();
@@ -1746,8 +1746,21 @@ impl Store for AbortingStore {
         new: NewRun,
         queue_max: usize,
         per_context: &[PerContextLimit],
+        steer: Option<weftline::ports::SteerPolicy>,
     ) -> StoreResult<CreateRun> {
-        let r = self.inner.create_run(new, queue_max, per_context).await;
+        let r = self
+            .inner
+            .create_run(new, queue_max, per_context, steer)
+            .await;
+        self.tick().await;
+        r
+    }
+    async fn deliver_steered(
+        &self,
+        run_id: &RunId,
+        turn: u32,
+    ) -> StoreResult<Vec<weftline::types::SteeredMessage>> {
+        let r = self.inner.deliver_steered(run_id, turn).await;
         self.tick().await;
         r
     }
@@ -2127,7 +2140,7 @@ async fn create_run_in_session(store: &SqliteStore, session: &str, request_id: &
         metadata: None,
         when_busy: WhenBusy::Queue,
     };
-    let CreateRun::Created(run) = store.create_run(new, 200, &[]).await.unwrap() else {
+    let CreateRun::Created(run) = store.create_run(new, 200, &[], None).await.unwrap() else {
         panic!("expected Created");
     };
     store.begin_run(&run.id).await.unwrap();

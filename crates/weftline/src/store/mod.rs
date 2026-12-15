@@ -15,16 +15,17 @@ use tokio::sync::watch;
 
 use crate::fault;
 use crate::ports::{
-    CancelRun, CreateRun, OpenSubscription, ResetSession, ResolveHook, Store, StoreError,
-    StoreResult, SuspendHook,
+    CancelRun, CreateRun, OpenSubscription, ResetSession, ResolveHook, SteerPolicy, Store,
+    StoreError, StoreResult, SuspendHook,
 };
 use crate::settings::{PerContextLimit, Replay};
 use crate::types::{
     CallId, ChatReply, Context, Cursor, Event, EventBatch, EventFilter, EventType, HookDecision,
-    HookId, HookRecord, HookSlot, HookState, Injections, InputPart, JsonObject, MessageId, NewRun,
-    PastRun, QualifiedTool, Run, RunError, RunId, RunImages, RunState, RunStatus, RunView,
-    SessionKey, SessionReplacement, SubscribeFrom, Timestamp, ToolCall, ToolCallStatus, ToolImage,
-    ToolResult, Turn, Usage, WhenBusy,
+    HookId, HookRecord, HookSlot, HookState, Injections, InputPart, JsonObject,
+    MAX_PENDING_STEERED, MessageId, NewRun, PastRun, QualifiedTool, Run, RunError, RunId,
+    RunImages, RunState, RunStatus, RunView, SessionKey, SessionReplacement, SteeredMessage,
+    SubscribeFrom, Timestamp, ToolCall, ToolCallStatus, ToolImage, ToolResult, Turn, Usage,
+    WhenBusy,
 };
 
 use codec::{
@@ -335,6 +336,43 @@ async fn load_turns_for_run(conn: &mut SqliteConnection, run_id: &str) -> StoreR
     Ok(turns)
 }
 
+async fn load_steered_for_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> StoreResult<Vec<SteeredMessage>> {
+    let rows = sqlx::query(
+        "SELECT id, request_id, input_json, delivered_turn \
+         FROM steered_messages \
+         WHERE run_id = ?1 \
+         ORDER BY id ASC",
+    )
+    .bind(run_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db_err)?;
+
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id: i64 = row.try_get("id").map_err(db_err)?;
+        let request_id: String = row.try_get("request_id").map_err(db_err)?;
+        let input_json: String = row.try_get("input_json").map_err(db_err)?;
+        let delivered_i64: Option<i64> = row.try_get("delivered_turn").map_err(db_err)?;
+        let delivered_turn = delivered_i64
+            .map(|n| {
+                u32::try_from(n).map_err(|_| corrupt_err(format!("invalid delivered_turn: {n}")))
+            })
+            .transpose()?;
+        let input: Vec<InputPart> = from_json(&input_json)?;
+        messages.push(SteeredMessage {
+            id,
+            request_id,
+            input,
+            delivered_turn,
+        });
+    }
+    Ok(messages)
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn create_run(
@@ -342,11 +380,12 @@ impl Store for SqliteStore {
         new: NewRun,
         queue_max: usize,
         per_context: &[PerContextLimit],
+        steer: Option<SteerPolicy>,
     ) -> StoreResult<CreateRun> {
         let mut tx = self.begin_write().await?;
 
-        // 1. Check request_id (idempotency).
-        let existing = sqlx::query(
+        // 1. Check request_id (idempotency across runs and steered messages).
+        let existing_run = sqlx::query(
             "SELECT id, fingerprint, status FROM runs WHERE plugin = ?1 AND request_id = ?2",
         )
         .bind(&new.plugin)
@@ -355,7 +394,7 @@ impl Store for SqliteStore {
         .await
         .map_err(db_err)?;
 
-        if let Some(row) = existing {
+        if let Some(row) = existing_run {
             let stored_fp: String = row.try_get("fingerprint").map_err(db_err)?;
             if stored_fp == new.fingerprint {
                 let id: String = row.try_get("id").map_err(db_err)?;
@@ -364,9 +403,120 @@ impl Store for SqliteStore {
                 return Ok(CreateRun::Duplicate {
                     run_id: RunId(id),
                     status,
+                    steered: (new.when_busy == WhenBusy::Steer).then_some(false),
                 });
             }
             return Ok(CreateRun::Conflict);
+        }
+
+        let existing_steered = sqlx::query(
+            "SELECT sm.run_id, sm.fingerprint, r.status \
+             FROM steered_messages sm \
+             JOIN runs r ON r.id = sm.run_id \
+             WHERE sm.plugin = ?1 AND sm.request_id = ?2",
+        )
+        .bind(&new.plugin)
+        .bind(&new.request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        if let Some(row) = existing_steered {
+            let stored_fp: String = row.try_get("fingerprint").map_err(db_err)?;
+            if stored_fp == new.fingerprint {
+                let run_id: String = row.try_get("run_id").map_err(db_err)?;
+                let status_str: String = row.try_get("status").map_err(db_err)?;
+                let status = parse_run_status(&status_str)?;
+                return Ok(CreateRun::Duplicate {
+                    run_id: RunId(run_id),
+                    status,
+                    steered: Some(true),
+                });
+            }
+            return Ok(CreateRun::Conflict);
+        }
+
+        // 1b. Try steering into an active run when `when_busy: "steer"`.
+        if new.when_busy == WhenBusy::Steer
+            && let (Some(session_name), Some(policy)) = (new.session.as_deref(), steer)
+            && !policy.has_run_before_gate
+        {
+            let active = sqlx::query(
+                "SELECT id, agent, status, context_json \
+                 FROM runs \
+                 WHERE plugin = ?1 AND session_name = ?2 \
+                   AND status IN ('running', 'suspended', 'resuming', 'cancelling') \
+                 ORDER BY seq DESC \
+                 LIMIT 1",
+            )
+            .bind(&new.plugin)
+            .bind(session_name)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+            if let Some(row) = active {
+                let active_id = RunId(row.try_get::<String, _>("id").map_err(db_err)?);
+                let active_agent: String = row.try_get("agent").map_err(db_err)?;
+                let active_status =
+                    parse_run_status(&row.try_get::<String, _>("status").map_err(db_err)?)?;
+                let active_context_json: String = row.try_get("context_json").map_err(db_err)?;
+                let active_context: Context = from_json(&active_context_json)?;
+
+                let status_ok = matches!(
+                    active_status,
+                    RunStatus::Running | RunStatus::Suspended | RunStatus::Resuming
+                );
+                if status_ok && active_agent == new.agent && active_context == new.context {
+                    let stored_turns: i64 =
+                        sqlx::query_scalar("SELECT COUNT(*) FROM turns WHERE run_id = ?1")
+                            .bind(active_id.as_str())
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(db_err)?;
+                    let stored_turns_u64 = u64::try_from(stored_turns).unwrap_or(u64::MAX);
+                    if stored_turns_u64.saturating_add(2) <= u64::from(policy.max_turns) {
+                        let pending_count: i64 = sqlx::query_scalar(
+                            "SELECT COUNT(*) FROM steered_messages \
+                             WHERE run_id = ?1 AND delivered_turn IS NULL",
+                        )
+                        .bind(active_id.as_str())
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                        if usize::try_from(pending_count).unwrap_or(usize::MAX)
+                            >= MAX_PENDING_STEERED
+                        {
+                            return Ok(CreateRun::Overloaded);
+                        }
+
+                        let input_json = to_json(&new.input)?;
+                        let metadata_json = new.metadata.as_ref().map(to_json).transpose()?;
+                        sqlx::query(
+                            "INSERT INTO steered_messages \
+                             (run_id, plugin, request_id, fingerprint, input_json, metadata_json, delivered_turn) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                        )
+                        .bind(active_id.as_str())
+                        .bind(&new.plugin)
+                        .bind(&new.request_id)
+                        .bind(&new.fingerprint)
+                        .bind(input_json)
+                        .bind(metadata_json)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+
+                        fault::point("steer_run.before_commit");
+                        tx.commit().await.map_err(db_err)?;
+                        fault::point("steer_run.after_commit");
+                        return Ok(CreateRun::Steered {
+                            run_id: active_id,
+                            status: active_status,
+                        });
+                    }
+                }
+            }
         }
 
         // Resolve session name (generated names must not collide with plugin-chosen ones).
@@ -512,6 +662,87 @@ impl Store for SqliteStore {
             context: new.context,
             status: RunStatus::Queued,
         }))
+    }
+
+    async fn deliver_steered(&self, run_id: &RunId, turn: u32) -> StoreResult<Vec<SteeredMessage>> {
+        let mut tx = self.begin_write().await?;
+
+        let row = sqlx::query("SELECT status, agent, plugin, session_name FROM runs WHERE id = ?1")
+            .bind(run_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+
+        let Some(row) = row else {
+            return Err(StoreError::NotFound);
+        };
+        let status = parse_run_status(&row.try_get::<String, _>("status").map_err(db_err)?)?;
+        if status != RunStatus::Running {
+            return Err(StoreError::StaleState(run_id.clone()));
+        }
+
+        let pending_rows = sqlx::query(
+            "SELECT id, request_id, input_json \
+             FROM steered_messages \
+             WHERE run_id = ?1 AND delivered_turn IS NULL \
+             ORDER BY id ASC",
+        )
+        .bind(run_id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        if pending_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let agent: String = row.try_get("agent").map_err(db_err)?;
+        let plugin: String = row.try_get("plugin").map_err(db_err)?;
+        let session_name: String = row.try_get("session_name").map_err(db_err)?;
+
+        let mut delivered = Vec::with_capacity(pending_rows.len());
+        let mut last_cursor = 0i64;
+
+        for prow in pending_rows {
+            let id: i64 = prow.try_get("id").map_err(db_err)?;
+            let request_id: String = prow.try_get("request_id").map_err(db_err)?;
+            let input_json: String = prow.try_get("input_json").map_err(db_err)?;
+            let input: Vec<InputPart> = from_json(&input_json)?;
+
+            sqlx::query("UPDATE steered_messages SET delivered_turn = ?1 WHERE id = ?2")
+                .bind(i64::from(turn))
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+
+            last_cursor = append_event(
+                &mut tx,
+                EventType::RunSteered,
+                &agent,
+                &plugin,
+                &session_name,
+                Some(run_id),
+                &json!({
+                    "request_id": request_id,
+                    "turn": turn,
+                }),
+            )
+            .await?;
+
+            delivered.push(SteeredMessage {
+                id,
+                request_id,
+                input,
+                delivered_turn: Some(turn),
+            });
+        }
+
+        fault::point("deliver_steered.before_commit");
+        tx.commit().await.map_err(db_err)?;
+        fault::point("deliver_steered.after_commit");
+        self.publish_cursor(last_cursor);
+        Ok(delivered)
     }
 
     async fn request_cancel(&self, plugin: &str, run_id: &RunId) -> StoreResult<CancelRun> {
@@ -790,12 +1021,14 @@ impl Store for SqliteStore {
         let injections: Option<Injections> =
             injections_json.as_deref().map(from_json).transpose()?;
         let turns = load_turns_for_run(&mut tx, run_id.as_str()).await?;
+        let steered = load_steered_for_run(&mut tx, run_id.as_str()).await?;
 
         Ok(RunState {
             run,
             injections,
             before_done: before_done_int != 0,
             turns,
+            steered,
         })
     }
 
@@ -843,11 +1076,13 @@ impl Store for SqliteStore {
             let input_json: String = row.try_get("input_json").map_err(db_err)?;
             let input: Vec<InputPart> = from_json(&input_json)?;
             let turns = load_turns_for_run(&mut tx, &id).await?;
+            let steered = load_steered_for_run(&mut tx, &id).await?;
             past_runs.push(PastRun {
                 id: RunId(id),
                 seq,
                 input,
                 turns,
+                steered,
             });
         }
 
@@ -1371,6 +1606,21 @@ impl Store for SqliteStore {
         .await
         .map_err(db_err)?;
         if has_unfinished.is_some() {
+            return Err(StoreError::StaleState(run_id.clone()));
+        }
+
+        let has_pending_steered: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM steered_messages \
+             WHERE run_id = ?1 \
+               AND (delivered_turn IS NULL \
+                    OR delivered_turn > COALESCE((SELECT MAX(turn_number) FROM turns WHERE run_id = ?1), 0)) \
+             LIMIT 1",
+        )
+        .bind(run_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if has_pending_steered.is_some() {
             return Err(StoreError::StaleState(run_id.clone()));
         }
 
@@ -2234,7 +2484,20 @@ impl Store for SqliteStore {
             let kind = parse_event_type(&kind_str)?;
             let mut data: Value = from_json(&data_json)?;
             let metadata = if origin_plugin == plugin {
-                metadata_json.as_deref().map(from_json).transpose()?
+                if kind == EventType::RunSteered {
+                    let steer_meta: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT metadata_json FROM steered_messages \
+                         WHERE plugin = ?1 AND request_id = ?2",
+                    )
+                    .bind(&origin_plugin)
+                    .bind(data["request_id"].as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+                    steer_meta.flatten().as_deref().map(from_json).transpose()?
+                } else {
+                    metadata_json.as_deref().map(from_json).transpose()?
+                }
             } else {
                 if kind == EventType::ToolStarted {
                     // Others see what the model asked for, not what a hook added.
@@ -2245,6 +2508,8 @@ impl Store for SqliteStore {
                             .await
                             .map_err(db_err)?;
                     data["arguments"] = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                } else if kind == EventType::RunSteered {
+                    data = json!({ "turn": data["turn"] });
                 }
                 None
             };

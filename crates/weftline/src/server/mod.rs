@@ -207,7 +207,7 @@ async fn post_runs(State(state): State<AppState>, request: Request) -> Response 
 
     match state.api.start_run(new_run).await {
         Ok(accepted) => {
-            let status = if accepted.duplicate {
+            let status = if accepted.duplicate || accepted.steered == Some(true) {
                 StatusCode::OK
             } else {
                 StatusCode::CREATED

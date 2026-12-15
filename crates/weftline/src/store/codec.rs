@@ -113,6 +113,7 @@ pub(crate) fn parse_event_type(text: &str) -> StoreResult<EventType> {
         "run.completed" => Ok(EventType::RunCompleted),
         "run.failed" => Ok(EventType::RunFailed),
         "run.cancelled" => Ok(EventType::RunCancelled),
+        "run.steered" => Ok(EventType::RunSteered),
         "message.completed" => Ok(EventType::MessageCompleted),
         "model.completed" => Ok(EventType::ModelCompleted),
         "session.reset" => Ok(EventType::SessionReset),

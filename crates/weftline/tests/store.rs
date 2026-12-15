@@ -43,7 +43,11 @@ fn new_run(plugin: &str, agent: &str, session: Option<&str>, request_id: &str) -
 }
 
 async fn create_ok(store: &SqliteStore, req: NewRun) -> Run {
-    match store.create_run(req, 200, &[]).await.expect("create_run") {
+    match store
+        .create_run(req, 200, &[], None)
+        .await
+        .expect("create_run")
+    {
         CreateRun::Created(run) => run,
         other => panic!("expected Created, got {other:?}"),
     }
@@ -60,7 +64,7 @@ async fn create_run_idempotency_conflict_busy_and_queue_limits() {
     // 1. Create a queued run with queue_max = 1.
     let mut r1 = new_run("discord", "bot", Some("s1"), "req-1");
     r1.fingerprint = "fp-A".into();
-    let created = match store.create_run(r1.clone(), 1, &[]).await.unwrap() {
+    let created = match store.create_run(r1.clone(), 1, &[], None).await.unwrap() {
         CreateRun::Created(run) => run,
         other => panic!("expected Created, got {other:?}"),
     };
@@ -68,12 +72,13 @@ async fn create_run_idempotency_conflict_busy_and_queue_limits() {
     assert_eq!(created.session.to_string(), "discord/s1");
 
     // 2. Same request_id + equal fingerprint returns Duplicate EVEN WHEN queue is full!
-    let dup = store.create_run(r1.clone(), 1, &[]).await.unwrap();
+    let dup = store.create_run(r1.clone(), 1, &[], None).await.unwrap();
     assert_eq!(
         dup,
         CreateRun::Duplicate {
             run_id: created.id.clone(),
             status: RunStatus::Queued,
+            steered: None,
         }
     );
 
@@ -81,7 +86,7 @@ async fn create_run_idempotency_conflict_busy_and_queue_limits() {
     let mut conflict_req = r1.clone();
     conflict_req.fingerprint = "fp-B".into();
     assert_eq!(
-        store.create_run(conflict_req, 1, &[]).await.unwrap(),
+        store.create_run(conflict_req, 1, &[], None).await.unwrap(),
         CreateRun::Conflict
     );
 
@@ -89,7 +94,10 @@ async fn create_run_idempotency_conflict_busy_and_queue_limits() {
     let mut busy_req = new_run("discord", "bot", Some("s1"), "req-busy");
     busy_req.when_busy = WhenBusy::Reject;
     assert_eq!(
-        store.create_run(busy_req.clone(), 10, &[]).await.unwrap(),
+        store
+            .create_run(busy_req.clone(), 10, &[], None)
+            .await
+            .unwrap(),
         CreateRun::Busy
     );
 
@@ -97,7 +105,7 @@ async fn create_run_idempotency_conflict_busy_and_queue_limits() {
     let overloaded_req = new_run("discord", "bot", Some("s2"), "req-overloaded");
     assert_eq!(
         store
-            .create_run(overloaded_req.clone(), 1, &[])
+            .create_run(overloaded_req.clone(), 1, &[], None)
             .await
             .unwrap(),
         CreateRun::Overloaded
@@ -109,18 +117,21 @@ async fn create_run_idempotency_conflict_busy_and_queue_limits() {
 
     // Now s1 is idle and queue is empty: both previously rejected request_ids succeed.
     assert!(matches!(
-        store.create_run(busy_req, 10, &[]).await.unwrap(),
+        store.create_run(busy_req, 10, &[], None).await.unwrap(),
         CreateRun::Created(_)
     ));
     assert!(matches!(
-        store.create_run(overloaded_req, 10, &[]).await.unwrap(),
+        store
+            .create_run(overloaded_req, 10, &[], None)
+            .await
+            .unwrap(),
         CreateRun::Created(_)
     ));
 
     // 7. Same request_id across different plugins is independent.
     let other_plugin = new_run("slack", "bot", Some("s1"), "req-1");
     assert!(matches!(
-        store.create_run(other_plugin, 10, &[]).await.unwrap(),
+        store.create_run(other_plugin, 10, &[], None).await.unwrap(),
         CreateRun::Created(_)
     ));
 }
@@ -160,7 +171,7 @@ async fn per_context_queued_limit_counts_only_matching_value() {
 
     // Two queued runs for user "7" succeed.
     let u7_a = match store
-        .create_run(make_user_run("u7-1", Some("7")), 100, &limits)
+        .create_run(make_user_run("u7-1", Some("7")), 100, &limits, None)
         .await
         .unwrap()
     {
@@ -169,7 +180,7 @@ async fn per_context_queued_limit_counts_only_matching_value() {
     };
     assert!(matches!(
         store
-            .create_run(make_user_run("u7-2", Some("7")), 100, &limits)
+            .create_run(make_user_run("u7-2", Some("7")), 100, &limits, None)
             .await
             .unwrap(),
         CreateRun::Created(_)
@@ -178,7 +189,7 @@ async fn per_context_queued_limit_counts_only_matching_value() {
     // Third queued run for user "7" is Overloaded.
     assert_eq!(
         store
-            .create_run(make_user_run("u7-3", Some("7")), 100, &limits)
+            .create_run(make_user_run("u7-3", Some("7")), 100, &limits, None)
             .await
             .unwrap(),
         CreateRun::Overloaded
@@ -187,7 +198,7 @@ async fn per_context_queued_limit_counts_only_matching_value() {
     // Different user "8" is NOT blocked.
     assert!(matches!(
         store
-            .create_run(make_user_run("u8-1", Some("8")), 100, &limits)
+            .create_run(make_user_run("u8-1", Some("8")), 100, &limits, None)
             .await
             .unwrap(),
         CreateRun::Created(_)
@@ -196,7 +207,7 @@ async fn per_context_queued_limit_counts_only_matching_value() {
     // Run without the context key is NOT blocked.
     assert!(matches!(
         store
-            .create_run(make_user_run("no-user", None), 100, &limits)
+            .create_run(make_user_run("no-user", None), 100, &limits, None)
             .await
             .unwrap(),
         CreateRun::Created(_)
@@ -206,7 +217,7 @@ async fn per_context_queued_limit_counts_only_matching_value() {
     store.begin_run(&u7_a.id).await.unwrap();
     assert!(matches!(
         store
-            .create_run(make_user_run("u7-3", Some("7")), 100, &limits)
+            .create_run(make_user_run("u7-3", Some("7")), 100, &limits, None)
             .await
             .unwrap(),
         CreateRun::Created(_)
@@ -689,7 +700,7 @@ async fn concurrent_create_run_watch_cursor_in_order() {
         writers.push(tokio::spawn(async move {
             b.wait().await;
             let req = new_run("bench", "bot", None, &format!("c-{i}"));
-            match s.create_run(req, 100, &[]).await.unwrap() {
+            match s.create_run(req, 100, &[], None).await.unwrap() {
                 CreateRun::Created(_) => {}
                 other => panic!("expected Created, got {other:?}"),
             }
@@ -1366,7 +1377,7 @@ async fn reopen_after_drop_without_closing_preserves_everything() {
 
     // Ensure duplicate request_id still recognized after reopen.
     let dup = reopened
-        .create_run(new_run("discord", "bot", Some("s1"), "p-1"), 100, &[])
+        .create_run(new_run("discord", "bot", Some("s1"), "p-1"), 100, &[], None)
         .await
         .unwrap();
     assert_eq!(
@@ -1374,6 +1385,7 @@ async fn reopen_after_drop_without_closing_preserves_everything() {
         CreateRun::Duplicate {
             run_id: run1_id,
             status: RunStatus::Resuming,
+            steered: None,
         }
     );
 }
@@ -2574,4 +2586,367 @@ async fn old_database_with_0001_to_0004_upgrades_to_0005_with_existing_hooks() {
         ResetSession::Done
     );
     assert_eq!(store.session_replacement(&session).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn old_database_with_0001_to_0005_upgrades_to_0006() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use weftline::ports::SteerPolicy;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_0005.sqlite");
+    let old_migrations_dir = dir.path().join("old_migrations");
+    std::fs::create_dir_all(&old_migrations_dir).unwrap();
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in [
+        "0001_init.sql",
+        "0002_frozen_call_settings.sql",
+        "0003_tool_result_images.sql",
+        "0004_model_completed_and_session_reset.sql",
+        "0005_model_before.sql",
+    ] {
+        std::fs::copy(
+            manifest_dir.join("migrations").join(file),
+            old_migrations_dir.join(file),
+        )
+        .unwrap();
+    }
+
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    let migrator = sqlx::migrate::Migrator::new(old_migrations_dir)
+        .await
+        .unwrap();
+    migrator.run(&pool).await.unwrap();
+
+    sqlx::query("INSERT INTO sessions (plugin, name, reset_after_seq) VALUES ('discord', 's5', 0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id, plugin, agent, session_name, request_id, fingerprint, \
+                           input_json, context_json, status, before_done) \
+         VALUES ('run_s5', 'discord', 'bot', 's5', 'req_s5', 'fp_s5', \
+                 '[{\"type\":\"text\",\"text\":\"hi\"}]', '{}', 'running', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Open with new code -> applies 0006 cleanly and steering works on the upgraded DB.
+    let store = SqliteStore::open(&db_path).await.unwrap();
+    let mut steer_req = new_run("discord", "bot", Some("s5"), "steer_s5");
+    steer_req.when_busy = WhenBusy::Steer;
+    let res = store
+        .create_run(
+            steer_req,
+            100,
+            &[],
+            Some(SteerPolicy {
+                has_run_before_gate: false,
+                max_turns: 10,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res,
+        CreateRun::Steered {
+            run_id: RunId("run_s5".into()),
+            status: RunStatus::Running,
+        }
+    );
+    let delivered = store
+        .deliver_steered(&RunId("run_s5".into()), 1)
+        .await
+        .unwrap();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].delivered_turn, Some(1));
+}
+
+#[tokio::test]
+async fn steer_fallbacks_limits_dedup_complete_race_and_event_visibility() {
+    use weftline::ports::SteerPolicy;
+    use weftline::types::MAX_PENDING_STEERED;
+
+    let (_dir, store) = open_temp_store().await;
+    let allow_steer = Some(SteerPolicy {
+        has_run_before_gate: false,
+        max_turns: 4,
+    });
+
+    // 1. Idle session: steer falls back to queue (Created).
+    let mut r_idle = new_run("discord", "bot", Some("s-st"), "st-idle");
+    r_idle.when_busy = WhenBusy::Steer;
+    r_idle.context.insert(
+        ContextKey::new("discord", "user"),
+        ContextValue::Text("alice".into()),
+    );
+    r_idle.metadata = Some(json!({ "run_meta": true }));
+    let CreateRun::Created(run1) = store
+        .create_run(r_idle.clone(), 100, &[], allow_steer)
+        .await
+        .unwrap()
+    else {
+        panic!("idle session must create new run");
+    };
+    // Duplicate of a steer request that fell back to queue returns Duplicate { steered: Some(false) }.
+    assert_eq!(
+        store
+            .create_run(r_idle.clone(), 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Duplicate {
+            run_id: run1.id.clone(),
+            status: RunStatus::Queued,
+            steered: Some(false),
+        }
+    );
+    // Conflict when same request_id is reused with different fingerprint (e.g. queue vs steer).
+    let mut conflict_q = r_idle.clone();
+    conflict_q.when_busy = WhenBusy::Queue;
+    conflict_q.fingerprint = "different-fp".into();
+    assert_eq!(
+        store
+            .create_run(conflict_q, 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Conflict
+    );
+
+    // Move run1 to Running.
+    store.begin_run(&run1.id).await.unwrap();
+    store.finish_before(&run1.id).await.unwrap();
+
+    // 2. Fallback checks while run1 is Running:
+    // (a) other agent -> Created (queued)
+    let mut other_agent = new_run("discord", "other-bot", Some("s-st"), "fb-agent");
+    other_agent.when_busy = WhenBusy::Steer;
+    other_agent.context = r_idle.context.clone();
+    assert!(matches!(
+        store
+            .create_run(other_agent, 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // (b) other context -> Created (queued)
+    let mut other_ctx = new_run("discord", "bot", Some("s-st"), "fb-ctx");
+    other_ctx.when_busy = WhenBusy::Steer;
+    other_ctx.context.insert(
+        ContextKey::new("discord", "user"),
+        ContextValue::Text("bob".into()),
+    );
+    assert!(matches!(
+        store
+            .create_run(other_ctx, 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // (c) run.before gate configured -> Created (queued)
+    let mut gate_req = new_run("discord", "bot", Some("s-st"), "fb-gate");
+    gate_req.when_busy = WhenBusy::Steer;
+    gate_req.context = r_idle.context.clone();
+    assert!(matches!(
+        store
+            .create_run(
+                gate_req,
+                100,
+                &[],
+                Some(SteerPolicy {
+                    has_run_before_gate: true,
+                    max_turns: 4,
+                }),
+            )
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
+
+    // (d) turn limit: with 3 stored turns and max_turns = 4, 3 + 2 > 4 -> falls back to queue.
+    // First test steering succeeds when stored_turns = 0 (0 + 2 <= 4), up to 32 pending!
+    let mut first_steer_req = None;
+    for i in 0..MAX_PENDING_STEERED {
+        let mut sreq = new_run("discord", "bot", Some("s-st"), &format!("st-{i}"));
+        sreq.when_busy = WhenBusy::Steer;
+        sreq.context = r_idle.context.clone();
+        sreq.input = vec![InputPart::Text {
+            text: format!("steer-msg-{i}"),
+        }];
+        sreq.metadata = Some(json!({ "steer_idx": i }));
+        if i == 0 {
+            first_steer_req = Some(sreq.clone());
+        }
+        assert_eq!(
+            store.create_run(sreq, 100, &[], allow_steer).await.unwrap(),
+            CreateRun::Steered {
+                run_id: run1.id.clone(),
+                status: RunStatus::Running,
+            }
+        );
+    }
+    // 33rd pending returns Overloaded and does NOT consume request_id!
+    let mut over_req = new_run("discord", "bot", Some("s-st"), "st-33");
+    over_req.when_busy = WhenBusy::Steer;
+    over_req.context = r_idle.context.clone();
+    assert_eq!(
+        store
+            .create_run(over_req.clone(), 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Overloaded
+    );
+
+    // Duplicate of an already-accepted steered request works EVEN when 32 are pending!
+    let s0 = first_steer_req.unwrap();
+    assert_eq!(
+        store
+            .create_run(s0.clone(), 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Duplicate {
+            run_id: run1.id.clone(),
+            status: RunStatus::Running,
+            steered: Some(true),
+        }
+    );
+    // Conflict when same steered request_id has different payload (steer vs queue).
+    let mut s0_conflict = s0.clone();
+    s0_conflict.fingerprint = "changed".into();
+    assert_eq!(
+        store
+            .create_run(s0_conflict, 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Conflict
+    );
+
+    // complete_run MUST reject with StaleState while steered messages are pending!
+    assert!(matches!(
+        store.complete_run(&run1.id).await,
+        Err(StoreError::StaleState(_))
+    ));
+
+    // Deliver all 32 steered messages for turn 1 -> emits 32 run.steered events in order.
+    let delivered = store.deliver_steered(&run1.id, 1).await.unwrap();
+    assert_eq!(delivered.len(), MAX_PENDING_STEERED);
+    // Calling deliver_steered again is a no-op (never repeated or renumbered).
+    assert!(store.deliver_steered(&run1.id, 2).await.unwrap().is_empty());
+
+    // Now st-33 can be accepted (since it was never consumed when Overloaded!).
+    assert_eq!(
+        store
+            .create_run(over_req, 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Steered {
+            run_id: run1.id.clone(),
+            status: RunStatus::Running,
+        }
+    );
+    store.deliver_steered(&run1.id, 2).await.unwrap();
+
+    // Verify own vs observer view of run.steered events!
+    let own = store
+        .read_events(
+            "discord",
+            &EventFilter {
+                own: true,
+                observe: Vec::new(),
+                agents: None,
+                types: Some(vec![EventType::RunSteered]),
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(own.events.len(), 33);
+    assert_eq!(
+        own.events[0].data,
+        json!({ "request_id": "st-0", "turn": 1 })
+    );
+    assert_eq!(own.events[0].metadata, Some(json!({ "steer_idx": 0 })));
+    assert_eq!(
+        own.events[32].data,
+        json!({ "request_id": "st-33", "turn": 2 })
+    );
+    assert_eq!(own.events[32].metadata, None);
+
+    let obs = store
+        .read_events(
+            "auditor",
+            &EventFilter {
+                own: false,
+                observe: vec!["bot".into()],
+                agents: None,
+                types: Some(vec![EventType::RunSteered]),
+            },
+            0,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs.events.len(), 33);
+    assert_eq!(obs.events[0].data, json!({ "turn": 1 }));
+    assert_eq!(obs.events[0].metadata, None);
+
+    // Record turns 1 and 2, complete run1, then verify duplicate of s0 STILL returns
+    // Duplicate { status: Completed, steered: Some(true) } after the run finished!
+    for t in [1u32, 2u32] {
+        store
+            .record_reply(
+                &run1.id,
+                t,
+                &MessageId::generate(),
+                &ChatReply {
+                    text: Some(format!("reply-{t}")),
+                    reasoning: None,
+                    calls: Vec::new(),
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    store.complete_run(&run1.id).await.unwrap();
+
+    assert_eq!(
+        store.create_run(s0, 100, &[], allow_steer).await.unwrap(),
+        CreateRun::Duplicate {
+            run_id: run1.id.clone(),
+            status: RunStatus::Completed,
+            steered: Some(true),
+        }
+    );
+
+    // (e) cancelling run is never steered (falls back to queue).
+    let r_canc = create_ok(&store, new_run("discord", "bot", Some("s-canc"), "c-1")).await;
+    store.begin_run(&r_canc.id).await.unwrap();
+    assert_eq!(
+        store.request_cancel("discord", &r_canc.id).await.unwrap(),
+        CancelRun::Cancelling
+    );
+    let mut steer_canc = new_run("discord", "bot", Some("s-canc"), "c-steer");
+    steer_canc.when_busy = WhenBusy::Steer;
+    assert!(matches!(
+        store
+            .create_run(steer_canc, 100, &[], allow_steer)
+            .await
+            .unwrap(),
+        CreateRun::Created(_)
+    ));
 }

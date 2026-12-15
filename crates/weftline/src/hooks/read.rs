@@ -45,12 +45,13 @@ fn resolve_tool_name(agent: &AgentSettings, wire_name: &str) -> String {
         .map_or_else(|| wire_name.to_owned(), ToString::to_string)
 }
 
-fn turn_text_bytes(input_len_for_turn_1: usize, turn: &Turn) -> usize {
+fn turn_text_bytes(input_len_for_turn_1: usize, steered_bytes: usize, turn: &Turn) -> usize {
     let mut bytes = if turn.number == 1 {
         input_len_for_turn_1
     } else {
         0
     };
+    bytes = bytes.saturating_add(steered_bytes);
     if let Some(text) = &turn.text {
         bytes = bytes.saturating_add(text.len());
     }
@@ -135,17 +136,46 @@ pub(crate) fn build_conversation_snapshot(
                 truncated: None,
             });
         }
+        let max_past_turn = past.turns.last().map_or(0, |t| t.number);
         for turn in &past.turns {
             if is_turn_replaced(past.seq, turn.number, replacement) {
                 continue;
             }
+            let mut steered_bytes = 0usize;
+            for msg in past
+                .steered
+                .iter()
+                .filter(|m| m.delivered_turn == Some(turn.number))
+            {
+                let text = format_input_parts(&msg.input);
+                steered_bytes = steered_bytes.saturating_add(text.len());
+                entries.push(HookReadEntry::Input {
+                    run_id: past.id.clone(),
+                    input: text,
+                    truncated: None,
+                });
+            }
             conversation.push(ConversationReplySummary {
                 message_id: turn.message_id.clone(),
                 run_id: past.id.clone(),
-                bytes: turn_text_bytes(input_bytes, turn),
+                bytes: turn_text_bytes(input_bytes, steered_bytes, turn),
             });
             targets.insert(turn.message_id.0.clone(), (past.seq, turn.number));
             push_turn_entries(&mut entries, &past.id, turn, agent);
+        }
+        let trailing_replaced = replacement.is_some_and(|rep| past.seq < rep.through_run_seq);
+        if !trailing_replaced {
+            for msg in past
+                .steered
+                .iter()
+                .filter(|m| m.delivered_turn.is_none_or(|t| t > max_past_turn))
+            {
+                entries.push(HookReadEntry::Input {
+                    run_id: past.id.clone(),
+                    input: format_input_parts(&msg.input),
+                    truncated: None,
+                });
+            }
         }
     }
 
@@ -156,17 +186,43 @@ pub(crate) fn build_conversation_snapshot(
         input: current_input,
         truncated: None,
     });
+    let max_current_turn = state.turns.last().map_or(0, |t| t.number);
     for turn in &state.turns {
         if is_turn_replaced(state.run.seq, turn.number, replacement) {
             continue;
         }
+        let mut steered_bytes = 0usize;
+        for msg in state
+            .steered
+            .iter()
+            .filter(|m| m.delivered_turn == Some(turn.number))
+        {
+            let text = format_input_parts(&msg.input);
+            steered_bytes = steered_bytes.saturating_add(text.len());
+            entries.push(HookReadEntry::Input {
+                run_id: state.run.id.clone(),
+                input: text,
+                truncated: None,
+            });
+        }
         conversation.push(ConversationReplySummary {
             message_id: turn.message_id.clone(),
             run_id: state.run.id.clone(),
-            bytes: turn_text_bytes(current_input_bytes, turn),
+            bytes: turn_text_bytes(current_input_bytes, steered_bytes, turn),
         });
         targets.insert(turn.message_id.0.clone(), (state.run.seq, turn.number));
         push_turn_entries(&mut entries, &state.run.id, turn, agent);
+    }
+    for msg in state
+        .steered
+        .iter()
+        .filter(|m| m.delivered_turn.is_some_and(|t| t > max_current_turn))
+    {
+        entries.push(HookReadEntry::Input {
+            run_id: state.run.id.clone(),
+            input: format_input_parts(&msg.input),
+            truncated: None,
+        });
     }
 
     ConversationSnapshot {

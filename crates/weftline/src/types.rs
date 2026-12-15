@@ -163,6 +163,20 @@ pub enum WhenBusy {
     #[default]
     Queue,
     Reject,
+    Steer,
+}
+
+/// Maximum number of pending steered messages allowed per active run.
+pub const MAX_PENDING_STEERED: usize = 32;
+
+/// A user message steered into an active run via `when_busy: "steer"`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SteeredMessage {
+    pub id: i64,
+    pub request_id: String,
+    pub input: Vec<InputPart>,
+    /// `None` while pending; `Some(turn)` once delivered for that 1-based turn.
+    pub delivered_turn: Option<u32>,
 }
 
 /// A validated request to start a run.
@@ -249,6 +263,8 @@ pub struct RunState {
     pub before_done: bool,
     /// LLM replies so far, in order.
     pub turns: Vec<Turn>,
+    /// Steered messages attached to this run, in arrival order.
+    pub steered: Vec<SteeredMessage>,
 }
 
 /// One LLM reply and the tool calls it asked for.
@@ -364,6 +380,7 @@ pub struct PastRun {
     pub seq: i64,
     pub input: Vec<InputPart>,
     pub turns: Vec<Turn>,
+    pub steered: Vec<SteeredMessage>,
 }
 
 /// Stored conversation replacement for a session, set by a `model.before` hook.
@@ -649,6 +666,8 @@ pub enum EventType {
     RunFailed,
     #[serde(rename = "run.cancelled")]
     RunCancelled,
+    #[serde(rename = "run.steered")]
+    RunSteered,
     #[serde(rename = "message.completed")]
     MessageCompleted,
     #[serde(rename = "model.completed")]
@@ -662,7 +681,7 @@ pub enum EventType {
 }
 
 impl EventType {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::RunQueued,
         Self::RunStarted,
         Self::RunSuspended,
@@ -670,6 +689,7 @@ impl EventType {
         Self::RunCompleted,
         Self::RunFailed,
         Self::RunCancelled,
+        Self::RunSteered,
         Self::MessageCompleted,
         Self::ModelCompleted,
         Self::SessionReset,
@@ -686,6 +706,7 @@ impl EventType {
             Self::RunCompleted => "run.completed",
             Self::RunFailed => "run.failed",
             Self::RunCancelled => "run.cancelled",
+            Self::RunSteered => "run.steered",
             Self::MessageCompleted => "message.completed",
             Self::ModelCompleted => "model.completed",
             Self::SessionReset => "session.reset",

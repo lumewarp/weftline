@@ -131,6 +131,7 @@ pub(crate) fn parse_filter(
                             EventType::RunCompleted,
                             EventType::RunFailed,
                             EventType::RunCancelled,
+                            EventType::RunSteered,
                         ] {
                             if seen.insert(kind) {
                                 matched.push(kind);
@@ -208,6 +209,7 @@ fn parse_exact_event_type(s: &str) -> Option<EventType> {
         "run.completed" => Some(EventType::RunCompleted),
         "run.failed" => Some(EventType::RunFailed),
         "run.cancelled" => Some(EventType::RunCancelled),
+        "run.steered" => Some(EventType::RunSteered),
         "message.completed" => Some(EventType::MessageCompleted),
         "model.completed" => Some(EventType::ModelCompleted),
         "session.reset" => Some(EventType::SessionReset),

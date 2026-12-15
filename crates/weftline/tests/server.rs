@@ -104,6 +104,7 @@ impl CoreApi for FakeCoreApi {
             run_id: RunId(format!("run_{idx}")),
             status: RunStatus::Queued,
             duplicate: false,
+            steered: None,
         })
     }
 
@@ -494,6 +495,7 @@ async fn write_store_run(
             },
             10_000,
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -776,8 +778,8 @@ async fn validation_table_ws_and_http_and_fingerprint() {
                 StatusCode::BAD_REQUEST,
             ),
             (
-                "reserved when_busy steer",
-                json!({"agent": "bot", "request_id": "r13", "input": [{"type": "text", "text": "hi"}], "when_busy": "steer"}),
+                "invalid when_busy value",
+                json!({"agent": "bot", "request_id": "r13", "input": [{"type": "text", "text": "hi"}], "when_busy": "drop"}),
                 "invalid",
                 StatusCode::BAD_REQUEST,
             ),
@@ -1022,6 +1024,7 @@ async fn permissions_methods_and_all_error_codes() {
             run_id: RunId("run_dup".into()),
             status: RunStatus::Queued,
             duplicate: true,
+            steered: None,
         }));
         let resp = http
             .post(h.http_url("/v1/runs"))
@@ -2288,6 +2291,166 @@ async fn model_before_handshake_permission_and_hook_read_params() {
             .await
             .unwrap_err();
         assert_eq!(err["data"]["code"], "not_found");
+
+        h.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn steer_http_status_and_ws_run_steered_observer_and_own_view() {
+    use weftline::ports::SteerPolicy;
+
+    timeout(Duration::from_secs(15), async {
+        let h = Harness::start().await;
+        let http = reqwest::Client::new();
+
+        // 1. HTTP POST /v1/runs status mapping for steer:
+        //    steered=true -> 200 OK; steered=false -> 201 Created; duplicate -> 200 OK.
+        h.api.set_start_reply(Ok(Accepted {
+            run_id: RunId("run_s1".into()),
+            status: RunStatus::Running,
+            duplicate: false,
+            steered: Some(true),
+        }));
+        let resp = http
+            .post(h.http_url("/v1/runs"))
+            .bearer_auth("tok-discord")
+            .json(&json!({
+                "agent": "bot",
+                "session": "s-http",
+                "request_id": "http-st-1",
+                "input": [{ "type": "text", "text": "steer me" }],
+                "when_busy": "steer",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "run_id": "run_s1",
+                "status": "running",
+                "duplicate": false,
+                "steered": true,
+            })
+        );
+
+        h.api.set_start_reply(Ok(Accepted {
+            run_id: RunId("run_s2".into()),
+            status: RunStatus::Queued,
+            duplicate: false,
+            steered: Some(false),
+        }));
+        let resp = http
+            .post(h.http_url("/v1/runs"))
+            .bearer_auth("tok-discord")
+            .json(&json!({
+                "agent": "bot",
+                "session": "s-http",
+                "request_id": "http-st-2",
+                "input": [{ "type": "text", "text": "fallback" }],
+                "when_busy": "steer",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["steered"], json!(false));
+
+        // 2. WebSocket own vs observer view of `run.steered` with `types: ["run.*"]`.
+        let (mut owner, _) = h.connect_initialized("tok-discord", &[]).await;
+        owner
+            .call(
+                "events.subscribe",
+                json!({
+                    "name": "own-run-star",
+                    "from": "earliest",
+                    "filter": { "origin": "self", "types": ["run.*"] }
+                }),
+            )
+            .await
+            .unwrap();
+        let (mut obs, _) = h.connect_initialized("tok-observer", &[]).await;
+        obs.call(
+            "events.subscribe",
+            json!({
+                "name": "obs-run-star",
+                "from": "earliest",
+                "filter": { "origin": "any", "types": ["run.*"] }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let run_id = write_store_run(
+            &h.store,
+            "discord",
+            "bot",
+            "s-ws-st",
+            "ws-st-run",
+            Some(json!({ "run_only": 1 })),
+        )
+        .await;
+        h.store.begin_run(&run_id).await.unwrap();
+        h.store
+            .create_run(
+                NewRun {
+                    plugin: "discord".into(),
+                    agent: "bot".into(),
+                    session: Some("s-ws-st".into()),
+                    request_id: "ws-st-msg".into(),
+                    fingerprint: "fp-ws-st-msg".into(),
+                    input: vec![InputPart::Text {
+                        text: "steer text".into(),
+                    }],
+                    context: Context::new(),
+                    metadata: Some(json!({ "steer_meta": "yes" })),
+                    when_busy: WhenBusy::Steer,
+                },
+                100,
+                &[],
+                Some(SteerPolicy {
+                    has_run_before_gate: false,
+                    max_turns: 10,
+                }),
+            )
+            .await
+            .unwrap();
+        h.store.deliver_steered(&run_id, 1).await.unwrap();
+
+        // Owner receives run.queued, run.started, run.steered (with request_id + steering metadata).
+        let mut own_steered = None;
+        for _ in 0..3 {
+            let n = owner.next_notification().await;
+            if n["params"]["type"] == "run.steered" {
+                own_steered = Some(n["params"].clone());
+            }
+        }
+        let own_ev = own_steered.expect("owner must receive run.steered under run.*");
+        assert_eq!(own_ev["run_id"], run_id.as_str());
+        assert_eq!(
+            own_ev["data"],
+            json!({ "request_id": "ws-st-msg", "turn": 1 })
+        );
+        assert_eq!(own_ev["metadata"], json!({ "steer_meta": "yes" }));
+
+        // Observer receives run.steered with ONLY `{ "turn": 1 }` and NO metadata.
+        let mut obs_steered = None;
+        for _ in 0..3 {
+            let n = obs.next_notification().await;
+            if n["params"]["type"] == "run.steered" {
+                obs_steered = Some(n["params"].clone());
+            }
+        }
+        let obs_ev = obs_steered.expect("observer must receive run.steered under run.*");
+        assert_eq!(obs_ev["run_id"], run_id.as_str());
+        assert_eq!(obs_ev["data"], json!({ "turn": 1 }));
+        assert!(obs_ev.get("metadata").is_none());
 
         h.shutdown().await;
     })

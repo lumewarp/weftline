@@ -2478,3 +2478,219 @@ agents:
         );
     }
 }
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn steer_and_deliver_crash_points_never_lose_or_duplicate_messages() {
+    for point in [
+        "steer_run.before_commit",
+        "steer_run.after_commit",
+        "deliver_steered.before_commit",
+        "deliver_steered.after_commit",
+    ] {
+        let is_steer_before = point == "steer_run.before_commit";
+
+        let mcp = FakeMcp::start().await;
+        let tool_gate = Arc::new(tokio::sync::Notify::new());
+        let tool_entered = Arc::new(tokio::sync::Notify::new());
+        let gate_c = Arc::clone(&tool_gate);
+        let entered_c = Arc::clone(&tool_entered);
+        mcp.tool(
+            "hold",
+            json!({
+                "type": "object",
+                "properties": {},
+            }),
+        )
+        .handler(move |_| {
+            let gate_c = Arc::clone(&gate_c);
+            let entered_c = Arc::clone(&entered_c);
+            async move {
+                entered_c.notify_one();
+                gate_c.notified().await;
+                Ok("held-ok".to_owned())
+            }
+        })
+        .register();
+
+        let llm = FakeLlm::start(Arc::new(|req: &ChatRequest| {
+            let saw_steered = req.messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("STEER_CRASH_MSG")
+            });
+            if saw_steered {
+                Reply::text("got-steered")
+            } else if req.tool_results().is_empty() {
+                Reply::tools([ToolCall::new("demo__hold", json!({}))])
+            } else {
+                Reply::text("done-no-steer")
+            }
+        }))
+        .await;
+
+        let config = format!(
+            r#"
+server:
+  listen: "127.0.0.1:0"
+  database: weftline.sqlite
+
+models:
+  main:
+    base_url: "{llm_url}"
+    model: "fake-model"
+
+plugins:
+  cli:
+    token: "{CLI_TOKEN}"
+    allow: [trigger, subscribe]
+    agents: [assistant]
+
+tools:
+  demo:
+    url: "{mcp_url}"
+
+agents:
+  assistant:
+    model: main
+    prompt: prompt.md
+    tools:
+      demo.hold:
+        replay: safe
+"#,
+            llm_url = llm.base_url(),
+            mcp_url = mcp.url(),
+        );
+
+        let mut core = CoreHarness::new(&config, &[("prompt.md", "You are helpful.")]);
+        core.set_env("WEFTLINE_TEST_CRASH_AT", point);
+        core.start().await;
+
+        let mut cli = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli.initialize(&[]).await;
+
+        let run_id = cli
+            .start_run(json!({
+                "agent": "assistant",
+                "session": "s-st-crash",
+                "request_id": format!("init-{point}"),
+                "input": [{ "type": "text", "text": "go" }],
+            }))
+            .await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Wait until turn 1's tool call is running so the run is definitely active.
+        tool_entered.notified().await;
+
+        let steer_req_id = format!("steer-{point}");
+        let steer_params = json!({
+            "agent": "assistant",
+            "session": "s-st-crash",
+            "request_id": steer_req_id,
+            "input": [{ "type": "text", "text": "STEER_CRASH_MSG" }],
+            "when_busy": "steer",
+        });
+
+        if point.starts_with("steer_run.") {
+            let _ = cli
+                .request_or_disconnect("run.start", steer_params.clone())
+                .await;
+            let crash_status = core.wait_exit(DEFAULT_TIMEOUT).await;
+            assert!(!crash_status.success(), "[{point}] expected crash");
+            tool_gate.notify_waiters();
+        } else {
+            let steer_reply = cli.start_run(steer_params.clone()).await;
+            assert_eq!(steer_reply["steered"], json!(true));
+            tool_gate.notify_one();
+            let crash_status = core.wait_exit(DEFAULT_TIMEOUT).await;
+            assert!(!crash_status.success(), "[{point}] expected crash");
+        }
+        cli.close();
+
+        // Restart cleanly without crash point.
+        core.clear_env("WEFTLINE_TEST_CRASH_AT");
+        core.restart().await;
+
+        let gate_bg = Arc::clone(&tool_gate);
+        let releaser = tokio::spawn(async move {
+            for _ in 0..40 {
+                gate_bg.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        let mut cli2 = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli2.initialize(&[]).await;
+
+        let mut watch_run_ids = vec![run_id.clone()];
+        if point.starts_with("steer_run.") {
+            let retry = cli2.start_run(steer_params).await;
+            if is_steer_before {
+                assert_eq!(retry["duplicate"], json!(false), "[{point}] {retry}");
+                if let Some(rid) = retry["run_id"].as_str()
+                    && rid != run_id
+                {
+                    watch_run_ids.push(rid.to_owned());
+                }
+            } else {
+                assert_eq!(retry["duplicate"], json!(true), "[{point}] {retry}");
+                assert_eq!(retry["steered"], json!(true), "[{point}] {retry}");
+            }
+        }
+
+        let cli2_shared = Arc::new(Mutex::new(cli2));
+        for target_rid in watch_run_ids {
+            wait_until(DEFAULT_TIMEOUT, "run completed", || {
+                let cli2_shared = Arc::clone(&cli2_shared);
+                let target_rid = target_rid.clone();
+                async move {
+                    let g = cli2_shared
+                        .lock()
+                        .await
+                        .request_ok("run.get", json!({ "run_id": target_rid }))
+                        .await;
+                    (g["status"].as_str() == Some("completed")).then_some(())
+                }
+            })
+            .await;
+        }
+        let cli2 = Arc::try_unwrap(cli2_shared).ok().unwrap().into_inner();
+        cli2.close();
+        releaser.abort();
+
+        let status = core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(0));
+
+        let events = read_run_events(core.db_path(), &run_id).await;
+        assert_legal_run_event_order(&events);
+        let steered_events: Vec<_> = events.iter().filter(|e| e.kind == "run.steered").collect();
+        if !is_steer_before {
+            assert_eq!(
+                steered_events.len(),
+                1,
+                "[{point}] expected exactly 1 run.steered event, got {steered_events:?}"
+            );
+            assert_eq!(steered_events[0].data["turn"], json!(2));
+        }
+
+        let reqs = llm.requests();
+        let saw_count = reqs
+            .iter()
+            .filter(|r| {
+                r.messages.iter().any(|m| {
+                    m.content
+                        .as_deref()
+                        .unwrap_or("")
+                        .contains("STEER_CRASH_MSG")
+                })
+            })
+            .count();
+        assert!(
+            saw_count >= 1,
+            "[{point}] LLM must have received STEER_CRASH_MSG"
+        );
+    }
+}

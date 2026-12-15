@@ -38,13 +38,26 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// Agent-level policy needed to decide whether `when_busy: "steer"` may attach
+/// to an active run instead of queueing a new run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SteerPolicy {
+    pub has_run_before_gate: bool,
+    pub max_turns: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum CreateRun {
     Created(Run),
+    Steered {
+        run_id: RunId,
+        status: RunStatus,
+    },
     /// `request_id` was accepted before with equal content.
     Duplicate {
         run_id: RunId,
         status: RunStatus,
+        steered: Option<bool>,
     },
     /// `request_id` was accepted before with different content.
     Conflict,
@@ -108,14 +121,20 @@ pub enum OpenSubscription {
 pub trait Store: Send + Sync {
     // Admission and control, called for plugins.
 
-    /// Checks in this order: `request_id`, `busy`, queue limits. Nothing is
-    /// recorded unless the result is `Created`. Emits `run.queued`.
+    /// Checks in this order: `request_id`, steering / `busy`, queue limits.
+    /// Nothing is recorded unless the result is `Created` or `Steered`.
+    /// Emits `run.queued` when a new run is created.
     async fn create_run(
         &self,
         new: NewRun,
         queue_max: usize,
         per_context: &[PerContextLimit],
+        steer: Option<SteerPolicy>,
     ) -> StoreResult<CreateRun>;
+
+    /// Delivers all pending steered messages for `run_id` into `turn`, emitting
+    /// one `run.steered` event per message in arrival order, in one transaction.
+    async fn deliver_steered(&self, run_id: &RunId, turn: u32) -> StoreResult<Vec<SteeredMessage>>;
 
     /// Waiting runs become `cancelled` at once, their open hook is closed and
     /// unfinished calls get a `cancelled` result. Running ones become `cancelling`.
@@ -530,6 +549,8 @@ pub struct Accepted {
     pub run_id: RunId,
     pub status: RunStatus,
     pub duplicate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steered: Option<bool>,
 }
 
 /// What plugins can ask for. The caller has checked permissions and validated

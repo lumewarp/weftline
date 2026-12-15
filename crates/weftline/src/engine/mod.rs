@@ -18,14 +18,14 @@ use tracing::Instrument;
 use crate::ports::{
     Accepted, ApiError, CancelRun, CoreApi, CreateRun, DeltaSender, HookRunner, LlmClient,
     LlmError, ModelBefore, ResetSession, ResolveHook, RunBefore, RunExecutor, RunExit, Scheduler,
-    Store, StoreError, StoreResult, ToolBefore, ToolInvocation, ToolProvider,
+    SteerPolicy, Store, StoreError, StoreResult, ToolBefore, ToolInvocation, ToolProvider,
 };
 use crate::settings::{AgentSettings, AgentToolSettings, Replay, Settings};
 use crate::types::{
-    CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, HookPoint, HookReadPage,
-    JsonObject, MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, MessageId, ModelBeforeReason, NewRun,
-    QualifiedTool, Run, RunError, RunId, RunImages, RunState, RunStatus, RunView, SessionKey,
-    ToolCall, ToolOutcome, ToolResult, ToolSpec,
+    CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, HookMode, HookPoint,
+    HookReadPage, JsonObject, MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, MessageId,
+    ModelBeforeReason, NewRun, QualifiedTool, Run, RunError, RunId, RunImages, RunState, RunStatus,
+    RunView, SessionKey, ToolCall, ToolOutcome, ToolResult, ToolSpec, WhenBusy,
 };
 
 use self::prompt::{build_messages, prepare_tool_result};
@@ -647,6 +647,36 @@ impl Engine {
             None => return None,
         };
 
+        // Deliver any pending steered messages for this turn before `model.before`
+        // hooks run so hooks and `hook.read` see them.
+        let newly_delivered = match self.store.deliver_steered(&state.run.id, turn_number).await {
+            Ok(msgs) => msgs,
+            Err(StoreError::StaleState(_)) => {
+                *db_failures = 0;
+                return None;
+            }
+            Err(StoreError::NotFound) => return Some(RunExit::Finished),
+            Err(StoreError::Database(err)) => {
+                return self.handle_db_error(&state.run.id, err, db_failures).await;
+            }
+        };
+        let owned_state;
+        let state = if newly_delivered.is_empty() {
+            state
+        } else {
+            let mut updated = state.clone();
+            for msg in newly_delivered {
+                if let Some(existing) = updated.steered.iter_mut().find(|m| m.id == msg.id) {
+                    existing.delivered_turn = msg.delivered_turn;
+                } else {
+                    updated.steered.push(msg);
+                }
+            }
+            updated.steered.sort_by_key(|m| m.id);
+            owned_state = updated;
+            &owned_state
+        };
+
         let has_model_before = agent
             .hooks
             .iter()
@@ -1237,15 +1267,31 @@ impl CoreApi for Engine {
         let scheduler = Arc::clone(&self.scheduler);
         let queue_max = self.settings.limits.queue_max;
         let per_context = self.settings.limits.per_context.clone();
+        let was_steer = new.when_busy == WhenBusy::Steer;
+        let steer_policy = self
+            .settings
+            .agents
+            .get(&new.agent)
+            .map(|agent| SteerPolicy {
+                has_run_before_gate: agent
+                    .hooks
+                    .iter()
+                    .any(|h| h.point == HookPoint::RunBefore && h.mode == HookMode::Gate),
+                max_turns: agent.max_turns,
+            });
 
         // Spawn so a dropped caller never leaves a committed run unsubmitted.
         let handle = tokio::spawn(async move {
-            match store.create_run(new, queue_max, &per_context).await {
+            match store
+                .create_run(new, queue_max, &per_context, steer_policy)
+                .await
+            {
                 Ok(CreateRun::Created(run)) => {
                     let accepted = Accepted {
                         run_id: run.id.clone(),
                         status: run.status,
                         duplicate: false,
+                        steered: was_steer.then_some(false),
                     };
                     tracing::info!(
                         run_id = %run.id,
@@ -1256,8 +1302,21 @@ impl CoreApi for Engine {
                     scheduler.submit(run);
                     Ok(accepted)
                 }
-                Ok(CreateRun::Duplicate { run_id, status }) => {
-                    if status == RunStatus::Queued {
+                Ok(CreateRun::Steered { run_id, status }) => {
+                    tracing::info!(%run_id, status = ?status, "run steered");
+                    Ok(Accepted {
+                        run_id,
+                        status,
+                        duplicate: false,
+                        steered: Some(true),
+                    })
+                }
+                Ok(CreateRun::Duplicate {
+                    run_id,
+                    status,
+                    steered,
+                }) => {
+                    if steered != Some(true) && status == RunStatus::Queued {
                         // The first request may have failed after its commit. The
                         // scheduler ignores a run it already has.
                         submit_run_by_id(&store, &scheduler, &run_id, None).await;
@@ -1266,6 +1325,7 @@ impl CoreApi for Engine {
                         run_id,
                         status,
                         duplicate: true,
+                        steered,
                     })
                 }
                 Ok(CreateRun::Conflict) => Err(ApiError::Conflict),

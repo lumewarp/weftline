@@ -275,11 +275,7 @@ pub(crate) fn parse_and_validate_new_run(
         Some(Value::String(s)) => match s.as_str() {
             "queue" => WhenBusy::Queue,
             "reject" => WhenBusy::Reject,
-            "steer" => {
-                return Err(ValidationError::Invalid(
-                    "when_busy 'steer' is reserved in v1".into(),
-                ));
-            }
+            "steer" => WhenBusy::Steer,
             other => {
                 return Err(ValidationError::Invalid(format!(
                     "invalid when_busy value '{other}'"
