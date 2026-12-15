@@ -100,6 +100,8 @@ jobs:
             zstd -dc "$name.tar.zst" | docker load
             for tag in "${tags[@]}"; do
               docker tag "$name" "$REGISTRY/$name:$tag"
-              docker push -q "$REGISTRY/$name:$tag"
+              # ghcr.io refuses the rest of the push that creates a package; the next one works.
+              docker push -q "$REGISTRY/$name:$tag" \
+                || { sleep 10; docker push -q "$REGISTRY/$name:$tag"; }
             done
           done
