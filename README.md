@@ -109,7 +109,7 @@ In the CLI, `/reset` clears session history, `/quit` exits, and `Ctrl-C` cancels
 
 ### Plugins
 
-Documentation for bundled plugins (`cli`, `approval`, `workspace`, `workspace-slim`, `skills`, `context`, `browser`) and building custom plugins lives under [docs/plugin/](docs/plugin/README.md).
+Every plugin has its own folder and README under [plugins/](plugins/README.md), which also explains how to write one.
 
 ## Development
 

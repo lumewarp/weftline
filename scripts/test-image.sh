@@ -45,7 +45,7 @@ test_core() {
   return 1
 }
 
-# The suites inside the sandbox images, with the flags of docs/plugin/workspace.md.
+# The suites inside the sandbox images, with the flags of the workspace READMEs.
 test_workspace() {
   local volume="weftline-image-test-$$"
   cleanup+=("docker volume rm $volume")

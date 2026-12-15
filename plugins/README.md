@@ -1,26 +1,25 @@
 # Plugins
 
-Weftline core exposes a language-agnostic WebSocket/JSON-RPC protocol ([protocol.md](../protocol.md)) and connects to standard MCP tool servers over HTTP. The repository ships a set of ready-to-use Python plugins under [plugins/](../../plugins) alongside a reusable client library.
+Every plugin lives in its own folder here, with a README that explains what it does, how to start it, and how to configure it. Core connects to them through the [plugin protocol](../docs/protocol.md) or, for tools, through standard MCP over HTTP. Core knows none of them by name: each is an example that you can replace.
 
-## Bundled Plugins
+| Plugin | Integration | Purpose |
+|---|---|---|
+| [`approval`](approval/README.md) | Hook (`tool.before`) | Asks a person in a terminal before a tool runs |
+| [`browser`](browser/README.md) | Tool (MCP) | Per-session web browser backed by camofox |
+| [`cli`](cli/README.md) | Trigger, Subscribe | Interactive terminal chat with file upload and download |
+| [`context`](context/README.md) | Hook (`run.before`) | Adds `SOUL.md` and per-user `USER.md` before each run |
+| [`demo_tools`](demo_tools/README.md) | Tool (MCP) | Sample tools `demo.lookup` and `demo.deploy` |
+| [`skills`](skills/README.md) | Tool (MCP) | Read-only skill catalog with hot reload |
+| [`workspace`](workspace/README.md) | Tool (MCP) | Linux sandbox: one KVM microVM per session |
+| [`workspace-slim`](workspace-slim/README.md) | Tool (MCP) | Python sandbox that does not need KVM |
 
-| Plugin | Integration | Purpose | Guide |
-|---|---|---|---|
-| `plugins/cli` | Trigger, Subscribe | Interactive terminal chat and `/upload` & `/download` | [README](../../README.md#quick-start) · [workspace.md](workspace.md) |
-| `plugins/approval` | Hook (`tool.before`), Subscribe | Terminal-based human approval gate | [README](../../README.md#quick-start) · [testing.md](../testing.md) |
-| `plugins/demo_tools` | Tool (MCP) | Sample tools (`demo.lookup`, `demo.deploy`) | [README](../../README.md#quick-start) |
-| `plugins/workspace` | Tool (MCP) | Per-session KVM microVM sandbox | [workspace.md](workspace.md) · [sandbox.md](sandbox.md) |
-| `plugins/workspace-slim` | Tool (MCP) | Non-KVM Python sandbox (Deno + Pyodide + Landlock + seccomp) | [workspace.md](workspace.md) · [sandbox.md](sandbox.md) |
-| `plugins/skills` | Tool (MCP) | Read-only skill catalog (`skills.view`) with hot-reload | [skills-and-context.md](skills-and-context.md) |
-| `plugins/context` | Hook (`run.before`) | Injects `SOUL.md` and per-user `USER.md` before each run | [skills-and-context.md](skills-and-context.md) |
-| `plugins/browser` | Tool (MCP) | Per-session web browser backed by camofox | [browser.md](browser.md) |
-| `plugins/client` | Library | Reusable Python WebSocket/JSON-RPC client (`weftline-plugin`) | Below |
+Three folders are not plugins: [`client`](client/README.md) is the Python client library, [`workspace_common`](workspace_common/README.md) is the code and documentation that both workspaces share, and `tests` holds the tests.
 
 ## Writing a Custom Plugin
 
-![Plugin WebSocket Lifecycle](../assets/plugin-flow.svg)
+![Plugin WebSocket Lifecycle](../docs/assets/plugin-flow.svg)
 
-The reusable Python client in [plugins/client](../../plugins/client) handles WebSocket framing, JSON-RPC IDs, automatic reconnection, event subscriptions, and hook dispatch.
+The reusable Python client in [plugins/client](client/README.md) handles WebSocket framing, JSON-RPC IDs, automatic reconnection, event subscriptions, and hook dispatch.
 
 ### 1. Register the Plugin in `weftline.yaml`
 
@@ -102,12 +101,16 @@ async def main():
 asyncio.run(main())
 ```
 
-### 3. Run
+### 3. Run It
 
 ```bash
 set -a; source .env; set +a
 WEFTLINE_URL=ws://127.0.0.1:8787/plugin/v1 uv run plugins/hello/hello.py
 ```
+
+### 4. Add a README
+
+Every plugin folder has a `README.md`: what the plugin does, how to start it, its environment variables, and how to test it. Add the plugin to the table at the top of this page.
 
 ### Implementation Rules
 
@@ -127,4 +130,4 @@ for test in plugins cli_files skills context browser knowledge_e2e; do
 done
 ```
 
-For sandbox container tests, see [workspace.md](workspace.md#automated-tests).
+The sandboxes have their own container tests; see [workspace](workspace/README.md#tests) and [workspace-slim](workspace-slim/README.md#tests).

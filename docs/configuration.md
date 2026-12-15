@@ -1,6 +1,6 @@
 # Configuration Reference
 
-A working example is provided in [examples/config/weftline.yaml](../examples/config/weftline.yaml). Plugin-specific environment variables are documented under [docs/plugin/](plugin/README.md).
+A working example is provided in [examples/config/weftline.yaml](../examples/config/weftline.yaml). Plugin-specific environment variables are documented in the README of each [plugin](../plugins/README.md).
 
 Core resolves the configuration file path in the following order:
 

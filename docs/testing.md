@@ -1,6 +1,6 @@
 # Core Testing Guide
 
-This guide covers manual end-to-end verification and automated tests for Weftline core. For plugin-specific test suites, see [docs/plugin/README.md](plugin/README.md#plugin-automated-tests) and [docs/plugin/workspace.md](plugin/workspace.md#automated-tests).
+This guide covers manual end-to-end verification and automated tests for Weftline core. For plugin-specific test suites, see [plugins/README.md](../plugins/README.md#plugin-automated-tests) and the README of each plugin.
 
 ## Manual Verification (Live Endpoint)
 

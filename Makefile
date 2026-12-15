@@ -28,7 +28,7 @@ else
 $(error WS must be slim or vm, got '$(WS)')
 endif
 
-# Tested with this version; docs/plugin/browser.md explains the choice.
+# Tested with this version; plugins/browser/README.md explains the choice.
 CAMOFOX_IMAGE := ghcr.io/redf0x1/camofox-browser:2.4.5
 
 # Core and the plugins do not read .env themselves.
