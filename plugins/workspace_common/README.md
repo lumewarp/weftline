@@ -38,7 +38,7 @@ To enable `view`, uncomment `vision: true` under `models.main` in [examples/conf
 
 ## File Transfer & Execution Flow
 
-![Workspace File and Execution Flow](../../docs/assets/workspace-flow.svg)
+![Workspace File and Execution Flow](assets/workspace-flow.svg)
 
 ## Design Principles
 
@@ -46,7 +46,7 @@ To enable `view`, uncomment `vision: true` under `models.main` in [examples/conf
 - **Zero trust for executed code**: Model-generated code is always treated as untrusted. It has no network access, no visibility into server environment variables or files, and no access to other sessions.
 - **Per-session `/work`**: `workspace` assigns one microVM per session; `workspace-slim` spawns a fresh jailed process per call mounted to that session's `/work`.
 
-![Sandbox Isolation Architecture](../../docs/assets/sandbox-layers.svg)
+![Sandbox Isolation Architecture](assets/sandbox-layers.svg)
 
 ## Authentication Tokens
 

@@ -2,7 +2,7 @@
 
 `plugins/context` is a `run.before` mutate hook. Before each run it reads `SOUL.md` (persona and guidelines) and the user's own `USER.md` (background) from disk and injects them into the request. It never writes to disk and the model cannot modify the files.
 
-![Skills and Context Data Flow](../../docs/assets/skills-context.svg)
+![Skills and Context Data Flow](../skills/assets/skills-context.svg)
 
 ## Starting
 

@@ -2,7 +2,7 @@
 
 `plugins/workspace` is an MCP server that gives each session its own KVM microVM: a full Linux with a shell, Python 3.12, git, and ripgrep, without network access. It needs `/dev/kvm`; on hosts without it, use [`workspace-slim`](../workspace-slim/README.md).
 
-![Sandbox Isolation Architecture](../../docs/assets/sandbox-layers.svg)
+![Sandbox Isolation Architecture](../workspace_common/assets/sandbox-layers.svg)
 
 The tools, tokens, file transfer, and shared limits are the same for both sandboxes and are described in [workspace_common](../workspace_common/README.md), along with how to choose between them.
 

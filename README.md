@@ -136,7 +136,7 @@ In the CLI, `/reset` clears session history, `/quit` exits, and `Ctrl-C` cancels
 
 | Topic | Document |
 |---|---|
-| Plugin Protocol v1 specification | [docs/protocol.md](docs/protocol.md) · Interactive guide: [docs/protocol.html](docs/protocol.html) |
+| Plugin Protocol v1 specification | [docs/protocol.md](docs/protocol.md) |
 | Configuration reference (`weftline.yaml`) | [docs/configuration.md](docs/configuration.md) |
 | Docker deployment, logging, and crash recovery | [docs/deployment.md](docs/deployment.md) |
 | Manual verification and core test suite | [docs/testing.md](docs/testing.md) |

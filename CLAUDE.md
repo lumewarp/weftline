@@ -48,7 +48,7 @@ Run one core suite with `cargo test -p weftline --all-features --test <name>`.
 - Tests use local fake LLMs. Never call a real endpoint from a test.
 - A new or changed SQLite transaction needs `fault::point` calls around its commit and a case in `crates/weftline/tests/crash.rs`. `test-hooks` is for tests only, never for a release build.
 - Reserved protocol features return `invalid`; they never fall back silently.
-- Plugins are single-file `uv` scripts that declare their own dependencies. A new plugin gets its own folder under `plugins/`, a `README.md` (what it does, how to start it, environment variables, tests) and a row in `plugins/README.md`. Keep plugin docs there, not in `docs/`. Its test goes into both `Makefile` and `.github/workflows/ci.yml`.
+- Plugins are single-file `uv` scripts that declare their own dependencies. A new plugin gets its own folder under `plugins/`, a `README.md` (what it does, how to start it, environment variables, tests) and a row in `plugins/README.md`. Keep plugin docs and images there, not in `docs/`, which is for core. Its test goes into both `Makefile` and `.github/workflows/ci.yml`.
 - Run `make test-e2e` before a release that changes `plugins/workspace*`.
 - Write docs in plain English. Describe what works now, and mark what is reserved.
 - Commit subjects are one imperative sentence without a prefix, like `Add a skills plugin`. `scripts/release.sh` makes release commits and tags.

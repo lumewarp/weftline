@@ -2,7 +2,7 @@
 
 `plugins/skills` is an MCP server that serves a read-only directory of skills through one tool, `skills.view`. Skill names and descriptions are embedded in the tool description; the model reads the full `SKILL.md` and companion scripts only when it needs them. The plugin never writes to disk and the model cannot modify the files.
 
-![Skills and Context Data Flow](../../docs/assets/skills-context.svg)
+![Skills and Context Data Flow](assets/skills-context.svg)
 
 ## Starting
 

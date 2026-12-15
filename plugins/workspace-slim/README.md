@@ -2,7 +2,7 @@
 
 `plugins/workspace-slim` is an MCP server that runs Python for an agent on hosts without KVM. Every call gets a fresh process, jailed by Deno permissions, Landlock, and seccomp, without network access. It needs Linux with Landlock (kernel 5.13+). Where `/dev/kvm` is available, [`workspace`](../workspace/README.md) isolates more strongly.
 
-![Sandbox Isolation Architecture](../../docs/assets/sandbox-layers.svg)
+![Sandbox Isolation Architecture](../workspace_common/assets/sandbox-layers.svg)
 
 The tools, tokens, file transfer, and shared limits are the same for both sandboxes and are described in [workspace_common](../workspace_common/README.md), along with how to choose between them.
 
