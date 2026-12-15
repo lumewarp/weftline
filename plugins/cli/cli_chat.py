@@ -16,8 +16,10 @@ and /download. Ctrl-C cancels an active file transfer, or cancels the active
 run, or quits when neither is running. /reset clears the session history,
 /quit exits.
 
-Input and output take separate paths: `repl` sends each line as a `run.start`,
-and everything the agent says comes back through `on_event`.
+Input and output take separate paths: `repl` sends each line as a `run.start`
+with `when_busy: "steer"`, and everything the agent says comes back through
+`on_event`. While a run is active, a line is added to it instead of starting a
+new run.
 """
 
 from __future__ import annotations
@@ -97,6 +99,7 @@ class Chat:
             "run.cancelled": self._run_cancelled,
             "message.delta": self._message_delta,
             "message.completed": self._message_completed,
+            "run.steered": self._run_steered,
             "tool.started": self._tool_started,
             "tool.completed": self._tool_completed,
         }
@@ -163,7 +166,7 @@ class Chat:
             "session": self.session,
             "request_id": request_id,
             "input": [{"type": "text", "text": full_text}],
-            "when_busy": "queue",
+            "when_busy": "steer",
         }
         if self.user:
             params["context"] = {"user_id": self.user}
@@ -260,6 +263,10 @@ class Chat:
     def _run_cancelled(self, run_id: str, data: dict) -> None:
         self.screen.line("[cancelled]")
         self._finish_run(run_id)
+
+    def _run_steered(self, run_id: str, data: dict) -> None:
+        self._add_run(run_id)
+        self.screen.line("[steered] added to the running answer")
 
     def _message_delta(self, run_id: str, data: dict) -> None:
         text = data.get("text")
@@ -360,14 +367,24 @@ class Chat:
                 result = result if isinstance(result, dict) else {}
                 run_id = result.get("run_id")
                 run_id = run_id if isinstance(run_id, str) else ""
+                steered = result.get("steered") is True
+                # A steered reply names the active run. Register it only if it is
+                # new to us; never start a second open run for it.
+                self._add_run(run_id)
+                already_finished = bool(run_id) and run_id in self.finished_runs
                 if request_id in self.cancel_requested:
                     self.cancel_requested.discard(request_id)
-                    if run_id:
+                    # Cancelling an unconfirmed line that joined an existing active
+                    # run must not cancel that run; only a new run from this line.
+                    if run_id and not steered:
                         await self._cancel(run_id)
+                    if already_finished or not run_id:
+                        self._prompt()
                     return
-                self._add_run(run_id)
                 if result.get("duplicate"):
                     self.screen.line("[resent]")
+                if already_finished or not run_id:
+                    self._prompt()
                 return
         finally:
             self.sending.discard(request_id)

@@ -1,6 +1,6 @@
 # CLI Plugin
 
-`plugins/cli` is an interactive chat in the terminal. It uses **Trigger** to start runs and **Subscribe** to show streamed text, tool calls, and approvals.
+`plugins/cli` is an interactive chat in the terminal. It uses **Trigger** to start runs and **Subscribe** to show streamed text, tool calls, and approvals. Each message is sent with `when_busy: "steer"`: while a run is active, the line joins that run; when nothing is running, it starts one as before.
 
 ## Starting
 
@@ -27,6 +27,12 @@ uv run plugins/cli/cli_chat.py --agent assistant
 | `Ctrl-C` | Cancel the active file transfer, else the active run, else quit |
 
 `/upload` and `/download` need a [workspace](../workspace_common/README.md#file-transfer) and `WORKSPACE_FILES_TOKEN`.
+
+## Steering
+
+A line typed while a run is active is added to that run. Core includes it in the next model request and the CLI prints `[steered] added to the running answer` when the `run.steered` event arrives, so the notice appears once, after the current turn's text and tool lines rather than splitting a streaming answer. If core cannot steer and queues a new run (`steered: false`), the CLI behaves as before and prints no steering line.
+
+Ctrl-C still cancels an active transfer, else the active run, else pending requests, else quits. If Ctrl-C is pressed while a steered message is still unconfirmed and the reply says it joined an existing active run, the CLI does not cancel that run; it only cancels a run that the pending message itself started.
 
 ## Environment Variables
 

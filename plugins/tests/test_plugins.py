@@ -149,6 +149,9 @@ class FakeCore:
         self.resolve_error: str | None = None
         self.reset_error: str | None = None
         self.auto_cancel_event = True
+        self.steer_run_id: str | None = None
+        self.steer_status = "running"
+        self.run_start_gate: asyncio.Event | None = None
 
     async def start(self) -> None:
         self.server = await serve(
@@ -316,33 +319,46 @@ class FakeCore:
                 self.drop_run_start_reply = False
                 await ws.close(code=1011, reason="lost reply")
                 return
-            await self._result(
-                ws,
-                message["id"],
-                {
-                    "run_id": existing["run_id"],
-                    "status": existing["status"],
-                    "duplicate": True,
-                },
-            )
+            reply = {
+                "run_id": existing["run_id"],
+                "status": existing["status"],
+                "duplicate": True,
+            }
+            if "steered" in existing:
+                reply["steered"] = existing["steered"]
+            if self.run_start_gate is not None:
+                await self.run_start_gate.wait()
+            await self._result(ws, message["id"], reply)
             return
-        run_id = f"run_{len(self.runs) + 1}"
+        steering = params.get("when_busy") == "steer"
+        if steering and self.steer_run_id is not None:
+            run_id = self.steer_run_id
+            status = self.steer_status
+            steered: bool | None = True
+        else:
+            run_id = f"run_{len(self.runs) + 1}"
+            status = "queued"
+            steered = False if steering else None
         session = f"{self.plugin}/{params.get('session', 'default')}"
-        self.runs[request_id] = {
+        entry: dict[str, Any] = {
             "run_id": run_id,
             "params": params,
-            "status": "queued",
+            "status": status,
             "session": session,
         }
+        if steered is not None:
+            entry["steered"] = steered
+        self.runs[request_id] = entry
         if self.drop_run_start_reply:
             self.drop_run_start_reply = False
             await ws.close(code=1011, reason="lost reply")
             return
-        await self._result(
-            ws,
-            message["id"],
-            {"run_id": run_id, "status": "queued", "duplicate": False},
-        )
+        reply = {"run_id": run_id, "status": status, "duplicate": False}
+        if steered is not None:
+            reply["steered"] = steered
+        if self.run_start_gate is not None:
+            await self.run_start_gate.wait()
+        await self._result(ws, message["id"], reply)
 
     async def _run_cancel(self, ws: Any, message: dict) -> None:
         params = message.get("params", {})
@@ -771,6 +787,485 @@ class ClientTests(unittest.TestCase):
         finally:
             await client.close()
             await core.stop()
+
+
+class SteerTests(unittest.TestCase):
+    async def _connected(
+        self, core: FakeCore
+    ) -> tuple[Chat, WeftlineClient, io.StringIO, asyncio.Task]:
+        await core.start()
+        chat, client, out = make_chat(core)
+        await client.subscribe(SUBSCRIPTION, FILTER)
+        task = await start_client(core, client)
+        await asyncio.wait_for(core.subscribe_queue.get(), 5)
+        return chat, client, out, task
+
+    async def _stop(
+        self, chat: Chat, client: WeftlineClient, task: asyncio.Task, core: FakeCore
+    ) -> None:
+        await chat.stop()
+        await stop_client(client, task)
+        await core.stop()
+
+    async def _ack(self, core: FakeCore) -> tuple[str, int]:
+        return await asyncio.wait_for(core.ack_queue.get(), 5)
+
+    async def _event(
+        self, core: FakeCore, kind: str, data: dict, **kwargs: Any
+    ) -> None:
+        await core.send_event(kind, data, **kwargs)
+        await self._ack(core)
+
+    @async_test()
+    async def test_steered_true_keeps_one_run_and_event_prints_once(self) -> None:
+        core = FakeCore()
+        chat, client, out, task = await self._connected(core)
+        try:
+            first = chat.submit("first")
+            first_req = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await asyncio.wait_for(first, 5)
+            self.assertEqual(first_req["when_busy"], "steer")
+            self.assertEqual(chat.open_runs, ["run_1"])
+
+            core.steer_run_id = "run_1"
+            second = chat.submit("second")
+            second_req = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await asyncio.wait_for(second, 5)
+            self.assertEqual(second_req["when_busy"], "steer")
+            self.assertEqual(chat.open_runs, ["run_1"])
+            self.assertNotIn("[steered]", out.getvalue())
+
+            await self._event(
+                core,
+                "run.steered",
+                {"request_id": second_req["request_id"], "turn": 2},
+                run_id="run_1",
+            )
+            line = "[steered] added to the running answer"
+            self.assertEqual(out.getvalue().count(line), 1)
+
+            # A replay of the same cursor must not print the line twice.
+            await core.resend_event(core.events[-1]["params"])
+            await self._ack(core)
+            self.assertEqual(out.getvalue().count(line), 1)
+
+            await chat.interrupt()
+            cancel = await asyncio.wait_for(core.cancel_queue.get(), 5)
+            self.assertEqual(cancel["run_id"], "run_1")
+            await self._ack(core)
+            self.assertEqual(len(core.cancels), 1)
+            self.assertEqual(chat.open_runs, [])
+            self.assertEqual(out.getvalue().count("> "), 1)
+            self.assertTrue(out.getvalue().endswith("> "))
+        finally:
+            await self._stop(chat, client, task, core)
+
+    @async_test()
+    async def test_steered_false_queues_new_run_without_steered_line(self) -> None:
+        core = FakeCore()
+        chat, client, out, task = await self._connected(core)
+        try:
+            first = chat.submit("first")
+            await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await asyncio.wait_for(first, 5)
+            self.assertEqual(chat.open_runs, ["run_1"])
+
+            second = chat.submit("second")
+            second_req = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await asyncio.wait_for(second, 5)
+            self.assertEqual(second_req["when_busy"], "steer")
+            self.assertEqual(chat.open_runs, ["run_1", "run_2"])
+            self.assertNotIn("[steered]", out.getvalue())
+
+            await self._event(core, "run.completed", {}, run_id="run_1")
+            self.assertEqual(chat.open_runs, ["run_2"])
+            self.assertNotIn("> ", out.getvalue())
+            await self._event(core, "run.completed", {}, run_id="run_2")
+            self.assertEqual(chat.open_runs, [])
+            self.assertEqual(out.getvalue().count("> "), 1)
+        finally:
+            await self._stop(chat, client, task, core)
+
+    @async_test()
+    async def test_terminal_before_steered_reply_restores_prompt_once(self) -> None:
+        core = FakeCore()
+        chat, client, out, task = await self._connected(core)
+        try:
+            first = chat.submit("first")
+            await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await asyncio.wait_for(first, 5)
+            self.assertEqual(chat.open_runs, ["run_1"])
+
+            core.steer_run_id = "run_1"
+            gate = asyncio.Event()
+            core.run_start_gate = gate
+            second = chat.submit("follow")
+            second_req = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await self._event(core, "run.completed", {}, run_id="run_1")
+            self.assertEqual(chat.open_runs, [])
+            self.assertIn("run_1", chat.finished_runs)
+            self.assertEqual(out.getvalue().count("> "), 0)
+
+            gate.set()
+            await asyncio.wait_for(second, 5)
+            self.assertEqual(second_req["when_busy"], "steer")
+            self.assertEqual(chat.open_runs, [])
+            self.assertEqual(out.getvalue().count("> "), 1)
+            self.assertTrue(out.getvalue().endswith("> "))
+            self.assertEqual(core.cancels, [])
+        finally:
+            await self._stop(chat, client, task, core)
+
+    @async_test()
+    async def test_steered_retry_after_reconnect_reuses_request(self) -> None:
+        core = FakeCore()
+        core.steer_run_id = "run_active"
+        core.drop_run_start_reply = True
+        chat, client, out, task = await self._connected(core)
+        try:
+            send = chat.submit("please join")
+            first = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            second = await asyncio.wait_for(core.run_start_queue.get(), 10)
+            await asyncio.wait_for(send, 10)
+            self.assertEqual(first["when_busy"], "steer")
+            self.assertEqual(first, second)
+            self.assertEqual(len(core.run_starts), 2)
+            self.assertIn("[resent]", out.getvalue())
+            self.assertNotIn("[steered]", out.getvalue())
+            self.assertEqual(chat.open_runs, ["run_active"])
+
+            await self._event(
+                core,
+                "run.steered",
+                {"request_id": first["request_id"], "turn": 2},
+                run_id="run_active",
+            )
+            await self._event(core, "run.completed", {}, run_id="run_active")
+            self.assertEqual(
+                out.getvalue().count("[steered] added to the running answer"), 1
+            )
+            self.assertEqual(out.getvalue().count("> "), 1)
+        finally:
+            await self._stop(chat, client, task, core)
+
+    @async_test()
+    async def test_ctrl_c_pending_steer_does_not_cancel_active_run(self) -> None:
+        core = FakeCore()
+        core.steer_run_id = "run_active"
+        chat, client, out, task = await self._connected(core)
+        try:
+            gate = asyncio.Event()
+            core.run_start_gate = gate
+            send = chat.submit("unconfirmed")
+            req = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await chat.interrupt()
+            self.assertIn("[cancel requested]", out.getvalue())
+            assert send is not None
+            gate.set()
+            await asyncio.wait_for(send, 5)
+            self.assertEqual(core.cancels, [])
+            self.assertEqual(chat.open_runs, ["run_active"])
+            self.assertNotIn("[cancelling]", out.getvalue())
+
+            await self._event(
+                core,
+                "run.steered",
+                {"request_id": req["request_id"], "turn": 2},
+                run_id="run_active",
+            )
+            self.assertEqual(
+                out.getvalue().count("[steered] added to the running answer"), 1
+            )
+            await self._event(core, "run.completed", {}, run_id="run_active")
+            self.assertEqual(chat.open_runs, [])
+            self.assertEqual(out.getvalue().count("> "), 1)
+        finally:
+            await self._stop(chat, client, task, core)
+
+    @async_test()
+    async def test_ctrl_c_pending_new_run_still_cancels_it(self) -> None:
+        core = FakeCore()
+        chat, client, out, task = await self._connected(core)
+        try:
+            gate = asyncio.Event()
+            core.run_start_gate = gate
+            send = chat.submit("hello")
+            req = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await chat.interrupt()
+            self.assertIn("[cancel requested]", out.getvalue())
+            gate.set()
+            await asyncio.wait_for(send, 5)
+            cancel = await asyncio.wait_for(core.cancel_queue.get(), 5)
+            self.assertEqual(
+                cancel["run_id"], core.runs[req["request_id"]]["run_id"]
+            )
+            self.assertEqual(len(core.cancels), 1)
+            await self._ack(core)
+            self.assertEqual(chat.open_runs, [])
+            self.assertIn("[cancelling]", out.getvalue())
+            self.assertIn("[cancelled]", out.getvalue())
+            self.assertEqual(out.getvalue().count("> "), 1)
+        finally:
+            await self._stop(chat, client, task, core)
+
+    @async_test()
+    async def test_ctrl_c_open_run_with_pending_steer_cancels_once(self) -> None:
+        core = FakeCore()
+        chat, client, out, task = await self._connected(core)
+        try:
+            first = chat.submit("first")
+            await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await asyncio.wait_for(first, 5)
+            self.assertEqual(chat.open_runs, ["run_1"])
+
+            core.steer_run_id = "run_1"
+            gate = asyncio.Event()
+            core.run_start_gate = gate
+            second = chat.submit("more")
+            await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await chat.interrupt()
+            cancel = await asyncio.wait_for(core.cancel_queue.get(), 5)
+            self.assertEqual(cancel["run_id"], "run_1")
+            await self._ack(core)
+            self.assertEqual(len(core.cancels), 1)
+            self.assertEqual(chat.open_runs, [])
+
+            gate.set()
+            await asyncio.wait_for(second, 5)
+            self.assertEqual(len(core.cancels), 1)
+            self.assertEqual(chat.open_runs, [])
+            self.assertEqual(out.getvalue().count("> "), 1)
+        finally:
+            await self._stop(chat, client, task, core)
+
+    @async_test()
+    async def test_steered_run_multiple_answers_tools_and_prompt(self) -> None:
+        core = FakeCore()
+        chat, client, out, task = await self._connected(core)
+        try:
+            first = chat.submit("first")
+            await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await asyncio.wait_for(first, 5)
+            self.assertEqual(chat.open_runs, ["run_1"])
+
+            core.steer_run_id = "run_1"
+            second = chat.submit("second")
+            req2 = await asyncio.wait_for(core.run_start_queue.get(), 5)
+            await asyncio.wait_for(second, 5)
+            self.assertEqual(chat.open_runs, ["run_1"])
+
+            await self._event(
+                core,
+                "tool.started",
+                {
+                    "call_id": "c1",
+                    "turn": 1,
+                    "tool": "demo.lookup",
+                    "arguments": {"service": "api"},
+                },
+                run_id="run_1",
+            )
+            await self._event(
+                core,
+                "tool.completed",
+                {
+                    "call_id": "c1",
+                    "turn": 1,
+                    "tool": "demo.lookup",
+                    "outcome": "ok",
+                    "text": "line1\nline2",
+                },
+                run_id="run_1",
+            )
+            await core.send_event(
+                "message.delta",
+                {"message_id": "m1", "turn": 1, "text": "First"},
+                run_id="run_1",
+                with_cursor=False,
+            )
+            await self._event(
+                core,
+                "message.completed",
+                {"message_id": "m1", "turn": 1, "text": "First answer"},
+                run_id="run_1",
+            )
+            await self._event(
+                core,
+                "run.steered",
+                {"request_id": req2["request_id"], "turn": 2},
+                run_id="run_1",
+            )
+            await core.send_event(
+                "message.delta",
+                {"message_id": "m2", "turn": 2, "text": "Second"},
+                run_id="run_1",
+                with_cursor=False,
+            )
+            await self._event(
+                core,
+                "message.completed",
+                {"message_id": "m2", "turn": 2, "text": "Second answer"},
+                run_id="run_1",
+            )
+            await self._event(
+                core, "run.completed", {"text": "Second answer"}, run_id="run_1"
+            )
+
+            rendered = out.getvalue()
+            self.assertIn("[tool] demo.lookup", rendered)
+            self.assertIn('{"service": "api"}', rendered)
+            self.assertIn("[tool] demo.lookup ok: line1\\nline2", rendered)
+            self.assertEqual(rendered.count("First answer"), 1)
+            self.assertEqual(rendered.count("Second answer"), 1)
+            self.assertEqual(
+                rendered.count("[steered] added to the running answer"), 1
+            )
+            self.assertEqual(rendered.count("> "), 1)
+            self.assertTrue(rendered.endswith("> "))
+            self.assertEqual(chat.open_runs, [])
+            self.assertIn("run_1", chat.finished_runs)
+        finally:
+            await self._stop(chat, client, task, core)
+
+
+class RealCoreSteerTests(unittest.TestCase):
+    @async_test(60)
+    async def test_cli_steer_with_real_core_and_fake_llm(self) -> None:
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from test_compact import (
+            CLI_TOKEN,
+            COMPACT_TOKEN,
+            CoreProcess,
+            FakeLlm,
+            find_core_binary,
+        )
+
+        core_bin = find_core_binary()
+        if core_bin is None:
+            self.skipTest("weftline binary not found")
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def handle(req: dict[str, Any]) -> dict[str, Any]:
+            if len(llm.requests) == 1:
+                first_started.set()
+                await release_first.wait()
+                return {"type": "text", "text": "FIRST-ANSWER"}
+            return {"type": "text", "text": "SECOND-ANSWER"}
+
+        llm = FakeLlm(handle)
+        await llm.start()
+        hook_client: WeftlineClient | None = None
+        hook_task: asyncio.Task | None = None
+        client: WeftlineClient | None = None
+        client_task: asyncio.Task | None = None
+        out = io.StringIO()
+        chat = Chat(None, "assistant", "default", out=out)
+        try:
+            with tempfile.TemporaryDirectory(prefix="weftline-cli-steer-") as tmp:
+                core = CoreProcess(
+                    core_bin,
+                    Path(tmp),
+                    llm_base_url=llm.base_url,
+                    hook_timeout="5s",
+                )
+                try:
+                    await core.start()
+                    hook_client = WeftlineClient(
+                        core.ws_url,
+                        COMPACT_TOKEN,
+                        "dummy-hook/0.1.0",
+                        hooks=["model.before"],
+                        on_hook=lambda params: asyncio.sleep(
+                            0, result={"action": "continue"}
+                        ),
+                        initial_backoff=0.01,
+                        max_backoff=0.05,
+                    )
+                    hook_task = asyncio.create_task(hook_client.run())
+                    await asyncio.wait_for(hook_client.wait_ready(), 10)
+
+                    client = WeftlineClient(
+                        core.ws_url,
+                        CLI_TOKEN,
+                        "cli/0.1.0",
+                        on_event=chat.on_event,
+                        initial_backoff=0.01,
+                        max_backoff=0.05,
+                    )
+                    chat.client = client
+                    await client.subscribe(chat.subscription, FILTER)
+                    client_task = asyncio.create_task(client.run())
+                    await asyncio.wait_for(client.wait_ready(), 10)
+
+                    first = chat.submit("first message")
+                    assert first is not None
+                    await asyncio.wait_for(first, 10)
+                    await asyncio.wait_for(first_started.wait(), 10)
+                    self.assertEqual(len(chat.open_runs), 1)
+                    run_id = chat.open_runs[0]
+                    self.assertNotIn("[steered]", out.getvalue())
+
+                    second = chat.submit("second message")
+                    assert second is not None
+                    await asyncio.wait_for(second, 10)
+                    self.assertEqual(chat.open_runs, [run_id])
+                    self.assertNotIn("[steered]", out.getvalue())
+
+                    release_first.set()
+
+                    async def finished() -> None:
+                        while (
+                            chat.open_runs
+                            or "SECOND-ANSWER" not in out.getvalue()
+                            or not out.getvalue().endswith("> ")
+                        ):
+                            await asyncio.sleep(0.01)
+
+                    await asyncio.wait_for(finished(), 20)
+                    rendered = out.getvalue()
+                    self.assertEqual(len(llm.requests), 2)
+                    self.assertEqual(
+                        rendered.count("[steered] added to the running answer"), 1
+                    )
+                    self.assertEqual(rendered.count("FIRST-ANSWER"), 1)
+                    self.assertEqual(rendered.count("SECOND-ANSWER"), 1)
+                    self.assertEqual(rendered.count("> "), 1)
+                    self.assertTrue(rendered.endswith("> "))
+                    second_messages = llm.requests[1].get("messages", [])
+                    self.assertTrue(
+                        any(
+                            m.get("role") == "user"
+                            and "second message" in str(m.get("content", ""))
+                            for m in second_messages
+                        )
+                    )
+                    self.assertTrue(
+                        any(
+                            m.get("role") == "assistant"
+                            and "FIRST-ANSWER" in str(m.get("content", ""))
+                            for m in second_messages
+                        )
+                    )
+                finally:
+                    await chat.stop()
+                    if client is not None and client_task is not None:
+                        await stop_client(client, client_task)
+                    if hook_client is not None and hook_task is not None:
+                        await hook_client.close()
+                        with contextlib.suppress(
+                            FatalError,
+                            ConnectionLost,
+                            asyncio.CancelledError,
+                            TimeoutError,
+                        ):
+                            await asyncio.wait_for(hook_task, 5)
+                    await core.stop()
+        finally:
+            await llm.stop()
 
 
 class ApprovalTests(unittest.TestCase):
