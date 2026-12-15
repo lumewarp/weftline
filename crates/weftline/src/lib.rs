@@ -1,4 +1,5 @@
-//! Weftline: an agent runtime whose behaviour is extended by out-of-process plugins.
+//! Weftline: the kernel of an agent harness. Whatever can live outside core without
+//! breaking a guarantee is an out-of-process plugin.
 //!
 //! `docs/protocol.md` is the specification. `types`, `settings` and `ports` are
 //! the contract between modules; every other module depends on those, not on

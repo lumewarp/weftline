@@ -1,18 +1,52 @@
 # Weftline
 
-Weftline is a general-purpose agent runtime written in Rust. Core manages the agent loop, durable SQLite state, tool permissions, hook execution, and event streaming. Out-of-process plugins connect over WebSocket/JSON-RPC, tools run over MCP (HTTP), and models use any OpenAI-compatible API.
+**Weftline is the kernel of an agent harness: everything that can be removed has been removed, and what is left is what breaks when you take it out.**
+
+A harness is everything around the model: the loop, tools, permissions, memory, sandbox, approvals, chat UI. Most of that is a matter of taste and can live outside. Weftline keeps the part that cannot, as one Rust binary with one SQLite file, and gives the rest four ways to plug in.
 
 ![Weftline Architecture](docs/assets/architecture.svg)
 
+## What Is in Core, and What Is Not
+
+One question decides: **can this be built outside core without breaking a guarantee?** If it can, it does not belong in core.
+
+| In core | What breaks without it |
+|---|---|
+| Agent loop and durable state | A crash loses a run, or repeats an action that already happened |
+| Tool allow-list and parameter binding | The model can reach tools, or pose as sessions, that it should not |
+| Hook gates, suspend and resume | What runs may differ from what was approved, or an approval is lost on restart |
+| Session ownership, ordering and limits | Conversations leak into each other, or two runs race in one session |
+| Event log | Plugins cannot catch up on what they missed |
+
+Everything else is a plugin: a separate process, in any language. It uses one or more of these:
+
+| Interface | A plugin uses it to | Transport |
+|---|---|---|
+| **Trigger** | Start or cancel a run | WebSocket / JSON-RPC, or one HTTP request |
+| **Subscribe** | Follow events and streamed text | WebSocket / JSON-RPC |
+| **Hook** | Add context, change arguments, block, or wait for a person | WebSocket / JSON-RPC |
+| **Tool** | Give the agent something to do | MCP over HTTP |
+
+The chat CLI, approval prompt, personality and user notes, skills, sandboxes, and web browser in [plugins/](plugins) are all built this way. They are working examples and can each be replaced; none of them gets special treatment from core.
+
 ## Core Guarantees
 
-- **Crash-safe resumption**: State transitions commit to SQLite before replying; restarting core resumes in-flight runs automatically.
-- **Session isolation**: Each conversation belongs exclusively to the plugin that created it.
-- **Tool allow-listing & parameter binding**: Agents only see configured tools; bound parameters (such as `core.session_id`) are injected by core and hidden from the model.
-- **Hook gates & mutations**: `run.before` and `tool.before` hooks can inject context, modify arguments, block calls, or suspend runs for external approval.
-- **Language-agnostic protocol**: Plugins only need WebSocket and JSON-RPC 2.0; tool-only integrations are standard MCP HTTP servers.
+- **Runs survive crashes.** State is committed to SQLite before core replies. After a restart, unfinished runs continue on their own.
+- **Unsafe actions are never repeated.** A tool call is recorded before it is sent. If core dies before the result arrives, an `unsafe` tool is not called again; the model is told that the outcome is unknown.
+- **What is approved is what runs.** Arguments are frozen before a gate sees them, and a suspended run waits in SQLite, not in memory.
+- **The model sees only what you list.** Bound parameters such as `core.session_id` are filled in by core and hidden from the model.
+- **Sessions are isolated.** A conversation belongs to the plugin that created it.
 
-This is Protocol v1. See [v1 Scope](#v1-scope) for current boundaries.
+## Where the Kernel Falls Short
+
+Some harness features still cannot be built as plugins. These are gaps in the interface:
+
+- **History is trimmed by core.** It sends the last `history_runs` runs and halves them if the model reports an overflow. A plugin cannot summarize or replace history, because `run.before` can only add text.
+- **Nothing can act before each model call.** `model.before` is reserved, so a plugin cannot cap spending per turn.
+- **A running run cannot be steered.** `when_busy: "steer"` is reserved.
+- **User input is text only.** Attachments through `/v1/blobs` are reserved.
+
+This is Protocol v1. See [v1 Scope](#v1-scope) for the other limits.
 
 ## Quick Start
 

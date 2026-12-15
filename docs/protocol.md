@@ -2,7 +2,7 @@
 
 > Status: Implemented specification. Features marked **Reserved** are not enabled in v1; using them returns `invalid` rather than silently falling back.
 
-Weftline core is a general-purpose agent runtime that manages the agent loop, durable state, tool permissions, and event log. Plugins connect out-of-process over WebSocket/JSON-RPC and MCP.
+Weftline core is the kernel of an agent harness. It keeps only what cannot be moved out without breaking a guarantee: the agent loop, durable state, tool permissions, scheduling, and the event log. Everything else is a plugin. Plugins connect out-of-process over WebSocket/JSON-RPC and MCP.
 
 ## 1. Four Integration Points
 
