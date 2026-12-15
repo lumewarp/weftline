@@ -127,3 +127,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 - Core internals (agent loop, LLM provider, storage backend) are extended in Rust rather than via plugins.
 
 See [docs/protocol.md](docs/protocol.md#12-out-of-scope-for-v1) for protocol-level boundaries.
+
+## License
+
+[MIT](LICENSE)
