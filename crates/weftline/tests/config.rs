@@ -483,23 +483,55 @@ plugins:
 }
 
 #[test]
-fn model_before_is_reserved() {
+fn model_before_mutate_accepted_and_gate_match_and_missing_permission_rejected() {
+    let dir = dir_with_prompt();
+    let settings = parse_in(
+        dir.path(),
+        r#"
+models:
+  main:
+    base_url: https://example.com/v1
+    model: m
+plugins:
+  compactor:
+    token: 0123456789abcdef
+    allow: ["hook:model.before"]
+agents:
+  assistant:
+    model: main
+    prompt: prompt.md
+    hooks:
+      - plugin: compactor
+        point: model.before
+        mode: mutate
+        timeout: 2s
+"#,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        settings.plugins["compactor"]
+            .hooks
+            .contains(&HookPoint::ModelBefore)
+    );
+    assert_eq!(settings.agents["assistant"].hooks.len(), 1);
+    assert_eq!(
+        settings.agents["assistant"].hooks[0].point,
+        HookPoint::ModelBefore
+    );
+    assert_eq!(settings.agents["assistant"].hooks[0].mode, HookMode::Mutate);
+
+    // `mode: gate` for `model.before` stays rejected as reserved.
     let text = err_text(
         r#"
+models:
+  main:
+    base_url: https://example.com/v1
+    model: m
 plugins:
   bot:
     token: 0123456789abcdef
     allow: ["hook:model.before"]
-"#,
-    );
-    assert!(text.contains("plugins.bot.allow.0"), "{text}");
-    assert!(text.contains("reserved"), "{text}");
-
-    let text = err_text(
-        r#"
-plugins:
-  bot:
-    token: 0123456789abcdef
 agents:
   assistant:
     model: main
@@ -510,8 +542,61 @@ agents:
         mode: gate
 "#,
     );
-    assert!(text.contains("agents.assistant.hooks.0.point"), "{text}");
+    assert!(text.contains("agents.assistant.hooks.0.mode"), "{text}");
     assert!(text.contains("reserved"), "{text}");
+
+    // `match` is not allowed on `model.before`.
+    let text = err_text(
+        r#"
+models:
+  main:
+    base_url: https://example.com/v1
+    model: m
+tools:
+  demo:
+    url: http://127.0.0.1:8000/mcp
+plugins:
+  bot:
+    token: 0123456789abcdef
+    allow: ["hook:model.before"]
+agents:
+  assistant:
+    model: main
+    prompt: prompt.md
+    tools:
+      demo.ping: {}
+    hooks:
+      - plugin: bot
+        point: model.before
+        mode: mutate
+        match: [demo.ping]
+"#,
+    );
+    assert!(text.contains("agents.assistant.hooks.0.match"), "{text}");
+
+    // Missing `hook:model.before` permission is rejected.
+    let text = err_text(
+        r#"
+models:
+  main:
+    base_url: https://example.com/v1
+    model: m
+plugins:
+  bot:
+    token: 0123456789abcdef
+    allow: ["hook:run.before"]
+agents:
+  assistant:
+    model: main
+    prompt: prompt.md
+    hooks:
+      - plugin: bot
+        point: model.before
+        mode: mutate
+"#,
+    );
+    assert!(text.contains("agents.assistant.hooks.0.plugin"), "{text}");
+    assert!(text.contains("permission"), "{text}");
 }
 
 #[test]

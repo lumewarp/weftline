@@ -1,7 +1,9 @@
 //! Implementation of [`crate::ports::HookRunner`].
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+mod read;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,22 +12,44 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::ports::{
-    HookCallError, HookRunner, PluginLink, RunBefore, RunBeforeData, Store, StoreError,
-    StoreResult, SuspendHook, ToolBefore, ToolBeforeData, to_value,
+    ApiError, HookCallError, HookRunner, ModelBefore, ModelBeforeData, PluginLink, RunBefore,
+    RunBeforeData, Store, StoreError, StoreResult, SuspendHook, ToolBefore, ToolBeforeData,
+    to_value,
 };
 use crate::settings::{Bind, HookSettings, OnFailure, Settings};
 use crate::types::{
-    CallId, Context, HookCall, HookDecision, HookId, HookMode, HookPoint, HookReply, HookSlot,
-    HookState, Injections, JsonObject, NamedText, QualifiedTool, Run, RunState, Timestamp,
-    ToolCall,
+    CallId, Context, HookCall, HookDecision, HookId, HookMode, HookPoint, HookReadEntry,
+    HookReadPage, HookReply, HookSlot, HookState, Injections, JsonObject, MessageId,
+    ModelBeforeReason, NamedText, PastRun, QualifiedTool, Run, RunState, SessionReplacement,
+    Timestamp, ToolCall, Usage,
 };
 
-/// Runs an agent's configured hooks for `run.before` and `tool.before`.
+struct OpenHookRead {
+    plugin: String,
+    entries: Arc<Vec<HookReadEntry>>,
+}
+
+struct OpenHookReadGuard {
+    open_reads: Arc<RwLock<HashMap<HookId, OpenHookRead>>>,
+    hook_id: HookId,
+}
+
+impl Drop for OpenHookReadGuard {
+    fn drop(&mut self) {
+        self.open_reads
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.hook_id);
+    }
+}
+
+/// Runs an agent's configured hooks for `run.before`, `model.before` and `tool.before`.
 #[derive(Clone)]
 pub struct Hooks {
     settings: Arc<Settings>,
     store: Arc<dyn Store>,
     link: Arc<dyn PluginLink>,
+    open_reads: Arc<RwLock<HashMap<HookId, OpenHookRead>>>,
 }
 
 impl Hooks {
@@ -34,6 +58,7 @@ impl Hooks {
             settings,
             store,
             link,
+            open_reads: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -98,6 +123,8 @@ impl Hooks {
         let slot = HookSlot {
             run_id: run.id.clone(),
             call_id: call_id.cloned(),
+            turn_number: None,
+            reason: None,
             plugin: hook.plugin.clone(),
             point,
             mode: HookMode::Gate,
@@ -237,6 +264,8 @@ impl HookRunner for Hooks {
                 let slot = HookSlot {
                     run_id: state.run.id.clone(),
                     call_id: None,
+                    turn_number: None,
+                    reason: None,
                     plugin: hook.plugin.clone(),
                     point: HookPoint::RunBefore,
                     mode: HookMode::Mutate,
@@ -307,6 +336,169 @@ impl HookRunner for Hooks {
         }
     }
 
+    async fn model_before(
+        &self,
+        state: &RunState,
+        turn_number: u32,
+        reason: ModelBeforeReason,
+        history: &[PastRun],
+        usage: Option<Usage>,
+    ) -> StoreResult<ModelBefore> {
+        let agent = self
+            .settings
+            .agents
+            .get(&state.run.agent)
+            .ok_or(StoreError::NotFound)?;
+
+        let mutates: Vec<&HookSettings> = agent
+            .hooks
+            .iter()
+            .filter(|h| h.point == HookPoint::ModelBefore && h.mode == HookMode::Mutate)
+            .collect();
+
+        let mut current_replacement = self.store.session_replacement(&state.run.session).await?;
+        let mut replaced_any = false;
+
+        for hook in &mutates {
+            let slot = HookSlot {
+                run_id: state.run.id.clone(),
+                call_id: None,
+                turn_number: Some(turn_number),
+                reason: Some(reason),
+                plugin: hook.plugin.clone(),
+                point: HookPoint::ModelBefore,
+                mode: HookMode::Mutate,
+            };
+            let record = self.store.open_hook(&slot).await?;
+            if matches!(record.state, HookState::Resolved(_)) {
+                continue;
+            }
+
+            let snapshot = read::build_conversation_snapshot(
+                history,
+                state,
+                current_replacement.as_ref(),
+                agent,
+            );
+            let data = to_value(&ModelBeforeData {
+                turn: turn_number,
+                reason,
+                usage,
+                conversation: &snapshot.conversation,
+            });
+            let call = self.build_call(
+                record.id.clone(),
+                HookPoint::ModelBefore,
+                HookMode::Mutate,
+                &state.run,
+                hook,
+                data,
+            );
+
+            // Expose the exact conversation snapshot to `hook.read` only while
+            // this call is open and unanswered. Dropping the guard revokes access
+            // on answer, timeout, or run cancellation.
+            self.open_reads
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    record.id.clone(),
+                    OpenHookRead {
+                        plugin: hook.plugin.clone(),
+                        entries: Arc::new(snapshot.entries),
+                    },
+                );
+            let read_guard = OpenHookReadGuard {
+                open_reads: Arc::clone(&self.open_reads),
+                hook_id: record.id.clone(),
+            };
+
+            let reply = self.link.call_hook(&hook.plugin, call, hook.timeout).await;
+            drop(read_guard);
+
+            enum Outcome {
+                Continue,
+                Replace(SessionReplacement),
+                Failed(FailureKind),
+            }
+
+            let outcome = match reply {
+                Ok(HookReply::Continue) => Outcome::Continue,
+                Ok(HookReply::Modify { data }) => {
+                    match parse_model_before_modify(data, &snapshot.targets, hook.max_added_bytes) {
+                        Ok(rep) => Outcome::Replace(rep),
+                        Err(kind) => Outcome::Failed(kind),
+                    }
+                }
+                Ok(HookReply::Block { .. } | HookReply::Suspend { .. }) => {
+                    Outcome::Failed(FailureKind::UnexpectedAction)
+                }
+                Err(HookCallError::Timeout) => Outcome::Failed(FailureKind::Timeout),
+                Err(HookCallError::Invalid(_)) => Outcome::Failed(FailureKind::InvalidReply),
+            };
+
+            match outcome {
+                Outcome::Continue => {
+                    self.store.finish_model_before(&record.id, None).await?;
+                }
+                Outcome::Replace(rep) => {
+                    self.store
+                        .finish_model_before(&record.id, Some(&rep))
+                        .await?;
+                    current_replacement = Some(rep);
+                    replaced_any = true;
+                }
+                Outcome::Failed(kind) => {
+                    tracing::warn!(
+                        plugin = %hook.plugin,
+                        point = ?hook.point,
+                        mode = ?hook.mode,
+                        hook_id = %record.id,
+                        failure = kind.as_str(),
+                        on_failure = ?hook.on_failure,
+                        "mutate hook failed",
+                    );
+                    if hook.on_failure == OnFailure::Block {
+                        // Do not mark answered: after a crash before the block is stored,
+                        // an answered mark would skip this hook and let the run through.
+                        return Ok(ModelBefore::Blocked {
+                            reason: failure_reason(&hook.plugin, kind),
+                        });
+                    }
+                    self.store.finish_model_before(&record.id, None).await?;
+                }
+            }
+        }
+
+        Ok(ModelBefore::Proceed {
+            replacement: current_replacement,
+            replaced_any,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        plugin: &str,
+        hook_id: &HookId,
+        after: Option<&str>,
+        max_message_bytes: usize,
+    ) -> Result<HookReadPage, ApiError> {
+        let entries = {
+            let guard = self
+                .open_reads
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(open) = guard.get(hook_id) else {
+                return Err(ApiError::NotFound);
+            };
+            if open.plugin != plugin {
+                return Err(ApiError::NotFound);
+            }
+            Arc::clone(&open.entries)
+        };
+        read::paginate_entries(&entries, after, max_message_bytes)
+    }
+
     async fn tool_before(
         &self,
         run: &Run,
@@ -349,6 +541,8 @@ impl HookRunner for Hooks {
                 let slot = HookSlot {
                     run_id: run.id.clone(),
                     call_id: Some(call.id.clone()),
+                    turn_number: None,
+                    reason: None,
                     plugin: hook.plugin.clone(),
                     point: HookPoint::ToolBefore,
                     mode: HookMode::Mutate,
@@ -540,4 +734,34 @@ fn apply_tool_before_modify(
         }
     }
     Ok(new_args)
+}
+
+#[derive(Deserialize)]
+struct ModelBeforeModify {
+    replace_through: String,
+    text: String,
+}
+
+fn parse_model_before_modify(
+    data: Value,
+    targets: &HashMap<String, (i64, u32)>,
+    max_added_bytes: usize,
+) -> Result<SessionReplacement, FailureKind> {
+    if !data.is_object() {
+        return Err(FailureKind::InvalidData);
+    }
+    let parsed: ModelBeforeModify =
+        serde_json::from_value(data).map_err(|_| FailureKind::InvalidData)?;
+    let Some(&(through_run_seq, through_turn_number)) = targets.get(&parsed.replace_through) else {
+        return Err(FailureKind::InvalidData);
+    };
+    if parsed.text.len() > max_added_bytes {
+        return Err(FailureKind::SizeLimitExceeded);
+    }
+    Ok(SessionReplacement {
+        through_message_id: MessageId(parsed.replace_through),
+        through_run_seq,
+        through_turn_number,
+        text: parsed.text,
+    })
 }

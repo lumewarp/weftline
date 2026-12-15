@@ -360,8 +360,32 @@ pub enum ToolOutcome {
 /// One finished run as the model sees it later.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PastRun {
+    pub id: RunId,
+    pub seq: i64,
     pub input: Vec<InputPart>,
     pub turns: Vec<Turn>,
+}
+
+/// Stored conversation replacement for a session, set by a `model.before` hook.
+///
+/// `Debug` omits the replacement text so conversation content never leaks into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionReplacement {
+    pub through_message_id: MessageId,
+    pub through_run_seq: i64,
+    pub through_turn_number: u32,
+    pub text: String,
+}
+
+impl fmt::Debug for SessionReplacement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionReplacement")
+            .field("through_message_id", &self.through_message_id)
+            .field("through_run_seq", &self.through_run_seq)
+            .field("through_turn_number", &self.through_turn_number)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
 }
 
 // ---------------------------------------------------------------- LLM
@@ -441,8 +465,26 @@ pub struct Usage {
 pub enum HookPoint {
     #[serde(rename = "run.before")]
     RunBefore,
+    #[serde(rename = "model.before")]
+    ModelBefore,
     #[serde(rename = "tool.before")]
     ToolBefore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelBeforeReason {
+    Turn,
+    TooLong,
+}
+
+impl ModelBeforeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::TooLong => "too_long",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -456,11 +498,70 @@ pub enum HookMode {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HookSlot {
     pub run_id: RunId,
-    /// `None` for `run.before`.
+    /// `None` for `run.before` and `model.before`.
     pub call_id: Option<CallId>,
+    /// 1-based turn number for `model.before`; `None` for other points.
+    pub turn_number: Option<u32>,
+    /// Reason for `model.before`; `None` for other points.
+    pub reason: Option<ModelBeforeReason>,
     pub plugin: String,
     pub point: HookPoint,
     pub mode: HookMode,
+}
+
+/// One model reply entry in `model.before` `data.conversation`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConversationReplySummary {
+    pub message_id: MessageId,
+    pub run_id: RunId,
+    pub bytes: usize,
+}
+
+/// One entry in a `hook.read` response page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HookReadEntry {
+    Replacement {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
+    },
+    Input {
+        run_id: RunId,
+        input: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
+    },
+    Reply {
+        run_id: RunId,
+        message_id: MessageId,
+        text: String,
+        tool_calls: Vec<HookReadToolCall>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
+    },
+    ToolResult {
+        run_id: RunId,
+        message_id: MessageId,
+        call_id: CallId,
+        outcome: ToolOutcome,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HookReadToolCall {
+    pub call_id: CallId,
+    pub tool: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HookReadPage {
+    pub entries: Vec<HookReadEntry>,
+    pub next: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

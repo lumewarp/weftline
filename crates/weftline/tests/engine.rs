@@ -396,6 +396,30 @@ impl PassThroughHooks {
 
 #[async_trait]
 impl HookRunner for PassThroughHooks {
+    async fn model_before(
+        &self,
+        _state: &RunState,
+        _turn_number: u32,
+        _reason: weftline::types::ModelBeforeReason,
+        _history: &[PastRun],
+        _usage: Option<weftline::types::Usage>,
+    ) -> StoreResult<weftline::ports::ModelBefore> {
+        Ok(weftline::ports::ModelBefore::Proceed {
+            replacement: None,
+            replaced_any: false,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
         let inj = state.injections.clone().unwrap_or_default();
         self.store.freeze_injections(&state.run.id, &inj).await?;
@@ -756,6 +780,30 @@ struct BlockSpecificToolHooks {
 
 #[async_trait]
 impl HookRunner for BlockSpecificToolHooks {
+    async fn model_before(
+        &self,
+        _state: &RunState,
+        _turn_number: u32,
+        _reason: weftline::types::ModelBeforeReason,
+        _history: &[PastRun],
+        _usage: Option<weftline::types::Usage>,
+    ) -> StoreResult<weftline::ports::ModelBefore> {
+        Ok(weftline::ports::ModelBefore::Proceed {
+            replacement: None,
+            replaced_any: false,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
         let inj = state.injections.clone().unwrap_or_default();
         self.store.freeze_injections(&state.run.id, &inj).await?;
@@ -985,6 +1033,30 @@ struct BlockRunBeforeHooks;
 
 #[async_trait]
 impl HookRunner for BlockRunBeforeHooks {
+    async fn model_before(
+        &self,
+        _state: &RunState,
+        _turn_number: u32,
+        _reason: weftline::types::ModelBeforeReason,
+        _history: &[PastRun],
+        _usage: Option<weftline::types::Usage>,
+    ) -> StoreResult<weftline::ports::ModelBefore> {
+        Ok(weftline::ports::ModelBefore::Proceed {
+            replacement: None,
+            replaced_any: false,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
     async fn run_before(&self, _state: &RunState) -> StoreResult<RunBefore> {
         Ok(RunBefore::Blocked {
             reason: "quota exceeded".to_owned(),
@@ -1071,6 +1143,30 @@ impl SuspendingGateHooks {
 
 #[async_trait]
 impl HookRunner for SuspendingGateHooks {
+    async fn model_before(
+        &self,
+        _state: &RunState,
+        _turn_number: u32,
+        _reason: weftline::types::ModelBeforeReason,
+        _history: &[PastRun],
+        _usage: Option<weftline::types::Usage>,
+    ) -> StoreResult<weftline::ports::ModelBefore> {
+        Ok(weftline::ports::ModelBefore::Proceed {
+            replacement: None,
+            replaced_any: false,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
         let inj = state.injections.clone().unwrap_or_default();
         self.store.freeze_injections(&state.run.id, &inj).await?;
@@ -1078,6 +1174,8 @@ impl HookRunner for SuspendingGateHooks {
             let slot = HookSlot {
                 run_id: state.run.id.clone(),
                 call_id: None,
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::RunBefore,
                 mode: HookMode::Gate,
@@ -1118,6 +1216,8 @@ impl HookRunner for SuspendingGateHooks {
             let slot = HookSlot {
                 run_id: run.id.clone(),
                 call_id: Some(call.id.clone()),
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::ToolBefore,
                 mode: HookMode::Gate,
@@ -1286,12 +1386,29 @@ impl Store for FlakyExpiryStore {
     async fn load_run_images(
         &self,
         run_id: &RunId,
+        min_turn: u32,
         max_images: usize,
         max_bytes: usize,
     ) -> StoreResult<weftline::types::RunImages> {
         self.inner
-            .load_run_images(run_id, max_images, max_bytes)
+            .load_run_images(run_id, min_turn, max_images, max_bytes)
             .await
+    }
+    async fn session_replacement(
+        &self,
+        session: &SessionKey,
+    ) -> StoreResult<Option<weftline::types::SessionReplacement>> {
+        self.inner.session_replacement(session).await
+    }
+    async fn latest_session_usage(&self, run: &Run) -> StoreResult<Option<weftline::types::Usage>> {
+        self.inner.latest_session_usage(run).await
+    }
+    async fn finish_model_before(
+        &self,
+        hook_id: &HookId,
+        replacement: Option<&weftline::types::SessionReplacement>,
+    ) -> StoreResult<()> {
+        self.inner.finish_model_before(hook_id, replacement).await
     }
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {
         self.inner.freeze_injections(run_id, injections).await
@@ -1480,6 +1597,8 @@ async fn run_expiry_notices_earlier_expiry_and_survives_errors() {
             .open_hook(&HookSlot {
                 run_id: run2.id.clone(),
                 call_id: None,
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::RunBefore,
                 mode: HookMode::Gate,
@@ -1784,6 +1903,30 @@ struct InjectingHooks {
 
 #[async_trait]
 impl HookRunner for InjectingHooks {
+    async fn model_before(
+        &self,
+        _state: &RunState,
+        _turn_number: u32,
+        _reason: weftline::types::ModelBeforeReason,
+        _history: &[PastRun],
+        _usage: Option<weftline::types::Usage>,
+    ) -> StoreResult<weftline::ports::ModelBefore> {
+        Ok(weftline::ports::ModelBefore::Proceed {
+            replacement: None,
+            replaced_any: false,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
         self.store
             .freeze_injections(&state.run.id, &self.injections)
@@ -1913,6 +2056,8 @@ async fn cancel_waiting_states_immediately() {
             .open_hook(&HookSlot {
                 run_id: r_s.run_id.clone(),
                 call_id: None,
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::RunBefore,
                 mode: HookMode::Gate,
@@ -1939,6 +2084,8 @@ async fn cancel_waiting_states_immediately() {
             .open_hook(&HookSlot {
                 run_id: r_r.run_id.clone(),
                 call_id: None,
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::RunBefore,
                 mode: HookMode::Gate,
@@ -2093,6 +2240,30 @@ struct BlockingHooks {
 
 #[async_trait]
 impl HookRunner for BlockingHooks {
+    async fn model_before(
+        &self,
+        _state: &RunState,
+        _turn_number: u32,
+        _reason: weftline::types::ModelBeforeReason,
+        _history: &[PastRun],
+        _usage: Option<weftline::types::Usage>,
+    ) -> StoreResult<weftline::ports::ModelBefore> {
+        Ok(weftline::ports::ModelBefore::Proceed {
+            replacement: None,
+            replaced_any: false,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
         if self.block_point == HookPoint::RunBefore {
             self.entered.notify_one();
@@ -2426,12 +2597,29 @@ impl Store for DelayedCreateRunStore {
     async fn load_run_images(
         &self,
         run_id: &RunId,
+        min_turn: u32,
         max_images: usize,
         max_bytes: usize,
     ) -> StoreResult<weftline::types::RunImages> {
         self.inner
-            .load_run_images(run_id, max_images, max_bytes)
+            .load_run_images(run_id, min_turn, max_images, max_bytes)
             .await
+    }
+    async fn session_replacement(
+        &self,
+        session: &SessionKey,
+    ) -> StoreResult<Option<weftline::types::SessionReplacement>> {
+        self.inner.session_replacement(session).await
+    }
+    async fn latest_session_usage(&self, run: &Run) -> StoreResult<Option<weftline::types::Usage>> {
+        self.inner.latest_session_usage(run).await
+    }
+    async fn finish_model_before(
+        &self,
+        hook_id: &HookId,
+        replacement: Option<&weftline::types::SessionReplacement>,
+    ) -> StoreResult<()> {
+        self.inner.finish_model_before(hook_id, replacement).await
     }
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {
         self.inner.freeze_injections(run_id, injections).await
@@ -2606,6 +2794,30 @@ struct RaceCancelOnSuspendHooks {
 
 #[async_trait]
 impl HookRunner for RaceCancelOnSuspendHooks {
+    async fn model_before(
+        &self,
+        _state: &RunState,
+        _turn_number: u32,
+        _reason: weftline::types::ModelBeforeReason,
+        _history: &[PastRun],
+        _usage: Option<weftline::types::Usage>,
+    ) -> StoreResult<weftline::ports::ModelBefore> {
+        Ok(weftline::ports::ModelBefore::Proceed {
+            replacement: None,
+            replaced_any: false,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
         let inj = state.injections.clone().unwrap_or_default();
         self.store.freeze_injections(&state.run.id, &inj).await?;
@@ -2614,6 +2826,8 @@ impl HookRunner for RaceCancelOnSuspendHooks {
             .open_hook(&HookSlot {
                 run_id: state.run.id.clone(),
                 call_id: None,
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::RunBefore,
                 mode: HookMode::Gate,
@@ -2794,12 +3008,29 @@ impl Store for FaultyDbStore {
     async fn load_run_images(
         &self,
         run_id: &RunId,
+        min_turn: u32,
         max_images: usize,
         max_bytes: usize,
     ) -> StoreResult<weftline::types::RunImages> {
         self.inner
-            .load_run_images(run_id, max_images, max_bytes)
+            .load_run_images(run_id, min_turn, max_images, max_bytes)
             .await
+    }
+    async fn session_replacement(
+        &self,
+        session: &SessionKey,
+    ) -> StoreResult<Option<weftline::types::SessionReplacement>> {
+        self.inner.session_replacement(session).await
+    }
+    async fn latest_session_usage(&self, run: &Run) -> StoreResult<Option<weftline::types::Usage>> {
+        self.inner.latest_session_usage(run).await
+    }
+    async fn finish_model_before(
+        &self,
+        hook_id: &HookId,
+        replacement: Option<&weftline::types::SessionReplacement>,
+    ) -> StoreResult<()> {
+        self.inner.finish_model_before(hook_id, replacement).await
     }
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()> {
         self.inner.freeze_injections(run_id, injections).await
@@ -3310,13 +3541,36 @@ impl Store for CountingAbortStore {
     async fn load_run_images(
         &self,
         run_id: &RunId,
+        min_turn: u32,
         max_images: usize,
         max_bytes: usize,
     ) -> StoreResult<weftline::types::RunImages> {
         let r = self
             .inner
-            .load_run_images(run_id, max_images, max_bytes)
+            .load_run_images(run_id, min_turn, max_images, max_bytes)
             .await;
+        self.after_call().await;
+        r
+    }
+    async fn session_replacement(
+        &self,
+        session: &SessionKey,
+    ) -> StoreResult<Option<weftline::types::SessionReplacement>> {
+        let r = self.inner.session_replacement(session).await;
+        self.after_call().await;
+        r
+    }
+    async fn latest_session_usage(&self, run: &Run) -> StoreResult<Option<weftline::types::Usage>> {
+        let r = self.inner.latest_session_usage(run).await;
+        self.after_call().await;
+        r
+    }
+    async fn finish_model_before(
+        &self,
+        hook_id: &HookId,
+        replacement: Option<&weftline::types::SessionReplacement>,
+    ) -> StoreResult<()> {
+        let r = self.inner.finish_model_before(hook_id, replacement).await;
         self.after_call().await;
         r
     }
@@ -3527,6 +3781,30 @@ struct ApprovalForUnsafeHooks {
 
 #[async_trait]
 impl HookRunner for ApprovalForUnsafeHooks {
+    async fn model_before(
+        &self,
+        _state: &RunState,
+        _turn_number: u32,
+        _reason: weftline::types::ModelBeforeReason,
+        _history: &[PastRun],
+        _usage: Option<weftline::types::Usage>,
+    ) -> StoreResult<weftline::ports::ModelBefore> {
+        Ok(weftline::ports::ModelBefore::Proceed {
+            replacement: None,
+            replaced_any: false,
+        })
+    }
+
+    fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
+
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
         let inj = state.injections.clone().unwrap_or_default();
         self.store.freeze_injections(&state.run.id, &inj).await?;
@@ -3550,6 +3828,8 @@ impl HookRunner for ApprovalForUnsafeHooks {
             let slot = HookSlot {
                 run_id: run.id.clone(),
                 call_id: Some(call.id.clone()),
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::ToolBefore,
                 mode: HookMode::Gate,
@@ -4124,6 +4404,30 @@ mod between_steps {
 
     #[async_trait]
     impl HookRunner for SuspendThenPanicHooks {
+        async fn model_before(
+            &self,
+            _state: &RunState,
+            _turn_number: u32,
+            _reason: weftline::types::ModelBeforeReason,
+            _history: &[PastRun],
+            _usage: Option<weftline::types::Usage>,
+        ) -> StoreResult<weftline::ports::ModelBefore> {
+            Ok(weftline::ports::ModelBefore::Proceed {
+                replacement: None,
+                replaced_any: false,
+            })
+        }
+
+        fn read_hook(
+            &self,
+            _plugin: &str,
+            _hook_id: &HookId,
+            _after: Option<&str>,
+            _max_message_bytes: usize,
+        ) -> Result<weftline::types::HookReadPage, ApiError> {
+            Err(ApiError::NotFound)
+        }
+
         async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore> {
             let injections = state.injections.clone().unwrap_or_default();
             self.store
@@ -4148,6 +4452,8 @@ mod between_steps {
             let slot = HookSlot {
                 run_id: run.id.clone(),
                 call_id: Some(call.id.clone()),
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::ToolBefore,
                 mode: HookMode::Gate,
@@ -4257,6 +4563,8 @@ mod between_steps {
             let slot = HookSlot {
                 run_id: run.id.clone(),
                 call_id: Some(call.id.clone()),
+                turn_number: None,
+                reason: None,
                 plugin: "approval".to_owned(),
                 point: HookPoint::ToolBefore,
                 mode: HookMode::Gate,
@@ -4608,6 +4916,565 @@ mod between_steps {
                 ]
             );
             let _ = r1;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn model_before_replacements_exact_messages_persistence_reset_and_isolation() {
+        use std::sync::Mutex as StdMutex;
+        use weftline::hooks::Hooks;
+        use weftline::ports::{HookCallError, PluginLink};
+        use weftline::settings::{HookSettings, OnFailure, PluginSettings, Secret};
+        use weftline::types::{ChatMessage, HookCall, HookReply, ToolImage, Usage};
+
+        struct ScriptedModelBeforeLink {
+            handler: StdMutex<Box<dyn FnMut(HookCall) -> HookReply + Send>>,
+            calls: StdMutex<Vec<HookCall>>,
+        }
+        impl ScriptedModelBeforeLink {
+            fn new(f: impl FnMut(HookCall) -> HookReply + Send + 'static) -> Arc<Self> {
+                Arc::new(Self {
+                    handler: StdMutex::new(Box::new(f)),
+                    calls: StdMutex::new(Vec::new()),
+                })
+            }
+            fn calls(&self) -> Vec<HookCall> {
+                self.calls.lock().unwrap().clone()
+            }
+        }
+        #[async_trait]
+        impl PluginLink for ScriptedModelBeforeLink {
+            async fn call_hook(
+                &self,
+                _plugin: &str,
+                call: HookCall,
+                _timeout: Duration,
+            ) -> Result<HookReply, HookCallError> {
+                self.calls.lock().unwrap().push(call.clone());
+                let mut f = self.handler.lock().unwrap();
+                Ok(f(call))
+            }
+        }
+
+        with_timeout(async {
+            let (dir, store) = open_store().await;
+            let db_path = dir.path().join("weftline.db");
+
+            let mut settings = default_settings();
+            settings.models.get_mut("main").unwrap().vision = true;
+            settings.plugins.insert(
+                "compactor".into(),
+                PluginSettings {
+                    token: Secret::new("tok-compactor-1234"),
+                    can_trigger: false,
+                    can_subscribe: false,
+                    hooks: [HookPoint::ModelBefore].into_iter().collect(),
+                    agents: Default::default(),
+                    observe: Default::default(),
+                    context: Default::default(),
+                },
+            );
+            settings
+                .agents
+                .get_mut("bot")
+                .unwrap()
+                .hooks
+                .push(HookSettings {
+                    plugin: "compactor".into(),
+                    point: HookPoint::ModelBefore,
+                    mode: HookMode::Mutate,
+                    match_tools: None,
+                    timeout: Duration::from_secs(5),
+                    on_failure: OnFailure::Block,
+                    max_added_bytes: 32 * 1024,
+                });
+            let settings = Arc::new(settings);
+
+            let llm = FakeLlm::new();
+            // Run 1: turn 1 calls tool, turn 2 answers "r1-final".
+            llm.push_reply(ChatReply {
+                text: Some("r1-t1".into()),
+                reasoning: None,
+                calls: vec![ModelToolCall {
+                    id: "c1".into(),
+                    name: "srv__safe".into(),
+                    arguments: r#"{"item":"a"}"#.into(),
+                }],
+                usage: Some(Usage {
+                    prompt_tokens: Some(10),
+                    completion_tokens: Some(5),
+                    cached_tokens: None,
+                    reasoning_tokens: None,
+                }),
+            });
+            llm.push_reply(ChatReply {
+                text: Some("r1-final".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: Some(Usage {
+                    prompt_tokens: Some(20),
+                    completion_tokens: Some(6),
+                    cached_tokens: None,
+                    reasoning_tokens: None,
+                }),
+            });
+
+            // Run 2: turn 1 calls tool (returning an image), turn 2 calls tool, turn 3 finishes.
+            llm.push_reply(ChatReply {
+                text: Some("r2-t1".into()),
+                reasoning: None,
+                calls: vec![ModelToolCall {
+                    id: "c2".into(),
+                    name: "srv__safe".into(),
+                    arguments: r#"{"item":"img"}"#.into(),
+                }],
+                usage: None,
+            });
+            llm.push_reply(ChatReply {
+                text: Some("r2-t2".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+
+            // Run 3 (after store reopen): single reply.
+            llm.push_reply(ChatReply {
+                text: Some("r3-final".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+
+            // Run 4 (other session): single reply.
+            llm.push_reply(ChatReply {
+                text: Some("other-final".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+
+            // Run 5 (after session.reset): single reply.
+            llm.push_reply(ChatReply {
+                text: Some("post-reset".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+
+            let tools = FakeTools::new(FakeTools::default_specs());
+            let png = ToolImage {
+                mime_type: "image/png".into(),
+                data: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1],
+            };
+            let png_clone = png.clone();
+            tools.set_handler(move |inv, _| {
+                let png = png_clone.clone();
+                async move {
+                    if inv.arguments.get("item").and_then(Value::as_str) == Some("img") {
+                        ToolResult {
+                            outcome: ToolOutcome::Ok,
+                            text: "[image image/png]".into(),
+                            images: vec![png],
+                        }
+                    } else {
+                        ToolResult::text(ToolOutcome::Ok, "tool-ok")
+                    }
+                }
+            });
+
+            let step = StdMutex::new(0usize);
+            let link = ScriptedModelBeforeLink::new(move |call| {
+                let mut n = step.lock().unwrap();
+                *n += 1;
+                let conv = call.data["conversation"].as_array().unwrap();
+                match *n {
+                    // Run 1 turn 1 & turn 2: continue.
+                    1 | 2 => HookReply::Continue,
+                    // Run 2 turn 1: replace middle of earlier run (turn 1 of Run 1 only!).
+                    3 => {
+                        let first_msg = conv[0]["message_id"].as_str().unwrap().to_owned();
+                        HookReply::Modify {
+                            data: serde_json::json!({
+                                "replace_through": first_msg,
+                                "text": "Summary of R1T1",
+                            }),
+                        }
+                    }
+                    // Run 2 turn 2: replace through current run's turn 1 (conv has R1T2 and R2T1).
+                    4 => {
+                        assert_eq!(conv.len(), 2);
+                        let cur_t1_msg = conv[1]["message_id"].as_str().unwrap().to_owned();
+                        HookReply::Modify {
+                            data: serde_json::json!({
+                                "replace_through": cur_t1_msg,
+                                "text": "Summary through R2T1",
+                            }),
+                        }
+                    }
+                    // Run 3 (after reopen): replace with empty text through R2T2.
+                    5 => {
+                        let r2_t2_msg = conv[0]["message_id"].as_str().unwrap().to_owned();
+                        HookReply::Modify {
+                            data: serde_json::json!({
+                                "replace_through": r2_t2_msg,
+                                "text": "",
+                            }),
+                        }
+                    }
+                    _ => HookReply::Continue,
+                }
+            });
+
+            let hooks: Arc<dyn HookRunner> =
+                Arc::new(Hooks::new(settings.clone(), store.clone(), link.clone()));
+            let sched = FakeScheduler::new();
+            let (engine, _) = build_engine(
+                (*settings).clone(),
+                store.clone(),
+                llm.clone(),
+                tools.clone(),
+                hooks,
+                sched.clone(),
+            );
+
+            // Execute Run 1.
+            engine
+                .start_run(new_run_req("rep-1", Some("s-rep"), "r1-input"))
+                .await
+                .unwrap();
+            let run1 = sched.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine.execute(run1, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+
+            // Execute Run 2.
+            engine
+                .start_run(new_run_req("rep-2", Some("s-rep"), "r2-input"))
+                .await
+                .unwrap();
+            let run2 = sched.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine.execute(run2, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+
+            let reqs = llm.requests();
+            // Request 2 (index 2) is Run 2 turn 1: R1T1 replaced by "Summary of R1T1", R1T2 kept, current input kept!
+            assert_eq!(
+                reqs[2].messages,
+                vec![
+                    ChatMessage::System("You are a helpful bot.".into()),
+                    ChatMessage::User("Summary of R1T1".into()),
+                    ChatMessage::Assistant {
+                        text: Some("r1-final".into()),
+                        reasoning: None,
+                        calls: Vec::new(),
+                    },
+                    ChatMessage::User("r2-input".into()),
+                ]
+            );
+            // Request 3 (index 3) is Run 2 turn 2: R2T1 replaced by "Summary through R2T1",
+            // current run's own input STILL present, and R2T1's image NOT sent!
+            assert_eq!(
+                reqs[3].messages,
+                vec![
+                    ChatMessage::System("You are a helpful bot.".into()),
+                    ChatMessage::User("Summary through R2T1\n\nr2-input".into()),
+                ]
+            );
+            assert!(
+                !reqs[3]
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, ChatMessage::UserImages { .. })),
+                "replaced turn's images must not be sent"
+            );
+
+            // Simulate restart: reopen SqliteStore on same DB and build a new Engine.
+            drop(engine);
+            drop(store);
+            let store2 = Arc::new(SqliteStore::open(&db_path).await.unwrap());
+            let hooks2: Arc<dyn HookRunner> =
+                Arc::new(Hooks::new(settings.clone(), store2.clone(), link.clone()));
+            let sched2 = FakeScheduler::new();
+            let (engine2, _) = build_engine(
+                (*settings).clone(),
+                store2.clone(),
+                llm.clone(),
+                tools.clone(),
+                hooks2,
+                sched2.clone(),
+            );
+
+            // Execute Run 3: hook replaces through R2T2 with empty text `""` -> only system + current input!
+            engine2
+                .start_run(new_run_req("rep-3", Some("s-rep"), "r3-input"))
+                .await
+                .unwrap();
+            let run3 = sched2.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine2.execute(run3, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let reqs = llm.requests();
+            assert_eq!(
+                reqs[4].messages,
+                vec![
+                    ChatMessage::System("You are a helpful bot.".into()),
+                    ChatMessage::User("r3-input".into()),
+                ]
+            );
+
+            // Another session is NOT affected by `s-rep`'s replacement.
+            engine2
+                .start_run(new_run_req("rep-other", Some("s-other"), "other-input"))
+                .await
+                .unwrap();
+            let run4 = sched2.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine2.execute(run4, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let reqs = llm.requests();
+            assert_eq!(
+                reqs[5].messages,
+                vec![
+                    ChatMessage::System("You are a helpful bot.".into()),
+                    ChatMessage::User("other-input".into()),
+                ]
+            );
+
+            // Reset `s-rep`: clears replacement and history!
+            engine2
+                .reset_session(&SessionKey {
+                    plugin: "discord".into(),
+                    name: "s-rep".into(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                store2
+                    .session_replacement(&SessionKey {
+                        plugin: "discord".into(),
+                        name: "s-rep".into(),
+                    })
+                    .await
+                    .unwrap(),
+                None
+            );
+
+            engine2
+                .start_run(new_run_req("rep-5", Some("s-rep"), "post-reset-input"))
+                .await
+                .unwrap();
+            let run5 = sched2.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine2.execute(run5, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let reqs = llm.requests();
+            assert_eq!(
+                reqs[6].messages,
+                vec![
+                    ChatMessage::System("You are a helpful bot.".into()),
+                    ChatMessage::User("post-reset-input".into()),
+                ]
+            );
+            assert!(link.calls().len() >= 5);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn model_before_overflow_too_long_retry_halving_and_context_too_long() {
+        use std::sync::Mutex as StdMutex;
+        use weftline::hooks::Hooks;
+        use weftline::ports::{HookCallError, PluginLink};
+        use weftline::settings::{HookSettings, OnFailure, PluginSettings, Secret};
+        use weftline::types::{HookCall, HookReply};
+
+        struct OverflowLink {
+            handler: StdMutex<Box<dyn FnMut(HookCall) -> HookReply + Send>>,
+            calls: StdMutex<Vec<HookCall>>,
+        }
+        impl OverflowLink {
+            fn new(f: impl FnMut(HookCall) -> HookReply + Send + 'static) -> Arc<Self> {
+                Arc::new(Self {
+                    handler: StdMutex::new(Box::new(f)),
+                    calls: StdMutex::new(Vec::new()),
+                })
+            }
+            fn calls(&self) -> Vec<HookCall> {
+                self.calls.lock().unwrap().clone()
+            }
+        }
+        #[async_trait]
+        impl PluginLink for OverflowLink {
+            async fn call_hook(
+                &self,
+                _plugin: &str,
+                call: HookCall,
+                _timeout: Duration,
+            ) -> Result<HookReply, HookCallError> {
+                self.calls.lock().unwrap().push(call.clone());
+                let mut f = self.handler.lock().unwrap();
+                Ok(f(call))
+            }
+        }
+
+        with_timeout(async {
+            let (_dir, store) = open_store().await;
+            let mut settings = default_settings();
+            settings.plugins.insert(
+                "compactor".into(),
+                PluginSettings {
+                    token: Secret::new("tok-compactor-5678"),
+                    can_trigger: false,
+                    can_subscribe: false,
+                    hooks: [HookPoint::ModelBefore].into_iter().collect(),
+                    agents: Default::default(),
+                    observe: Default::default(),
+                    context: Default::default(),
+                },
+            );
+            settings
+                .agents
+                .get_mut("bot")
+                .unwrap()
+                .hooks
+                .push(HookSettings {
+                    plugin: "compactor".into(),
+                    point: HookPoint::ModelBefore,
+                    mode: HookMode::Mutate,
+                    match_tools: None,
+                    timeout: Duration::from_secs(5),
+                    on_failure: OnFailure::Continue,
+                    max_added_bytes: 32 * 1024,
+                });
+            let settings = Arc::new(settings);
+
+            // Case 1: `too_long` hook replaces history -> retry succeeds without halving.
+            let llm1 = FakeLlm::new();
+            llm1.push_reply(ChatReply {
+                text: Some("old-1".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+            llm1.push_error(LlmError::ContextTooLong("overflow".into()));
+            llm1.push_reply(ChatReply {
+                text: Some("recovered-via-hook".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+            let link1 = OverflowLink::new(|call| {
+                if call.data["reason"].as_str() == Some("too_long") {
+                    let msg_id = call.data["conversation"][0]["message_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    HookReply::Modify {
+                        data: serde_json::json!({
+                            "replace_through": msg_id,
+                            "text": "compacted-on-overflow",
+                        }),
+                    }
+                } else {
+                    HookReply::Continue
+                }
+            });
+            let hooks1: Arc<dyn HookRunner> =
+                Arc::new(Hooks::new(settings.clone(), store.clone(), link1.clone()));
+            let sched1 = FakeScheduler::new();
+            let (engine1, _) = build_engine(
+                (*settings).clone(),
+                store.clone(),
+                llm1.clone(),
+                FakeTools::new(Vec::new()),
+                hooks1,
+                sched1.clone(),
+            );
+            engine1
+                .start_run(new_run_req("ov1-a", Some("s-ov1"), "first"))
+                .await
+                .unwrap();
+            let r = sched1.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine1.execute(r, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let r2 = engine1
+                .start_run(new_run_req("ov1-b", Some("s-ov1"), "second"))
+                .await
+                .unwrap();
+            let run = sched1.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine1.execute(run, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            assert_eq!(
+                engine1.get_run("discord", &r2.run_id).await.unwrap().status,
+                RunStatus::Completed
+            );
+            let c1 = link1.calls();
+            assert_eq!(c1.len(), 3); // r1 turn, r2 turn, r2 too_long
+            assert_eq!(c1[1].data["reason"], serde_json::json!("turn"));
+            assert_eq!(c1[2].data["reason"], serde_json::json!("too_long"));
+            assert_ne!(c1[1].hook_id, c1[2].hook_id);
+
+            // Case 2: `too_long` hook returns Continue (nothing replaced) -> halves history,
+            // and if STILL too long at 0 history, fails with ContextTooLong without re-asking `too_long`.
+            let llm2 = FakeLlm::new();
+            llm2.push_reply(ChatReply {
+                text: Some("seed-2".into()),
+                reasoning: None,
+                calls: Vec::new(),
+                usage: None,
+            });
+            llm2.push_error(LlmError::ContextTooLong("too long 1".into()));
+            llm2.push_error(LlmError::ContextTooLong("too long 2".into()));
+            let link2 = OverflowLink::new(|_| HookReply::Continue);
+            let hooks2: Arc<dyn HookRunner> =
+                Arc::new(Hooks::new(settings.clone(), store.clone(), link2.clone()));
+            let sched2 = FakeScheduler::new();
+            let (engine2, _) = build_engine(
+                (*settings).clone(),
+                store.clone(),
+                llm2.clone(),
+                FakeTools::new(Vec::new()),
+                hooks2,
+                sched2.clone(),
+            );
+            engine2
+                .start_run(new_run_req("ov2-a", Some("s-ov2"), "seed"))
+                .await
+                .unwrap();
+            let r = sched2.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine2.execute(r, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let r_fail = engine2
+                .start_run(new_run_req("ov2-b", Some("s-ov2"), "boom"))
+                .await
+                .unwrap();
+            let run = sched2.take_submitted().pop().unwrap();
+            assert_eq!(
+                engine2.execute(run, CancellationToken::new()).await,
+                RunExit::Finished
+            );
+            let view = engine2.get_run("discord", &r_fail.run_id).await.unwrap();
+            assert_eq!(view.status, RunStatus::Failed);
+            assert_eq!(view.error.unwrap().code, FailureCode::ContextTooLong);
+            let too_long_calls: Vec<_> = link2
+                .calls()
+                .into_iter()
+                .filter(|c| c.data["reason"].as_str() == Some("too_long"))
+                .collect();
+            assert_eq!(too_long_calls.len(), 1, "too_long must be asked only once");
         })
         .await;
     }

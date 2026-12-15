@@ -23,8 +23,8 @@ use crate::types::{
     CallId, ChatReply, Context, Cursor, Event, EventBatch, EventFilter, EventType, HookDecision,
     HookId, HookRecord, HookSlot, HookState, Injections, InputPart, JsonObject, MessageId, NewRun,
     PastRun, QualifiedTool, Run, RunError, RunId, RunImages, RunState, RunStatus, RunView,
-    SessionKey, SubscribeFrom, Timestamp, ToolCall, ToolCallStatus, ToolImage, ToolResult, Turn,
-    Usage, WhenBusy,
+    SessionKey, SessionReplacement, SubscribeFrom, Timestamp, ToolCall, ToolCallStatus, ToolImage,
+    ToolResult, Turn, Usage, WhenBusy,
 };
 
 use codec::{
@@ -659,13 +659,21 @@ impl Store for SqliteStore {
             let max_seq: i64 = row.try_get("seq").map_err(db_err)?;
             let agent: String = row.try_get("agent").map_err(db_err)?;
 
-            sqlx::query("UPDATE sessions SET reset_after_seq = ?1 WHERE plugin = ?2 AND name = ?3")
-                .bind(max_seq)
-                .bind(&session.plugin)
-                .bind(&session.name)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
+            sqlx::query(
+                "UPDATE sessions \
+                 SET reset_after_seq = ?1, \
+                     replacement_through_message_id = NULL, \
+                     replacement_through_run_seq = NULL, \
+                     replacement_through_turn_number = NULL, \
+                     replacement_text = NULL \
+                 WHERE plugin = ?2 AND name = ?3",
+            )
+            .bind(max_seq)
+            .bind(&session.plugin)
+            .bind(&session.name)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
 
             let cursor = append_event(
                 &mut tx,
@@ -809,7 +817,7 @@ impl Store for SqliteStore {
         .unwrap_or(0);
 
         let mut rows = sqlx::query(
-            "SELECT id, input_json \
+            "SELECT id, seq, input_json \
              FROM runs \
              WHERE plugin = ?1 AND session_name = ?2 \
                AND seq < ?3 AND seq > ?4 \
@@ -831,10 +839,16 @@ impl Store for SqliteStore {
         let mut past_runs = Vec::with_capacity(rows.len());
         for row in rows {
             let id: String = row.try_get("id").map_err(db_err)?;
+            let seq: i64 = row.try_get("seq").map_err(db_err)?;
             let input_json: String = row.try_get("input_json").map_err(db_err)?;
             let input: Vec<InputPart> = from_json(&input_json)?;
             let turns = load_turns_for_run(&mut tx, &id).await?;
-            past_runs.push(PastRun { input, turns });
+            past_runs.push(PastRun {
+                id: RunId(id),
+                seq,
+                input,
+                turns,
+            });
         }
 
         Ok(past_runs)
@@ -843,6 +857,7 @@ impl Store for SqliteStore {
     async fn load_run_images(
         &self,
         run_id: &RunId,
+        min_turn: u32,
         max_images: usize,
         max_bytes: usize,
     ) -> StoreResult<RunImages> {
@@ -852,10 +867,11 @@ impl Store for SqliteStore {
             "SELECT i.call_id, i.position, LENGTH(i.data) AS byte_len \
              FROM tool_result_images i \
              JOIN tool_calls tc ON tc.id = i.call_id \
-             WHERE tc.run_id = ?1 \
+             WHERE tc.run_id = ?1 AND tc.turn_number >= ?2 \
              ORDER BY tc.turn_number DESC, tc.position DESC, i.position DESC",
         )
         .bind(run_id.as_str())
+        .bind(i64::from(min_turn))
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -1525,6 +1541,8 @@ impl Store for SqliteStore {
         }
 
         let call_key = slot.call_id.as_ref().map_or("", CallId::as_str);
+        let turn_key = slot.turn_number.map_or(0i64, i64::from);
+        let reason_key = slot.reason.map_or("", |r| r.as_str());
         let point_str = hook_point_str(slot.point);
         let mode_str = hook_mode_str(slot.mode);
 
@@ -1532,10 +1550,13 @@ impl Store for SqliteStore {
             "SELECT id, state, expires_at, decision_json \
              FROM hooks \
              WHERE run_id = ?1 AND COALESCE(call_id, '') = ?2 \
-               AND plugin = ?3 AND point = ?4 AND mode = ?5",
+               AND COALESCE(turn_number, 0) = ?3 AND COALESCE(reason, '') = ?4 \
+               AND plugin = ?5 AND point = ?6 AND mode = ?7",
         )
         .bind(slot.run_id.as_str())
         .bind(call_key)
+        .bind(turn_key)
+        .bind(reason_key)
         .bind(&slot.plugin)
         .bind(point_str)
         .bind(mode_str)
@@ -1576,12 +1597,14 @@ impl Store for SqliteStore {
 
         let hook_id = HookId::generate();
         sqlx::query(
-            "INSERT INTO hooks (id, run_id, call_id, plugin, point, mode, state) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'calling')",
+            "INSERT INTO hooks (id, run_id, call_id, turn_number, reason, plugin, point, mode, state) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'calling')",
         )
         .bind(hook_id.as_str())
         .bind(slot.run_id.as_str())
         .bind(slot.call_id.as_ref().map(CallId::as_str))
+        .bind(slot.turn_number.map(i64::from))
+        .bind(slot.reason.map(|r| r.as_str()))
         .bind(&slot.plugin)
         .bind(point_str)
         .bind(mode_str)
@@ -1728,6 +1751,167 @@ impl Store for SqliteStore {
 
         tx.commit().await.map_err(db_err)?;
         Ok(decision.clone())
+    }
+
+    async fn session_replacement(
+        &self,
+        session: &SessionKey,
+    ) -> StoreResult<Option<SessionReplacement>> {
+        let row = sqlx::query(
+            "SELECT replacement_through_message_id, replacement_through_run_seq, \
+                    replacement_through_turn_number, replacement_text \
+             FROM sessions \
+             WHERE plugin = ?1 AND name = ?2",
+        )
+        .bind(&session.plugin)
+        .bind(&session.name)
+        .fetch_optional(&self.readers)
+        .await
+        .map_err(db_err)?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let message_id: Option<String> = row
+            .try_get("replacement_through_message_id")
+            .map_err(db_err)?;
+        let Some(message_id) = message_id else {
+            return Ok(None);
+        };
+        let run_seq: Option<i64> = row.try_get("replacement_through_run_seq").map_err(db_err)?;
+        let turn_num: Option<i64> = row
+            .try_get("replacement_through_turn_number")
+            .map_err(db_err)?;
+        let text: Option<String> = row.try_get("replacement_text").map_err(db_err)?;
+
+        let (Some(through_run_seq), Some(turn_i64), Some(text)) = (run_seq, turn_num, text) else {
+            return Err(corrupt_err(format!(
+                "incomplete replacement columns on session {session}"
+            )));
+        };
+        let through_turn_number = u32::try_from(turn_i64)
+            .map_err(|_| corrupt_err(format!("invalid replacement turn_number: {turn_i64}")))?;
+
+        Ok(Some(SessionReplacement {
+            through_message_id: MessageId(message_id),
+            through_run_seq,
+            through_turn_number,
+            text,
+        }))
+    }
+
+    async fn latest_session_usage(&self, run: &Run) -> StoreResult<Option<Usage>> {
+        let mut tx = self.readers.begin().await.map_err(db_err)?;
+
+        let reset_after_seq: i64 = sqlx::query_scalar(
+            "SELECT reset_after_seq FROM sessions WHERE plugin = ?1 AND name = ?2",
+        )
+        .bind(&run.session.plugin)
+        .bind(&run.session.name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .unwrap_or(0);
+
+        let usage_json: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT t.usage_json \
+             FROM turns t \
+             JOIN runs r ON r.id = t.run_id \
+             WHERE r.plugin = ?1 AND r.session_name = ?2 \
+               AND r.seq < ?3 AND r.seq > ?4 \
+               AND r.status IN ('completed', 'failed', 'cancelled') \
+             ORDER BY r.seq DESC, t.turn_number DESC \
+             LIMIT 1",
+        )
+        .bind(&run.session.plugin)
+        .bind(&run.session.name)
+        .bind(run.seq)
+        .bind(reset_after_seq)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let Some(Some(json)) = usage_json else {
+            return Ok(None);
+        };
+        from_json(&json).map(Some)
+    }
+
+    async fn finish_model_before(
+        &self,
+        hook_id: &HookId,
+        replacement: Option<&SessionReplacement>,
+    ) -> StoreResult<()> {
+        let mut tx = self.begin_write().await?;
+
+        let row = sqlx::query(
+            "SELECT h.run_id, h.state AS hook_state, \
+                    r.status AS run_status, r.plugin, r.session_name \
+             FROM hooks h \
+             JOIN runs r ON r.id = h.run_id \
+             WHERE h.id = ?1",
+        )
+        .bind(hook_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let Some(row) = row else {
+            return Err(StoreError::NotFound);
+        };
+
+        let run_id = RunId(row.try_get::<String, _>("run_id").map_err(db_err)?);
+        let run_status =
+            parse_run_status(&row.try_get::<String, _>("run_status").map_err(db_err)?)?;
+        if run_status != RunStatus::Running {
+            return Err(StoreError::StaleState(run_id));
+        }
+
+        let hook_state: String = row.try_get("hook_state").map_err(db_err)?;
+        if hook_state == "resolved" {
+            return Ok(());
+        }
+        if hook_state != "calling" {
+            return Err(StoreError::StaleState(run_id));
+        }
+
+        if let Some(rep) = replacement {
+            let plugin: String = row.try_get("plugin").map_err(db_err)?;
+            let session_name: String = row.try_get("session_name").map_err(db_err)?;
+            sqlx::query(
+                "UPDATE sessions \
+                 SET replacement_through_message_id = ?1, \
+                     replacement_through_run_seq = ?2, \
+                     replacement_through_turn_number = ?3, \
+                     replacement_text = ?4 \
+                 WHERE plugin = ?5 AND name = ?6",
+            )
+            .bind(rep.through_message_id.as_str())
+            .bind(rep.through_run_seq)
+            .bind(i64::from(rep.through_turn_number))
+            .bind(&rep.text)
+            .bind(&plugin)
+            .bind(&session_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+
+        let decision_json = to_json(&HookDecision::Continue)?;
+        sqlx::query(
+            "UPDATE hooks SET state = 'resolved', decision_json = ?1, expires_at = NULL \
+             WHERE id = ?2",
+        )
+        .bind(decision_json)
+        .bind(hook_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        fault::point("finish_model_before.before_commit");
+        tx.commit().await.map_err(db_err)?;
+        fault::point("finish_model_before.after_commit");
+        Ok(())
     }
 
     async fn resolve_hook(

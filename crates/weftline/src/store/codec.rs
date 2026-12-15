@@ -92,6 +92,7 @@ pub(crate) fn parse_tool_outcome(text: &str) -> StoreResult<ToolOutcome> {
 pub(crate) fn hook_point_str(point: HookPoint) -> &'static str {
     match point {
         HookPoint::RunBefore => "run.before",
+        HookPoint::ModelBefore => "model.before",
         HookPoint::ToolBefore => "tool.before",
     }
 }

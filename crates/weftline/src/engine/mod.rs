@@ -17,15 +17,15 @@ use tracing::Instrument;
 
 use crate::ports::{
     Accepted, ApiError, CancelRun, CoreApi, CreateRun, DeltaSender, HookRunner, LlmClient,
-    LlmError, ResetSession, ResolveHook, RunBefore, RunExecutor, RunExit, Scheduler, Store,
-    StoreError, StoreResult, ToolBefore, ToolInvocation, ToolProvider,
+    LlmError, ModelBefore, ResetSession, ResolveHook, RunBefore, RunExecutor, RunExit, Scheduler,
+    Store, StoreError, StoreResult, ToolBefore, ToolInvocation, ToolProvider,
 };
 use crate::settings::{AgentSettings, AgentToolSettings, Replay, Settings};
 use crate::types::{
-    CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, JsonObject,
-    MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, MessageId, NewRun, QualifiedTool, Run, RunError,
-    RunId, RunImages, RunState, RunStatus, RunView, SessionKey, ToolCall, ToolOutcome, ToolResult,
-    ToolSpec,
+    CallId, ChatRequest, Delta, FailureCode, HookDecision, HookId, HookPoint, HookReadPage,
+    JsonObject, MAX_REQUEST_IMAGE_BYTES, MAX_REQUEST_IMAGES, MessageId, ModelBeforeReason, NewRun,
+    QualifiedTool, Run, RunError, RunId, RunImages, RunState, RunStatus, RunView, SessionKey,
+    ToolCall, ToolOutcome, ToolResult, ToolSpec,
 };
 
 use self::prompt::{build_messages, prepare_tool_result};
@@ -647,13 +647,52 @@ impl Engine {
             None => return None,
         };
 
-        let run_images = if self.model_vision(&agent.model) {
-            match self
-                .store
-                .load_run_images(&state.run.id, MAX_REQUEST_IMAGES, MAX_REQUEST_IMAGE_BYTES)
-                .await
-            {
-                Ok(images) => images,
+        let has_model_before = agent
+            .hooks
+            .iter()
+            .any(|h| h.point == HookPoint::ModelBefore);
+
+        let usage = if has_model_before {
+            if let Some(last_turn) = state.turns.last() {
+                last_turn.usage
+            } else {
+                match self.store.latest_session_usage(&state.run).await {
+                    Ok(u) => u,
+                    Err(StoreError::StaleState(_)) => {
+                        *db_failures = 0;
+                        return None;
+                    }
+                    Err(StoreError::NotFound) => return Some(RunExit::Finished),
+                    Err(StoreError::Database(err)) => {
+                        return self.handle_db_error(&state.run.id, err, db_failures).await;
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut replacement = if has_model_before {
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return None,
+                res = self.hooks.model_before(
+                    state,
+                    turn_number,
+                    ModelBeforeReason::Turn,
+                    &full_history,
+                    usage,
+                ) => res,
+            };
+            match outcome {
+                Ok(ModelBefore::Proceed { replacement, .. }) => replacement,
+                Ok(ModelBefore::Blocked { reason }) => {
+                    let err = RunError {
+                        code: FailureCode::BlockedByHook,
+                        message: reason,
+                    };
+                    return self.fail_run_step(&state.run.id, &err, db_failures).await;
+                }
                 Err(StoreError::StaleState(_)) => {
                     *db_failures = 0;
                     return None;
@@ -664,18 +703,64 @@ impl Engine {
                 }
             }
         } else {
-            RunImages::default()
+            match self.store.session_replacement(&state.run.session).await {
+                Ok(rep) => rep,
+                Err(StoreError::StaleState(_)) => {
+                    *db_failures = 0;
+                    return None;
+                }
+                Err(StoreError::NotFound) => return Some(RunExit::Finished),
+                Err(StoreError::Database(err)) => {
+                    return self.handle_db_error(&state.run.id, err, db_failures).await;
+                }
+            }
         };
 
         let mut keep = full_history.len();
+        let mut asked_too_long = false;
 
         loop {
             if cancel.is_cancelled() {
                 return None;
             }
 
+            let run_images = if self.model_vision(&agent.model) {
+                let min_turn = replacement
+                    .as_ref()
+                    .filter(|rep| rep.through_run_seq == state.run.seq)
+                    .map_or(1, |rep| rep.through_turn_number.saturating_add(1));
+                match self
+                    .store
+                    .load_run_images(
+                        &state.run.id,
+                        min_turn,
+                        MAX_REQUEST_IMAGES,
+                        MAX_REQUEST_IMAGE_BYTES,
+                    )
+                    .await
+                {
+                    Ok(images) => images,
+                    Err(StoreError::StaleState(_)) => {
+                        *db_failures = 0;
+                        return None;
+                    }
+                    Err(StoreError::NotFound) => return Some(RunExit::Finished),
+                    Err(StoreError::Database(err)) => {
+                        return self.handle_db_error(&state.run.id, err, db_failures).await;
+                    }
+                }
+            } else {
+                RunImages::default()
+            };
+
             let history_slice = &full_history[full_history.len() - keep..];
-            let messages = build_messages(&agent.prompt, state, history_slice, &run_images);
+            let messages = build_messages(
+                &agent.prompt,
+                state,
+                history_slice,
+                replacement.as_ref(),
+                &run_images,
+            );
             let request = ChatRequest {
                 model: agent.model.clone(),
                 messages,
@@ -776,6 +861,47 @@ impl Engine {
                 }
                 Err(LlmError::Cancelled) => return None,
                 Err(LlmError::ContextTooLong(msg)) => {
+                    if !asked_too_long && has_model_before {
+                        asked_too_long = true;
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return None,
+                            res = self.hooks.model_before(
+                                state,
+                                turn_number,
+                                ModelBeforeReason::TooLong,
+                                &full_history,
+                                usage,
+                            ) => res,
+                        };
+                        match outcome {
+                            Ok(ModelBefore::Proceed {
+                                replacement: new_rep,
+                                replaced_any,
+                            }) => {
+                                replacement = new_rep;
+                                if replaced_any {
+                                    continue;
+                                }
+                            }
+                            Ok(ModelBefore::Blocked { reason }) => {
+                                let err = RunError {
+                                    code: FailureCode::BlockedByHook,
+                                    message: reason,
+                                };
+                                return self.fail_run_step(&state.run.id, &err, db_failures).await;
+                            }
+                            Err(StoreError::StaleState(_)) => {
+                                *db_failures = 0;
+                                return None;
+                            }
+                            Err(StoreError::NotFound) => return Some(RunExit::Finished),
+                            Err(StoreError::Database(err)) => {
+                                return self.handle_db_error(&state.run.id, err, db_failures).await;
+                            }
+                        }
+                    }
+
                     if keep > 0 {
                         keep /= 2;
                         tracing::warn!(
@@ -1261,6 +1387,17 @@ impl CoreApi for Engine {
             tracing::error!(%err, "resolve_hook task failed");
             Err(ApiError::Internal)
         })
+    }
+
+    async fn read_hook(
+        &self,
+        plugin: &str,
+        hook_id: &HookId,
+        after: Option<&str>,
+        max_message_bytes: usize,
+    ) -> Result<HookReadPage, ApiError> {
+        self.hooks
+            .read_hook(plugin, hook_id, after, max_message_bytes)
     }
 }
 

@@ -722,6 +722,8 @@ async fn hook_resolve_before_suspend_and_racing_resolves() {
     let slot = HookSlot {
         run_id: run.id.clone(),
         call_id: None,
+        turn_number: None,
+        reason: None,
         plugin: "approval".into(),
         point: HookPoint::RunBefore,
         mode: HookMode::Gate,
@@ -812,6 +814,8 @@ async fn hook_expiry_and_resolve_at_or_after_expiry() {
     let slot = HookSlot {
         run_id: run.id.clone(),
         call_id: None,
+        turn_number: None,
+        reason: None,
         plugin: "approval".into(),
         point: HookPoint::RunBefore,
         mode: HookMode::Gate,
@@ -1015,6 +1019,8 @@ async fn cancel_in_every_state_and_every_tool_call_has_result() {
         .open_hook(&HookSlot {
             run_id: r_susp.id.clone(),
             call_id: Some(t_susp.calls[0].id.clone()),
+            turn_number: None,
+            reason: None,
             plugin: "approval".into(),
             point: HookPoint::ToolBefore,
             mode: HookMode::Gate,
@@ -1078,6 +1084,8 @@ async fn cancel_in_every_state_and_every_tool_call_has_result() {
         .open_hook(&HookSlot {
             run_id: r_res.id.clone(),
             call_id: Some(t_res.calls[0].id.clone()),
+            turn_number: None,
+            reason: None,
             plugin: "approval".into(),
             point: HookPoint::ToolBefore,
             mode: HookMode::Gate,
@@ -1294,6 +1302,8 @@ async fn reopen_after_drop_without_closing_preserves_everything() {
             .open_hook(&HookSlot {
                 run_id: r1.id.clone(),
                 call_id: Some(cid.clone()),
+                turn_number: None,
+                reason: None,
                 plugin: "approval".into(),
                 point: HookPoint::ToolBefore,
                 mode: HookMode::Gate,
@@ -1381,6 +1391,8 @@ async fn hook_not_found_and_stale_state_cases() {
             .open_hook(&HookSlot {
                 run_id: bogus_run,
                 call_id: None,
+                turn_number: None,
+                reason: None,
                 plugin: "approval".into(),
                 point: HookPoint::RunBefore,
                 mode: HookMode::Gate,
@@ -1421,6 +1433,8 @@ async fn hook_not_found_and_stale_state_cases() {
     let slot = HookSlot {
         run_id: run.id.clone(),
         call_id: None,
+        turn_number: None,
+        reason: None,
         plugin: "approval".into(),
         point: HookPoint::RunBefore,
         mode: HookMode::Gate,
@@ -1438,6 +1452,8 @@ async fn hook_not_found_and_stale_state_cases() {
             .open_hook(&HookSlot {
                 run_id: run.id.clone(),
                 call_id: Some(CallId::generate()),
+                turn_number: None,
+                reason: None,
                 plugin: "approval".into(),
                 point: HookPoint::ToolBefore,
                 mode: HookMode::Gate,
@@ -1756,7 +1772,7 @@ async fn tool_result_images_persist_enforce_limits_and_stay_out_of_load_run_and_
     }
 
     // Loading all 3 images returns them in call & position order.
-    let all = store.load_run_images(&run.id, 10, 1024).await.unwrap();
+    let all = store.load_run_images(&run.id, 1, 10, 1024).await.unwrap();
     assert_eq!(all.omitted, 0);
     assert_eq!(
         all.by_call[&t1.calls[0].id],
@@ -1765,13 +1781,13 @@ async fn tool_result_images_persist_enforce_limits_and_stay_out_of_load_run_and_
     assert_eq!(all.by_call[&t1.calls[1].id], vec![img_b1.clone()]);
 
     // Count limit keeps the newest 2 (img_a2 and img_b1) and reports 1 omitted.
-    let capped_count = store.load_run_images(&run.id, 2, 1024).await.unwrap();
+    let capped_count = store.load_run_images(&run.id, 1, 2, 1024).await.unwrap();
     assert_eq!(capped_count.omitted, 1);
     assert_eq!(capped_count.by_call[&t1.calls[0].id], vec![img_a2.clone()]);
     assert_eq!(capped_count.by_call[&t1.calls[1].id], vec![img_b1.clone()]);
 
     // Byte limit keeps the newest suffix fitting in 22 bytes (img_b1=16 + img_a2=6 = 22).
-    let capped_bytes = store.load_run_images(&run.id, 10, 22).await.unwrap();
+    let capped_bytes = store.load_run_images(&run.id, 1, 10, 22).await.unwrap();
     assert_eq!(capped_bytes.omitted, 1);
     assert_eq!(capped_bytes.by_call[&t1.calls[0].id], vec![img_a2]);
     assert_eq!(capped_bytes.by_call[&t1.calls[1].id], vec![img_b1]);
@@ -1854,7 +1870,7 @@ async fn old_database_with_0001_and_0002_upgrades_to_0003() {
         "[image image/png omitted]"
     );
     let old_images = store
-        .load_run_images(&RunId("run_old".into()), 10, 1024)
+        .load_run_images(&RunId("run_old".into()), 1, 10, 1024)
         .await
         .unwrap();
     assert!(old_images.by_call.is_empty());
@@ -1898,7 +1914,7 @@ async fn old_database_with_0001_and_0002_upgrades_to_0003() {
         .await
         .unwrap();
 
-    let loaded_images = store.load_run_images(&new.id, 10, 1024).await.unwrap();
+    let loaded_images = store.load_run_images(&new.id, 1, 10, 1024).await.unwrap();
     assert_eq!(loaded_images.by_call[&t.calls[0].id], vec![png]);
 
     // History still includes the old run cleanly.
@@ -2349,4 +2365,213 @@ async fn model_completed_and_session_reset_events_visibility_and_wakeups() {
         .await
         .unwrap();
     assert!(other.events.is_empty());
+}
+
+#[tokio::test]
+async fn old_database_with_0001_to_0004_upgrades_to_0005_with_existing_hooks() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use weftline::types::{ModelBeforeReason, SessionReplacement};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_0004.sqlite");
+    let old_migrations_dir = dir.path().join("old_migrations");
+    std::fs::create_dir_all(&old_migrations_dir).unwrap();
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in [
+        "0001_init.sql",
+        "0002_frozen_call_settings.sql",
+        "0003_tool_result_images.sql",
+        "0004_model_completed_and_session_reset.sql",
+    ] {
+        std::fs::copy(
+            manifest_dir.join("migrations").join(file),
+            old_migrations_dir.join(file),
+        )
+        .unwrap();
+    }
+
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+
+    let migrator = sqlx::migrate::Migrator::new(old_migrations_dir)
+        .await
+        .unwrap();
+    migrator.run(&pool).await.unwrap();
+
+    // Seed an active run with existing `run.before` and `tool.before` hook rows.
+    sqlx::query(
+        "INSERT INTO sessions (plugin, name, reset_after_seq) VALUES ('discord', 's-h', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO runs (id, plugin, agent, session_name, request_id, fingerprint, \
+                           input_json, context_json, status, before_done) \
+         VALUES ('run_h1', 'discord', 'bot', 's-h', 'req_h1', 'fp_h1', \
+                 '[{\"type\":\"text\",\"text\":\"hi\"}]', '{}', 'running', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO turns (run_id, turn_number, message_id, text) \
+         VALUES ('run_h1', 1, 'msg_h1', 'reply 1')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tool_calls (id, run_id, turn_number, position, wire_name, raw_arguments, status) \
+         VALUES ('call_h1', 'run_h1', 1, 0, 'svc__op', '{}', 'pending')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hooks (id, run_id, call_id, plugin, point, mode, state, decision_json) \
+         VALUES ('hook_rb', 'run_h1', NULL, 'guard', 'run.before', 'gate', 'resolved', '{\"action\":\"continue\"}'), \
+                ('hook_tb', 'run_h1', 'call_h1', 'guard', 'tool.before', 'gate', 'calling', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    // Open with new code -> applies 0005.
+    let store = SqliteStore::open(&db_path).await.unwrap();
+
+    // Existing `run.before` and `tool.before` slots still return their existing hook IDs & states.
+    let rb = store
+        .open_hook(&HookSlot {
+            run_id: RunId("run_h1".into()),
+            call_id: None,
+            turn_number: None,
+            reason: None,
+            plugin: "guard".into(),
+            point: HookPoint::RunBefore,
+            mode: HookMode::Gate,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rb.id, HookId("hook_rb".into()));
+    assert_eq!(rb.state, HookState::Resolved(HookDecision::Continue));
+
+    let tb = store
+        .open_hook(&HookSlot {
+            run_id: RunId("run_h1".into()),
+            call_id: Some(CallId("call_h1".into())),
+            turn_number: None,
+            reason: None,
+            plugin: "guard".into(),
+            point: HookPoint::ToolBefore,
+            mode: HookMode::Gate,
+        })
+        .await
+        .unwrap();
+    assert_eq!(tb.id, HookId("hook_tb".into()));
+    assert_eq!(tb.state, HookState::Calling);
+
+    // New `model.before` slots are unique per (turn_number, reason).
+    let mb_t1 = store
+        .open_hook(&HookSlot {
+            run_id: RunId("run_h1".into()),
+            call_id: None,
+            turn_number: Some(1),
+            reason: Some(ModelBeforeReason::Turn),
+            plugin: "compactor".into(),
+            point: HookPoint::ModelBefore,
+            mode: HookMode::Mutate,
+        })
+        .await
+        .unwrap();
+    let mb_t1_tl = store
+        .open_hook(&HookSlot {
+            run_id: RunId("run_h1".into()),
+            call_id: None,
+            turn_number: Some(1),
+            reason: Some(ModelBeforeReason::TooLong),
+            plugin: "compactor".into(),
+            point: HookPoint::ModelBefore,
+            mode: HookMode::Mutate,
+        })
+        .await
+        .unwrap();
+    let mb_t2 = store
+        .open_hook(&HookSlot {
+            run_id: RunId("run_h1".into()),
+            call_id: None,
+            turn_number: Some(2),
+            reason: Some(ModelBeforeReason::Turn),
+            plugin: "compactor".into(),
+            point: HookPoint::ModelBefore,
+            mode: HookMode::Mutate,
+        })
+        .await
+        .unwrap();
+    assert_ne!(mb_t1.id, mb_t1_tl.id);
+    assert_ne!(mb_t1.id, mb_t2.id);
+    assert_ne!(mb_t1_tl.id, mb_t2.id);
+
+    // Storing a replacement commits with the hook's answered mark, persists across reopen,
+    // and is cleared by `reset_session`.
+    let rep = SessionReplacement {
+        through_message_id: MessageId("msg_h1".into()),
+        through_run_seq: 1,
+        through_turn_number: 1,
+        text: "summary".into(),
+    };
+    store
+        .finish_model_before(&mb_t1.id, Some(&rep))
+        .await
+        .unwrap();
+    let session = SessionKey {
+        plugin: "discord".into(),
+        name: "s-h".into(),
+    };
+    assert_eq!(
+        store.session_replacement(&session).await.unwrap(),
+        Some(rep.clone())
+    );
+    let mb_t1_again = store
+        .open_hook(&HookSlot {
+            run_id: RunId("run_h1".into()),
+            call_id: None,
+            turn_number: Some(1),
+            reason: Some(ModelBeforeReason::Turn),
+            plugin: "compactor".into(),
+            point: HookPoint::ModelBefore,
+            mode: HookMode::Mutate,
+        })
+        .await
+        .unwrap();
+    assert_eq!(mb_t1_again.id, mb_t1.id);
+    assert_eq!(
+        mb_t1_again.state,
+        HookState::Resolved(HookDecision::Continue)
+    );
+
+    // Finish the run and reset the session -> replacement is cleared.
+    store
+        .finish_tool(
+            &CallId("call_h1".into()),
+            "svc.op",
+            &ToolResult::text(ToolOutcome::Ok, "ok"),
+        )
+        .await
+        .unwrap();
+    store.complete_run(&RunId("run_h1".into())).await.unwrap();
+    assert_eq!(
+        store.reset_session(&session).await.unwrap(),
+        ResetSession::Done
+    );
+    assert_eq!(store.session_replacement(&session).await.unwrap(), None);
 }

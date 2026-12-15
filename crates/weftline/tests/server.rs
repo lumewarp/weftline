@@ -147,6 +147,16 @@ impl CoreApi for FakeCoreApi {
         st.last_resolve = Some((plugin.to_owned(), hook_id.clone(), decision, by));
         st.resolve_reply.clone().unwrap_or(Ok(()))
     }
+
+    async fn read_hook(
+        &self,
+        _plugin: &str,
+        _hook_id: &HookId,
+        _after: Option<&str>,
+        _max_message_bytes: usize,
+    ) -> Result<weftline::types::HookReadPage, ApiError> {
+        Err(ApiError::NotFound)
+    }
 }
 
 // ---------------------------------------------------------------- harness
@@ -261,9 +271,13 @@ impl Harness {
 
     async fn start_with_max_bytes(max_message_bytes: usize) -> Self {
         let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("weftline.sqlite");
-        let store = Arc::new(SqliteStore::open(&db_path).await.unwrap());
-        let settings = Arc::new(test_settings(db_path, max_message_bytes));
+        let settings = test_settings(dir.path().join("weftline.sqlite"), max_message_bytes);
+        Self::start_with_settings(dir, settings).await
+    }
+
+    async fn start_with_settings(dir: TempDir, settings: Settings) -> Self {
+        let store = Arc::new(SqliteStore::open(&settings.server.database).await.unwrap());
+        let settings = Arc::new(settings);
         let api = FakeCoreApi::new();
         let hub = PluginHub::new();
         let (deltas, _) = broadcast::channel(1024);
@@ -577,7 +591,7 @@ async fn handshake_rules_and_errors() {
         assert_eq!(err["data"]["code"], "forbidden");
         c.expect_closed().await;
 
-        // 4. Reserved hook point `model.before` -> `invalid` and close
+        // 4. Unauthorized hook point `model.before` -> `forbidden` and close
         let mut c = h.connect("tok-observer").await;
         let err = c
             .call(
@@ -586,7 +600,7 @@ async fn handshake_rules_and_errors() {
             )
             .await
             .unwrap_err();
-        assert_eq!(err["data"]["code"], "invalid");
+        assert_eq!(err["data"]["code"], "forbidden");
         c.expect_closed().await;
 
         // 5. Valid initialize, second initialize -> `invalid` (connection stays open)
@@ -2228,6 +2242,52 @@ async fn ws_observer_and_own_view_and_filters_for_model_completed_and_session_re
         assert_eq!(obs_sr["params"]["run_id"], Value::Null);
         assert!(obs_sr["params"].get("metadata").is_none());
         assert_eq!(obs_sr["params"]["data"], json!({}));
+
+        h.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn model_before_handshake_permission_and_hook_read_params() {
+    timeout(Duration::from_secs(10), async {
+        let dir = TempDir::new().unwrap();
+        let mut settings = test_settings(dir.path().join("weftline.db"), 1024 * 1024);
+        settings.plugins.insert(
+            "compactor".into(),
+            PluginSettings {
+                token: Secret::new("tok-compactor"),
+                can_trigger: false,
+                can_subscribe: false,
+                hooks: BTreeSet::from([HookPoint::ModelBefore]),
+                agents: BTreeSet::new(),
+                observe: BTreeSet::new(),
+                context: BTreeSet::new(),
+            },
+        );
+        let h = Harness::start_with_settings(dir, settings).await;
+
+        // Plugin with `hook:model.before` registers `model.before` cleanly and receives permission in reply.
+        let (mut c, init) = h
+            .connect_initialized("tok-compactor", &["model.before"])
+            .await;
+        assert_eq!(init["plugin"], "compactor");
+        assert_eq!(init["permissions"], json!(["hook:model.before"]));
+
+        // `hook.read` with malformed params -> -32602.
+        let err = c
+            .call("hook.read", json!({ "hook_id": 123 }))
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], -32602);
+
+        // `hook.read` on unknown hook_id -> not_found.
+        let err = c
+            .call("hook.read", json!({ "hook_id": "hook_missing" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err["data"]["code"], "not_found");
 
         h.shutdown().await;
     })

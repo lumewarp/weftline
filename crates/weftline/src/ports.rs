@@ -137,14 +137,25 @@ pub trait Store: Send + Sync {
     /// and after the last reset, oldest first.
     async fn history(&self, run: &Run, limit: u32) -> StoreResult<Vec<PastRun>>;
 
-    /// Loads the newest images for `run_id` within `max_images` and `max_bytes`,
-    /// without reading older images' bytes into memory.
+    /// Loads the newest images for `run_id` from turns `>= min_turn` within
+    /// `max_images` and `max_bytes`, without reading older images' bytes into memory.
     async fn load_run_images(
         &self,
         run_id: &RunId,
+        min_turn: u32,
         max_images: usize,
         max_bytes: usize,
     ) -> StoreResult<RunImages>;
+
+    /// Loads the session's current conversation replacement, if any.
+    async fn session_replacement(
+        &self,
+        session: &SessionKey,
+    ) -> StoreResult<Option<SessionReplacement>>;
+
+    /// Usage of the session's newest stored reply from an earlier finished run
+    /// after the latest session reset; `None` if there is none or its usage was unknown.
+    async fn latest_session_usage(&self, run: &Run) -> StoreResult<Option<Usage>>;
 
     /// Transaction 2a. `running`. Keeps the first value if called twice.
     async fn freeze_injections(&self, run_id: &RunId, injections: &Injections) -> StoreResult<()>;
@@ -225,6 +236,14 @@ pub trait Store: Send + Sync {
         hook_id: &HookId,
         decision: &HookDecision,
     ) -> StoreResult<HookDecision>;
+
+    /// Marks a `model.before` hook as answered and, when `replacement` is
+    /// `Some`, stores it on the session in the same SQLite transaction.
+    async fn finish_model_before(
+        &self,
+        hook_id: &HookId,
+        replacement: Option<&SessionReplacement>,
+    ) -> StoreResult<()>;
 
     /// A plugin's `hook.resolve`. At or after the expiry the answer is
     /// `AlreadyResolved` and nothing changes; [`Store::expire_hooks`] does that.
@@ -391,9 +410,21 @@ pub enum ToolBefore {
     Suspended,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelBefore {
+    Proceed {
+        replacement: Option<SessionReplacement>,
+        /// True when at least one hook in this pass stored a new replacement.
+        replaced_any: bool,
+    },
+    Blocked {
+        reason: String,
+    },
+}
+
 /// Runs an agent's hooks in order: all mutate hooks, freeze, then gates.
 ///
-/// Both methods may be called again for the same run or call after a restart
+/// Methods may be called again for the same run, turn, or call after a restart
 /// or suspension. They then use what is already stored instead of asking again.
 #[async_trait]
 pub trait HookRunner: Send + Sync {
@@ -402,6 +433,26 @@ pub trait HookRunner: Send + Sync {
     /// A mutate hook that blocks freezes nothing: if core dies before the block
     /// is stored, that hook must be asked again, not skipped.
     async fn run_before(&self, state: &RunState) -> StoreResult<RunBefore>;
+
+    /// Runs `model.before` mutate hooks for `(turn_number, reason)` in config
+    /// order. Each accepted replacement commits with its hook's answered mark.
+    async fn model_before(
+        &self,
+        state: &RunState,
+        turn_number: u32,
+        reason: ModelBeforeReason,
+        history: &[PastRun],
+        usage: Option<Usage>,
+    ) -> StoreResult<ModelBefore>;
+
+    /// Reads one page of the conversation exposed to an open `model.before` hook.
+    fn read_hook(
+        &self,
+        plugin: &str,
+        hook_id: &HookId,
+        after: Option<&str>,
+        max_message_bytes: usize,
+    ) -> Result<HookReadPage, ApiError>;
 
     /// Ends with [`Store::freeze_arguments`] done. The same exception applies.
     async fn tool_before(
@@ -460,6 +511,8 @@ pub trait Scheduler: Send + Sync {
 pub enum ApiError {
     #[error("not found")]
     NotFound,
+    #[error("{0}")]
+    Invalid(String),
     #[error("request_id was used before with different content")]
     Conflict,
     #[error("session is busy")]
@@ -494,6 +547,22 @@ pub trait CoreApi: Send + Sync {
         decision: HookDecision,
         by: Option<String>,
     ) -> Result<(), ApiError>;
+    async fn read_hook(
+        &self,
+        plugin: &str,
+        hook_id: &HookId,
+        after: Option<&str>,
+        max_message_bytes: usize,
+    ) -> Result<HookReadPage, ApiError>;
+}
+
+/// Anything a hook's `data` carries for `model.before`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ModelBeforeData<'a> {
+    pub turn: u32,
+    pub reason: ModelBeforeReason,
+    pub usage: Option<Usage>,
+    pub conversation: &'a [ConversationReplySummary],
 }
 
 /// Anything a hook's `data` carries for `tool.before`.

@@ -464,10 +464,12 @@ impl<'a> Validator<'a> {
                 "hook:tool.before" => {
                     hooks.insert(HookPoint::ToolBefore);
                 }
-                "hook:model.before" => self.err(entry_path, "`hook:model.before` is reserved"),
+                "hook:model.before" => {
+                    hooks.insert(HookPoint::ModelBefore);
+                }
                 _ => self.err(
                     entry_path,
-                    "must be one of `trigger`, `subscribe`, `hook:run.before` or `hook:tool.before`",
+                    "must be one of `trigger`, `subscribe`, `hook:run.before`, `hook:model.before` or `hook:tool.before`",
                 ),
             }
         }
@@ -608,15 +610,12 @@ impl<'a> Validator<'a> {
             }
             let point = match hook.point.as_deref() {
                 Some("run.before") => Some(HookPoint::RunBefore),
+                Some("model.before") => Some(HookPoint::ModelBefore),
                 Some("tool.before") => Some(HookPoint::ToolBefore),
-                Some("model.before") => {
-                    self.err(format!("{hook_path}.point"), "`model.before` is reserved");
-                    None
-                }
                 Some(_) => {
                     self.err(
                         format!("{hook_path}.point"),
-                        "must be `run.before` or `tool.before`",
+                        "must be `run.before`, `model.before` or `tool.before`",
                     );
                     None
                 }
@@ -627,7 +626,17 @@ impl<'a> Validator<'a> {
             };
             let mode = match hook.mode.as_deref() {
                 Some("mutate") => Some(HookMode::Mutate),
-                Some("gate") => Some(HookMode::Gate),
+                Some("gate") => {
+                    if point == Some(HookPoint::ModelBefore) {
+                        self.err(
+                            format!("{hook_path}.mode"),
+                            "`gate` mode for `model.before` is reserved",
+                        );
+                        None
+                    } else {
+                        Some(HookMode::Gate)
+                    }
+                }
                 Some(_) => {
                     self.err(format!("{hook_path}.mode"), "must be `mutate` or `gate`");
                     None

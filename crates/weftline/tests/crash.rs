@@ -2157,3 +2157,324 @@ async fn reset_session_crash_points_commit_reset_and_event_atomically() {
         );
     }
 }
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn model_before_crash_points_and_hook_read_over_websocket() {
+    const COMPACTOR_TOKEN: &str = "compactor-token-0123456789abcdef";
+
+    fn model_before_config(llm_url: &str, mcp_url: &str) -> String {
+        format!(
+            r#"
+server:
+  listen: "127.0.0.1:0"
+  database: weftline.sqlite
+
+models:
+  main:
+    base_url: "{llm_url}"
+    model: "fake-model"
+
+plugins:
+  cli:
+    token: "{CLI_TOKEN}"
+    allow: [trigger, subscribe]
+    agents: [assistant]
+  compactor:
+    token: "{COMPACTOR_TOKEN}"
+    allow: ["hook:model.before"]
+
+tools:
+  demo:
+    url: "{mcp_url}"
+
+agents:
+  assistant:
+    model: main
+    prompt: prompt.md
+    tools:
+      demo.ping:
+        replay: safe
+    hooks:
+      - plugin: compactor
+        point: model.before
+        mode: mutate
+        timeout: 5s
+        on_failure: block
+"#
+        )
+    }
+
+    for point in [
+        "finish_model_before.before_commit",
+        "finish_model_before.after_commit",
+        "finish_model_before.before_commit#2",
+        "finish_model_before.after_commit#2",
+    ] {
+        let is_before_commit = point.contains("before_commit");
+        let is_turn_two = point.ends_with("#2");
+
+        let mcp = FakeMcp::start().await;
+        mcp.tool(
+            "ping",
+            json!({
+                "type": "object",
+                "properties": {},
+            }),
+        )
+        .handler(|_| async { Ok("pong".to_owned()) })
+        .register();
+
+        let llm = FakeLlm::start(Arc::new(|req: &ChatRequest| {
+            let text = req.last_user_text().unwrap_or("");
+            if text == "seed-history" {
+                Reply::text("seed-reply")
+            } else if req
+                .messages
+                .iter()
+                .any(|m| m.content.as_deref().unwrap_or("").contains("compacted-t2"))
+                || !req.tool_results().is_empty()
+            {
+                Reply::text("final-after-tool")
+            } else {
+                Reply::tools([ToolCall::new("demo__ping", json!({}))])
+            }
+        }))
+        .await;
+
+        let mut core = CoreHarness::new(
+            &model_before_config(llm.base_url(), mcp.url()),
+            &[("prompt.md", "You are helpful.")],
+        );
+        core.start().await;
+
+        // Seed Run 1 cleanly so Run 2 has history to replace on turn 1.
+        let mut compactor = PluginClient::connect(&core.ws_url(), COMPACTOR_TOKEN).await;
+        compactor.initialize(&["model.before"]).await;
+        let mut cli = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli.initialize(&[]).await;
+
+        let r1 = cli
+            .start_run(json!({
+                "agent": "assistant",
+                "session": "s-mb-crash",
+                "request_id": format!("seed-{point}"),
+                "input": [{ "type": "text", "text": "seed-history" }],
+            }))
+            .await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Answer Run 1 turn 1 model.before with Continue.
+        let h1 = compactor.next_hook(DEFAULT_TIMEOUT).await;
+        assert_eq!(h1.params["point"], "model.before");
+        h1.reply(json!({ "action": "continue" }));
+
+        let cli_shared = Arc::new(Mutex::new(cli));
+        wait_until(DEFAULT_TIMEOUT, "seed run completed", || {
+            let cli_shared = Arc::clone(&cli_shared);
+            let r1 = r1.clone();
+            async move {
+                let g = cli_shared
+                    .lock()
+                    .await
+                    .request_ok("run.get", json!({ "run_id": r1 }))
+                    .await;
+                (g["status"].as_str() == Some("completed")).then_some(())
+            }
+        })
+        .await;
+        let cli = Arc::try_unwrap(cli_shared).ok().unwrap().into_inner();
+        cli.close();
+        compactor.close();
+
+        let status = core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(0));
+
+        // Restart armed with `point` and start Run 2 (2 turns: tool call + final).
+        core.set_env("WEFTLINE_TEST_CRASH_AT", point);
+        core.restart().await;
+
+        let mut compactor2 = PluginClient::connect(&core.ws_url(), COMPACTOR_TOKEN).await;
+        compactor2.initialize(&["model.before"]).await;
+        let mut cli2 = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli2.initialize(&[]).await;
+
+        let r2 = cli2
+            .start_run(json!({
+                "agent": "assistant",
+                "session": "s-mb-crash",
+                "request_id": format!("run2-{point}"),
+                "input": [{ "type": "text", "text": "do-work" }],
+            }))
+            .await["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Turn 1 model.before: read conversation over real WS via `hook.read` and replace seed-reply!
+        let hk_t1 = compactor2.next_hook(DEFAULT_TIMEOUT).await;
+        let hk_t1_id = hk_t1.params["hook_id"].as_str().unwrap().to_owned();
+        let read_page = compactor2
+            .request_ok("hook.read", json!({ "hook_id": hk_t1_id }))
+            .await;
+        assert_eq!(read_page["next"], Value::Null);
+        assert!(
+            read_page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["type"] == "reply" && e["text"] == "seed-reply"),
+            "[{point}] hook.read must return seed-reply: {read_page}"
+        );
+        let seed_msg_id = hk_t1.params["data"]["conversation"][0]["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        hk_t1.reply(json!({
+            "action": "modify",
+            "data": {
+                "replace_through": seed_msg_id,
+                "text": "compacted-t1",
+            }
+        }));
+
+        let mut hk_t2_id_before_crash: Option<String> = None;
+        if is_turn_two {
+            // Turn 1 succeeded; wait for turn 2 model.before and replace through turn 1!
+            let hk_t2 = compactor2.next_hook(DEFAULT_TIMEOUT).await;
+            let id = hk_t2.params["hook_id"].as_str().unwrap().to_owned();
+            hk_t2_id_before_crash = Some(id);
+            let t1_msg_id = hk_t2.params["data"]["conversation"][0]["message_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            hk_t2.reply(json!({
+                "action": "modify",
+                "data": {
+                    "replace_through": t1_msg_id,
+                    "text": "compacted-t2",
+                }
+            }));
+        }
+
+        let crash_status = core.wait_exit(DEFAULT_TIMEOUT).await;
+        assert!(
+            !crash_status.success(),
+            "[{point}] expected crash, got {crash_status:?}"
+        );
+        cli2.close();
+        compactor2.close();
+
+        // Restart cleanly without crash point and observe what hooks are asked on recovery.
+        core.clear_env("WEFTLINE_TEST_CRASH_AT");
+        core.restart().await;
+
+        let mut compactor3 = PluginClient::connect(&core.ws_url(), COMPACTOR_TOKEN).await;
+        compactor3.initialize(&["model.before"]).await;
+        let mut cli3 = PluginClient::connect(&core.ws_url(), CLI_TOKEN).await;
+        cli3.initialize(&[]).await;
+
+        let mut recovery_hook_ids: Vec<(u64, String)> = Vec::new();
+        let cli3_shared = Arc::new(Mutex::new(cli3));
+        loop {
+            let g = cli3_shared
+                .lock()
+                .await
+                .request_ok("run.get", json!({ "run_id": r2 }))
+                .await;
+            if g["status"].as_str() == Some("completed") {
+                break;
+            }
+            if let Some(hk) = compactor3.try_next_hook(Duration::from_millis(100)).await {
+                let turn = hk.params["data"]["turn"].as_u64().unwrap();
+                let hid = hk.params["hook_id"].as_str().unwrap().to_owned();
+                recovery_hook_ids.push((turn, hid));
+                if turn == 1 {
+                    let mid = hk.params["data"]["conversation"][0]["message_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    hk.reply(json!({
+                        "action": "modify",
+                        "data": {
+                            "replace_through": mid,
+                            "text": "compacted-t1",
+                        }
+                    }));
+                } else {
+                    let mid = hk.params["data"]["conversation"][0]["message_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    hk.reply(json!({
+                        "action": "modify",
+                        "data": {
+                            "replace_through": mid,
+                            "text": "compacted-t2",
+                        }
+                    }));
+                }
+            }
+        }
+
+        let cli3 = Arc::try_unwrap(cli3_shared).ok().unwrap().into_inner();
+        cli3.close();
+        compactor3.close();
+        let status = core.sigterm_and_wait(DEFAULT_TIMEOUT).await;
+        assert_eq!(status.code(), Some(0));
+
+        // Verify exact recovery contract:
+        match (is_turn_two, is_before_commit) {
+            (false, true) => {
+                // Crashed before turn 1 commit: turn 1 MUST be asked again with the SAME hook_id, then turn 2.
+                assert_eq!(
+                    recovery_hook_ids.len(),
+                    2,
+                    "[{point}] {recovery_hook_ids:?}"
+                );
+                assert_eq!(recovery_hook_ids[0], (1, hk_t1_id));
+                assert_eq!(recovery_hook_ids[1].0, 2);
+            }
+            (false, false) => {
+                // Crashed after turn 1 commit: turn 1 MUST NOT be asked again; only turn 2 is asked.
+                assert_eq!(
+                    recovery_hook_ids.len(),
+                    1,
+                    "[{point}] {recovery_hook_ids:?}"
+                );
+                assert_eq!(recovery_hook_ids[0].0, 2);
+            }
+            (true, true) => {
+                // Crashed before turn 2 commit: turn 2 MUST be asked again with the SAME hook_id!
+                assert_eq!(
+                    recovery_hook_ids.len(),
+                    1,
+                    "[{point}] {recovery_hook_ids:?}"
+                );
+                assert_eq!(recovery_hook_ids[0], (2, hk_t2_id_before_crash.unwrap()));
+            }
+            (true, false) => {
+                // Crashed after turn 2 commit: NEITHER turn 1 nor turn 2 is asked again!
+                assert!(
+                    recovery_hook_ids.is_empty(),
+                    "[{point}] expected no hooks asked after commit, got {recovery_hook_ids:?}"
+                );
+            }
+        }
+
+        // Verify the final LLM request used the committed `compacted-t2` replacement!
+        let reqs = llm.requests();
+        let last_req = reqs.last().expect("final LLM request");
+        assert!(
+            last_req.messages.iter().any(|m| m
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("compacted-t2")),
+            "[{point}] final LLM request must contain compacted-t2: {:?}",
+            last_req.messages
+        );
+    }
+}

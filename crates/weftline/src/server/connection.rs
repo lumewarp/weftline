@@ -106,6 +106,13 @@ struct InitializeParams {
 }
 
 #[derive(Deserialize)]
+struct HookReadParams {
+    hook_id: String,
+    #[serde(default)]
+    after: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RunIdParams {
     run_id: String,
 }
@@ -174,6 +181,7 @@ impl Handler for PluginHandler {
             "events.ack" => self.handle_ack(params).await,
             "events.unsubscribe" => self.handle_unsubscribe(params).await,
             "hook.resolve" => self.handle_hook_resolve(params).await,
+            "hook.read" => self.handle_hook_read(params).await,
             _ => Err(RpcError::method_not_found(format!(
                 "unknown method '{method}'"
             ))),
@@ -222,14 +230,8 @@ impl PluginHandler {
         for raw_hook in &parsed.hooks {
             let point = match raw_hook.as_str() {
                 "run.before" => HookPoint::RunBefore,
+                "model.before" => HookPoint::ModelBefore,
                 "tool.before" => HookPoint::ToolBefore,
-                "model.before" => {
-                    return Err(RpcError::protocol(
-                        "invalid",
-                        "hook point 'model.before' is reserved in v1",
-                    )
-                    .and_close());
-                }
                 other => {
                     return Err(RpcError::protocol(
                         "invalid",
@@ -271,6 +273,7 @@ impl PluginHandler {
         for point in &self.plugin_settings.hooks {
             let name = match point {
                 HookPoint::RunBefore => "hook:run.before",
+                HookPoint::ModelBefore => "hook:model.before",
                 HookPoint::ToolBefore => "hook:tool.before",
             };
             permissions.push(name.to_owned());
@@ -572,5 +575,24 @@ impl PluginHandler {
             .map_err(api_error_to_rpc)?;
 
         Ok(json!({}))
+    }
+
+    async fn handle_hook_read(&self, params: Value) -> Result<Value, RpcError> {
+        let parsed: HookReadParams = serde_json::from_value(params)
+            .map_err(|e| RpcError::invalid_params(format!("invalid hook.read params: {e}")))?;
+
+        let page = self
+            .state
+            .api
+            .read_hook(
+                &self.plugin_name,
+                &HookId(parsed.hook_id),
+                parsed.after.as_deref(),
+                self.state.settings.server.max_message_bytes,
+            )
+            .await
+            .map_err(api_error_to_rpc)?;
+
+        Ok(to_value(&page))
     }
 }

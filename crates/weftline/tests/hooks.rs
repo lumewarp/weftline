@@ -1781,13 +1781,36 @@ impl Store for AbortingStore {
     async fn load_run_images(
         &self,
         run_id: &RunId,
+        min_turn: u32,
         max_images: usize,
         max_bytes: usize,
     ) -> StoreResult<weftline::types::RunImages> {
         let r = self
             .inner
-            .load_run_images(run_id, max_images, max_bytes)
+            .load_run_images(run_id, min_turn, max_images, max_bytes)
             .await;
+        self.tick().await;
+        r
+    }
+    async fn session_replacement(
+        &self,
+        session: &weftline::types::SessionKey,
+    ) -> StoreResult<Option<weftline::types::SessionReplacement>> {
+        let r = self.inner.session_replacement(session).await;
+        self.tick().await;
+        r
+    }
+    async fn latest_session_usage(&self, run: &Run) -> StoreResult<Option<weftline::types::Usage>> {
+        let r = self.inner.latest_session_usage(run).await;
+        self.tick().await;
+        r
+    }
+    async fn finish_model_before(
+        &self,
+        hook_id: &HookId,
+        replacement: Option<&weftline::types::SessionReplacement>,
+    ) -> StoreResult<()> {
+        let r = self.inner.finish_model_before(hook_id, replacement).await;
         self.tick().await;
         r
     }
@@ -2086,6 +2109,695 @@ async fn interruption_test_run_before_every_store_call() {
                 );
             }
         }
+    })
+    .await;
+}
+
+async fn create_run_in_session(store: &SqliteStore, session: &str, request_id: &str) -> Run {
+    let new = NewRun {
+        plugin: "origin".to_owned(),
+        agent: "agent-a".to_owned(),
+        session: Some(session.to_owned()),
+        request_id: request_id.to_owned(),
+        fingerprint: format!("fp-{request_id}"),
+        input: vec![InputPart::Text {
+            text: "hello".to_owned(),
+        }],
+        context: Context::new(),
+        metadata: None,
+        when_busy: WhenBusy::Queue,
+    };
+    let CreateRun::Created(run) = store.create_run(new, 200, &[]).await.unwrap() else {
+        panic!("expected Created");
+    };
+    store.begin_run(&run.id).await.unwrap();
+    run
+}
+
+#[tokio::test]
+async fn model_before_two_hooks_in_order_and_conversation_bytes_and_usage() {
+    use weftline::ports::ModelBefore;
+    use weftline::types::{HookReadEntry, ModelBeforeReason, ToolOutcome, Usage};
+
+    with_timeout(async {
+        let (_dir, store) = open_store().await;
+
+        // Seed an earlier run with 2 turns (turn 1 has a tool call, turn 2 has text).
+        let r1 = create_run_in_session(&store, "s-mb", "mb-r1").await;
+        store.finish_before(&r1.id).await.unwrap();
+        let m1 = MessageId("msg_r1_t1".into());
+        let t1 = store
+            .record_reply(
+                &r1.id,
+                1,
+                &m1,
+                &ChatReply {
+                    text: Some("checking".into()),
+                    reasoning: Some("hidden thoughts".into()),
+                    calls: vec![ModelToolCall {
+                        id: "p1".into(),
+                        name: "music__play".into(),
+                        arguments: r#"{"song":"blue"}"#.into(),
+                    }],
+                    usage: Some(Usage {
+                        prompt_tokens: Some(10),
+                        completion_tokens: Some(5),
+                        cached_tokens: Some(0),
+                        reasoning_tokens: None,
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .finish_tool(
+                &t1.calls[0].id,
+                "music.play",
+                &ToolResult::text(ToolOutcome::Ok, "playing"),
+            )
+            .await
+            .unwrap();
+        let m2 = MessageId("msg_r1_t2".into());
+        store
+            .record_reply(
+                &r1.id,
+                2,
+                &m2,
+                &ChatReply {
+                    text: Some("all set".into()),
+                    reasoning: None,
+                    calls: Vec::new(),
+                    usage: Some(Usage {
+                        prompt_tokens: Some(20),
+                        completion_tokens: Some(8),
+                        cached_tokens: Some(4),
+                        reasoning_tokens: Some(0),
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        store.complete_run(&r1.id).await.unwrap();
+
+        // Start current run.
+        let r2 = create_run_in_session(&store, "s-mb", "mb-r2").await;
+        store.finish_before(&r2.id).await.unwrap();
+        let state = store.load_run(&r2.id).await.unwrap();
+        let history = store.history(&state.run, 20).await.unwrap();
+        let usage = store.latest_session_usage(&state.run).await.unwrap();
+        assert_eq!(
+            usage,
+            Some(Usage {
+                prompt_tokens: Some(20),
+                completion_tokens: Some(8),
+                cached_tokens: Some(4),
+                reasoning_tokens: Some(0),
+            })
+        );
+
+        let mut plugins = BTreeMap::new();
+        plugins.insert("h1".to_owned(), default_plugin(&[]));
+        plugins.insert("h2".to_owned(), default_plugin(&[]));
+        let settings = base_settings(
+            plugins,
+            vec![
+                hook_cfg(
+                    "h1",
+                    HookPoint::ModelBefore,
+                    HookMode::Mutate,
+                    OnFailure::Continue,
+                ),
+                hook_cfg(
+                    "h2",
+                    HookPoint::ModelBefore,
+                    HookMode::Mutate,
+                    OnFailure::Continue,
+                ),
+            ],
+            BTreeMap::new(),
+        );
+        let link = ScriptedLink::new();
+        // h1 replaces through msg_r1_t1.
+        link.push(
+            "h1",
+            Ok(HookReply::Modify {
+                data: json!({
+                    "replace_through": "msg_r1_t1",
+                    "text": "Summary of turn 1"
+                }),
+            }),
+        );
+        // h2 sees only msg_r1_t2 left, and replies continue.
+        link.push("h2", Ok(HookReply::Continue));
+
+        let hooks = Hooks::new(settings, store.clone(), link.clone());
+        let outcome = hooks
+            .model_before(&state, 1, ModelBeforeReason::Turn, &history, usage)
+            .await
+            .unwrap();
+
+        match outcome {
+            ModelBefore::Proceed {
+                replacement: Some(rep),
+                replaced_any,
+            } => {
+                assert!(replaced_any);
+                assert_eq!(rep.through_message_id, m1);
+                assert_eq!(rep.text, "Summary of turn 1");
+            }
+            other => panic!("expected Proceed with replacement, got {other:?}"),
+        }
+
+        let recorded = link.recorded();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].plugin, "h1");
+        assert_eq!(recorded[0].call.data["turn"], json!(1));
+        assert_eq!(recorded[0].call.data["reason"], json!("turn"));
+        assert_eq!(
+            recorded[0].call.data["usage"],
+            json!({
+                "prompt_tokens": 20,
+                "completion_tokens": 8,
+                "cached_tokens": 4,
+                "reasoning_tokens": 0,
+            })
+        );
+        // h1 saw both replies; turn 1 bytes = input("hello"=5) + text("checking"=8) + args(15) + result("playing"=7) = 35
+        // turn 2 bytes = text("all set"=7)
+        assert_eq!(
+            recorded[0].call.data["conversation"],
+            json!([
+                { "message_id": "msg_r1_t1", "run_id": r1.id.as_str(), "bytes": 35 },
+                { "message_id": "msg_r1_t2", "run_id": r1.id.as_str(), "bytes": 7 },
+            ])
+        );
+
+        // h2 saw ONLY msg_r1_t2 left!
+        assert_eq!(recorded[1].plugin, "h2");
+        assert_eq!(
+            recorded[1].call.data["conversation"],
+            json!([
+                { "message_id": "msg_r1_t2", "run_id": r1.id.as_str(), "bytes": 7 },
+            ])
+        );
+
+        // Calling model_before again for the same (turn=1, reason=Turn) skips both answered hooks.
+        let outcome2 = hooks
+            .model_before(&state, 1, ModelBeforeReason::Turn, &history, usage)
+            .await
+            .unwrap();
+        assert_eq!(link.recorded().len(), 2);
+        assert!(matches!(
+            outcome2,
+            ModelBefore::Proceed {
+                replacement: Some(_),
+                replaced_any: false
+            }
+        ));
+        let _ = HookReadEntry::Replacement {
+            text: String::new(),
+            truncated: None,
+        };
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn model_before_invalid_answers_timeout_and_on_failure_matrix() {
+    use weftline::ports::ModelBefore;
+    use weftline::types::{ModelBeforeReason, ToolOutcome};
+
+    with_timeout(async {
+        let (_dir, store) = open_store().await;
+
+        // Seed another session to get a real message_id from another session.
+        let other_run = create_run_in_session(&store, "other-s", "mb-other").await;
+        store.finish_before(&other_run.id).await.unwrap();
+        let other_msg = MessageId("msg_other_session".into());
+        store
+            .record_reply(
+                &other_run.id,
+                1,
+                &other_msg,
+                &ChatReply {
+                    text: Some("other".into()),
+                    reasoning: None,
+                    calls: Vec::new(),
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+        store.complete_run(&other_run.id).await.unwrap();
+
+        // Seed our session with 2 replies; replace the first one so we can test "already replaced".
+        let r1 = create_run_in_session(&store, "s-inv", "mb-inv-1").await;
+        store.finish_before(&r1.id).await.unwrap();
+        store
+            .record_reply(
+                &r1.id,
+                1,
+                &MessageId("msg_replaced".into()),
+                &ChatReply {
+                    text: Some("old".into()),
+                    reasoning: None,
+                    calls: vec![ModelToolCall {
+                        id: "c1".into(),
+                        name: "music__play".into(),
+                        arguments: "{}".into(),
+                    }],
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+        let st1 = store.load_run(&r1.id).await.unwrap();
+        store
+            .finish_tool(
+                &st1.turns[0].calls[0].id,
+                "music.play",
+                &ToolResult::text(ToolOutcome::Ok, "ok"),
+            )
+            .await
+            .unwrap();
+        store
+            .record_reply(
+                &r1.id,
+                2,
+                &MessageId("msg_live".into()),
+                &ChatReply {
+                    text: Some("live".into()),
+                    reasoning: None,
+                    calls: Vec::new(),
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+        store.complete_run(&r1.id).await.unwrap();
+
+        // Run 2: apply an initial replacement through msg_replaced, then test all invalid replies.
+        let r2 = create_run_in_session(&store, "s-inv", "mb-inv-2").await;
+        store.finish_before(&r2.id).await.unwrap();
+        let state = store.load_run(&r2.id).await.unwrap();
+        let history = store.history(&state.run, 20).await.unwrap();
+
+        let mut seed_plugins = BTreeMap::new();
+        seed_plugins.insert("seed".to_owned(), default_plugin(&[]));
+        let init_settings = base_settings(
+            seed_plugins,
+            vec![hook_cfg(
+                "seed",
+                HookPoint::ModelBefore,
+                HookMode::Mutate,
+                OnFailure::Continue,
+            )],
+            BTreeMap::new(),
+        );
+        let init_link = ScriptedLink::new();
+        init_link.push(
+            "seed",
+            Ok(HookReply::Modify {
+                data: json!({ "replace_through": "msg_replaced", "text": "seeded" }),
+            }),
+        );
+        let init_hooks = Hooks::new(init_settings, store.clone(), init_link);
+        init_hooks
+            .model_before(&state, 1, ModelBeforeReason::Turn, &history, None)
+            .await
+            .unwrap();
+
+        let bad_cases: Vec<(&str, Result<HookReply, HookCallError>)> = vec![
+            (
+                "unknown_id",
+                Ok(HookReply::Modify {
+                    data: json!({ "replace_through": "msg_does_not_exist", "text": "x" }),
+                }),
+            ),
+            (
+                "already_replaced",
+                Ok(HookReply::Modify {
+                    data: json!({ "replace_through": "msg_replaced", "text": "x" }),
+                }),
+            ),
+            (
+                "other_session",
+                Ok(HookReply::Modify {
+                    data: json!({ "replace_through": "msg_other_session", "text": "x" }),
+                }),
+            ),
+            (
+                "over_max_added_bytes",
+                Ok(HookReply::Modify {
+                    data: json!({ "replace_through": "msg_live", "text": "x".repeat(20) }),
+                }),
+            ),
+            (
+                "block_action",
+                Ok(HookReply::Block {
+                    reason: "nope".into(),
+                }),
+            ),
+            (
+                "suspend_action",
+                Ok(HookReply::Suspend {
+                    expires_at: Utc::now() + chrono::Duration::seconds(60),
+                }),
+            ),
+            ("timeout", Err(HookCallError::Timeout)),
+            ("invalid_reply", Err(HookCallError::Invalid("bad".into()))),
+        ];
+
+        for (i, (label, reply)) in bad_cases.into_iter().enumerate() {
+            let turn = u32::try_from(i + 2).unwrap();
+
+            // 1. on_failure: continue -> leaves replacement unchanged AND marks hook answered.
+            let mut h_cont = hook_cfg(
+                "p_cont",
+                HookPoint::ModelBefore,
+                HookMode::Mutate,
+                OnFailure::Continue,
+            );
+            h_cont.max_added_bytes = 10;
+            let link_c = ScriptedLink::new();
+            link_c.push("p_cont", reply.clone());
+            let mut p_c = BTreeMap::new();
+            p_c.insert("p_cont".to_owned(), default_plugin(&[]));
+            let hooks_c = Hooks::new(
+                base_settings(p_c, vec![h_cont], BTreeMap::new()),
+                store.clone(),
+                link_c.clone(),
+            );
+            let out_c = hooks_c
+                .model_before(&state, turn, ModelBeforeReason::Turn, &history, None)
+                .await
+                .unwrap();
+            match out_c {
+                ModelBefore::Proceed {
+                    replacement: Some(rep),
+                    replaced_any,
+                } => {
+                    assert!(!replaced_any, "{label}");
+                    assert_eq!(rep.text, "seeded", "{label}");
+                }
+                other => panic!("[{label}] expected Proceed unchanged, got {other:?}"),
+            }
+            // Calling again for same turn does NOT re-ask (hook was marked answered).
+            hooks_c
+                .model_before(&state, turn, ModelBeforeReason::Turn, &history, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                link_c.recorded().len(),
+                1,
+                "[{label}] continue failure must be marked answered"
+            );
+
+            // 2. on_failure: block -> returns Blocked AND does NOT mark answered (re-asks with same hook_id).
+            let mut h_blk = hook_cfg(
+                "p_blk",
+                HookPoint::ModelBefore,
+                HookMode::Mutate,
+                OnFailure::Block,
+            );
+            h_blk.max_added_bytes = 10;
+            let link_b = ScriptedLink::new();
+            link_b.push("p_blk", reply.clone());
+            link_b.push("p_blk", reply);
+            let mut p_b = BTreeMap::new();
+            p_b.insert("p_blk".to_owned(), default_plugin(&[]));
+            let hooks_b = Hooks::new(
+                base_settings(p_b, vec![h_blk], BTreeMap::new()),
+                store.clone(),
+                link_b.clone(),
+            );
+            let out_b1 = hooks_b
+                .model_before(&state, turn, ModelBeforeReason::Turn, &history, None)
+                .await
+                .unwrap();
+            assert!(
+                matches!(out_b1, ModelBefore::Blocked { .. }),
+                "[{label}] expected Blocked, got {out_b1:?}"
+            );
+            let out_b2 = hooks_b
+                .model_before(&state, turn, ModelBeforeReason::Turn, &history, None)
+                .await
+                .unwrap();
+            assert!(matches!(out_b2, ModelBefore::Blocked { .. }));
+            let recs = link_b.recorded();
+            assert_eq!(recs.len(), 2, "[{label}] block failure must ask again");
+            assert_eq!(
+                recs[0].call.hook_id, recs[1].call.hook_id,
+                "[{label}] retry after block failure must reuse hook_id"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hook_read_paging_escaping_utf8_truncation_and_access_rules() {
+    use weftline::ports::ApiError;
+    use weftline::types::{HookReadEntry, ModelBeforeReason, ToolOutcome};
+
+    with_timeout(async {
+        let (_dir, store) = open_store().await;
+
+        // Build a conversation with:
+        // - earlier run with tool call + text that expands heavily when JSON-escaped + multi-byte UTF-8
+        // - current run with injections (must NOT appear in hook.read)
+        let r1 = create_run_in_session(&store, "s-read", "read-1").await;
+        store.finish_before(&r1.id).await.unwrap();
+        let t1 = store
+            .record_reply(
+                &r1.id,
+                1,
+                &MessageId("msg_read_1".into()),
+                &ChatReply {
+                    text: Some(
+                        "reply with \"quotes\" and \\slashes\\ and \u{0000} and 你好🔥".repeat(12),
+                    ),
+                    reasoning: Some("SECRET_REASONING".into()),
+                    calls: vec![ModelToolCall {
+                        id: "c1".into(),
+                        name: "music__play".into(),
+                        arguments: r#"{"song":"blue"}"#.into(),
+                    }],
+                    usage: None,
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .finish_tool(
+                &t1.calls[0].id,
+                "music.play",
+                &ToolResult::text(ToolOutcome::Ok, "tool output ok"),
+            )
+            .await
+            .unwrap();
+        store.complete_run(&r1.id).await.unwrap();
+
+        let r2 = create_run_in_session(&store, "s-read", "read-2").await;
+        store
+            .freeze_injections(
+                &r2.id,
+                &Injections {
+                    instructions: vec![NamedText {
+                        name: "sys".into(),
+                        text: "SECRET_INSTRUCTION".into(),
+                    }],
+                    background: vec![NamedText {
+                        name: "bg".into(),
+                        text: "SECRET_BACKGROUND".into(),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        store.finish_before(&r2.id).await.unwrap();
+        let state = store.load_run(&r2.id).await.unwrap();
+        let history = store.history(&state.run, 20).await.unwrap();
+
+        // Also open a `run.before` hook so we can verify `hook.read` returns `not_found` for other points.
+        let rb_rec = store
+            .open_hook(&HookSlot {
+                run_id: r2.id.clone(),
+                call_id: None,
+                turn_number: None,
+                reason: None,
+                plugin: "reader".into(),
+                point: HookPoint::RunBefore,
+                mode: HookMode::Mutate,
+            })
+            .await
+            .unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let seen_hook_id = Arc::new(std::sync::Mutex::new(None::<HookId>));
+
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let seen_c = Arc::clone(&seen_hook_id);
+
+        struct HoldLink {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            seen: Arc<std::sync::Mutex<Option<HookId>>>,
+        }
+        #[async_trait]
+        impl PluginLink for HoldLink {
+            async fn call_hook(
+                &self,
+                _plugin: &str,
+                call: HookCall,
+                _timeout: Duration,
+            ) -> Result<HookReply, HookCallError> {
+                *self.seen.lock().unwrap() = Some(call.hook_id);
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(HookReply::Continue)
+            }
+        }
+
+        let mut tools_map = BTreeMap::new();
+        tools_map.insert(
+            QualifiedTool {
+                server: "music".to_owned(),
+                tool: "play".to_owned(),
+            },
+            AgentToolSettings {
+                replay: weftline::settings::Replay::Safe,
+                bind: BTreeMap::new(),
+                timeout: None,
+            },
+        );
+        let mut r_plugins = BTreeMap::new();
+        r_plugins.insert("reader".to_owned(), default_plugin(&[]));
+        let settings = base_settings(
+            r_plugins,
+            vec![hook_cfg(
+                "reader",
+                HookPoint::ModelBefore,
+                HookMode::Mutate,
+                OnFailure::Continue,
+            )],
+            tools_map,
+        );
+        let hooks = Arc::new(Hooks::new(
+            settings,
+            store.clone(),
+            Arc::new(HoldLink {
+                entered: entered_c,
+                release: release_c,
+                seen: seen_c,
+            }),
+        ));
+
+        let hooks_task = Arc::clone(&hooks);
+        let state_task = state.clone();
+        let history_task = history.clone();
+        let task = tokio::spawn(async move {
+            hooks_task
+                .model_before(&state_task, 1, ModelBeforeReason::Turn, &history_task, None)
+                .await
+        });
+
+        entered.notified().await;
+        let hook_id = seen_hook_id.lock().unwrap().clone().unwrap();
+
+        // 1. Access control checks while hook is open.
+        assert_eq!(
+            hooks.read_hook("stranger", &hook_id, None, 4096),
+            Err(ApiError::NotFound)
+        );
+        assert_eq!(
+            hooks.read_hook("reader", &HookId("hook_unknown".into()), None, 4096),
+            Err(ApiError::NotFound)
+        );
+        assert_eq!(
+            hooks.read_hook("reader", &rb_rec.id, None, 4096),
+            Err(ApiError::NotFound)
+        );
+        for bad_after in ["", "e0", "e01", "e999", "bogus"] {
+            assert!(
+                matches!(
+                    hooks.read_hook("reader", &hook_id, Some(bad_after), 4096),
+                    Err(ApiError::Invalid(_))
+                ),
+                "expected Invalid for after={bad_after:?}"
+            );
+        }
+
+        // 2. Full read with large limit: exact order, no reasoning, no injections, tool resolved to `music.play`.
+        let full = hooks.read_hook("reader", &hook_id, None, 65536).unwrap();
+        assert_eq!(full.next, None);
+        assert_eq!(full.entries.len(), 4);
+        let full_json = serde_json::to_string(&full).unwrap();
+        assert!(!full_json.contains("SECRET_REASONING"));
+        assert!(!full_json.contains("SECRET_INSTRUCTION"));
+        assert!(!full_json.contains("SECRET_BACKGROUND"));
+        assert!(matches!(full.entries[0], HookReadEntry::Input { .. }));
+        match &full.entries[1] {
+            HookReadEntry::Reply {
+                tool_calls,
+                truncated,
+                ..
+            } => {
+                assert_eq!(*truncated, None);
+                assert_eq!(tool_calls[0].tool, "music.play");
+                assert_eq!(tool_calls[0].arguments, r#"{"song":"blue"}"#);
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+        assert!(matches!(full.entries[2], HookReadEntry::ToolResult { .. }));
+        assert!(matches!(full.entries[3], HookReadEntry::Input { .. }));
+
+        // 3. Tight max_message_bytes (512 bytes) forces paging AND UTF-8/JSON-escaped truncation!
+        let tight_limit = 512usize;
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut page_count = 0usize;
+        loop {
+            let page = hooks
+                .read_hook("reader", &hook_id, cursor.as_deref(), tight_limit)
+                .unwrap();
+            let serialized = serde_json::to_vec(&page).unwrap();
+            assert!(
+                serialized.len() < tight_limit,
+                "page {} serialized to {} bytes (limit {})",
+                page_count,
+                serialized.len(),
+                tight_limit
+            );
+            page_count += 1;
+            collected.extend(page.entries);
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(page_count >= 2, "expected multiple pages under tight limit");
+        assert_eq!(collected.len(), 4, "every entry must appear exactly once");
+        match &collected[1] {
+            HookReadEntry::Reply {
+                text, truncated, ..
+            } => {
+                assert_eq!(*truncated, Some(true));
+                assert!(text.is_char_boundary(text.len()));
+                assert!(text.len() < 400);
+            }
+            other => panic!("expected truncated Reply, got {other:?}"),
+        }
+
+        // 4. Release hook -> once answered, `hook.read` immediately returns NotFound.
+        release.notify_one();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            hooks.read_hook("reader", &hook_id, None, 4096),
+            Err(ApiError::NotFound)
+        );
     })
     .await;
 }

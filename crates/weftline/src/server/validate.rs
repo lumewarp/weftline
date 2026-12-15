@@ -58,6 +58,7 @@ pub(crate) fn http_error(status: StatusCode, code: &str, message: impl Into<Stri
 pub(crate) fn api_error_to_rpc(err: ApiError) -> RpcError {
     let code = match err {
         ApiError::NotFound => "not_found",
+        ApiError::Invalid(_) => "invalid",
         ApiError::Conflict => "conflict",
         ApiError::Busy => "busy",
         ApiError::Overloaded => "overloaded",
@@ -70,6 +71,7 @@ pub(crate) fn api_error_to_rpc(err: ApiError) -> RpcError {
 pub(crate) fn api_error_to_http(err: ApiError) -> Response {
     let (status, code) = match err {
         ApiError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+        ApiError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
         ApiError::Conflict => (StatusCode::CONFLICT, "conflict"),
         ApiError::Busy => (StatusCode::CONFLICT, "busy"),
         ApiError::Overloaded => (StatusCode::TOO_MANY_REQUESTS, "overloaded"),

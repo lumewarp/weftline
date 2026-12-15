@@ -160,7 +160,7 @@ Sessions belong strictly to the plugin that created them. No configuration optio
 - Separate sessions within the same plugin share neither history nor context.
 - The model cannot see other sessions; core provides no cross-session search or merge APIs.
 
-One exception is deliberate: configuring another plugin's `model.before` hook (**Reserved**) grants that plugin read access to the session's conversation through `hook.read` while the hook call is open (see [Section 6](#6-hook)). Configure only trusted plugins.
+One exception is deliberate: configuring another plugin's `model.before` hook grants that plugin read access to the session's conversation through `hook.read` while the hook call is open (see [Section 6](#6-hook)). Configure only trusted plugins.
 
 ### Other Trigger Methods
 
@@ -168,7 +168,7 @@ One exception is deliberate: configuring another plugin's `model.before` hook (*
 |---|---|
 | `run.cancel { run_id }` | Cancels the run and returns `{ run_id, status }`. Terminal runs are unchanged. |
 | `run.get { run_id }` | Returns current run status and final result. |
-| `session.reset { session }` | Starts a fresh history boundary for future runs and clears any stored `model.before` replacement (**Reserved**); returns `{}`. Returns `busy` if a run is active. |
+| `session.reset { session }` | Starts a fresh history boundary for future runs and clears any stored `model.before` replacement; returns `{}`. Returns `busy` if a run is active. |
 
 Always pass the unprefixed `session` name (without `<plugin>/`).
 
@@ -180,7 +180,7 @@ Core sends the last `history_runs` runs of the session (default `20`) as whole r
 
 When `vision: true` is enabled on the model, images returned by tools in the **current run** are attached in a `user` message following that turn's tool results. Tool images from prior runs are not re-sent—only their text markers remain. Once image inputs are enabled (**Reserved**), user input images from included earlier runs are sent again (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved)). A model request never contains more than 10 images or 12 MiB in total; core keeps the newest images and replaces the rest with text markers.
 
-If the model reports context-length overflow, core follows the `too_long` path in [Section 6](#6-hook) (**Reserved** for `model.before`): with `model.before` hooks, it asks them once more for that turn; if nothing was replaced or it is still too long, it halves the history window and retries down to zero history before failing with `context_too_long`. Without `model.before` hooks, it halves the history as before.
+If the model reports context-length overflow, core follows the `too_long` path in [Section 6](#6-hook): with `model.before` hooks, it asks them once more for that turn; if nothing was replaced or it is still too long, it halves the history window and retries down to zero history before failing with `context_too_long`. Without `model.before` hooks, it halves the history as before.
 
 ### User-Uploaded Inputs (Reserved)
 
@@ -304,7 +304,7 @@ Hooks pause execution to inspect, modify, or gate critical transitions:
 | Hook Point | Typical Use |
 |---|---|
 | `run.before` | Inject instructions/background, enforce quotas |
-| `model.before` (**Reserved**) | Replace earlier conversation before each model call |
+| `model.before` | Replace earlier conversation before each model call |
 | `tool.before` | Approval gates, argument validation |
 
 For passive observation (logging, metrics, notifications), use **Subscribe** instead of hooks.
@@ -377,7 +377,7 @@ A `run.before` `mutate` hook can inject text into the run:
 - Injected content is persisted in the event log so restarts reuse the exact same snapshot.
 - Exceeding `max_added_bytes` (default 32 KiB) fails the hook.
 
-### `model.before` (Reserved)
+### `model.before`
 
 `model.before` runs once before each model call for a turn. It supports `mutate` only: `mode: gate` is rejected by config validation as reserved, and `match` is not allowed. The plugin registers `model.before` in `initialize` and needs `hook:model.before` in `plugins.<name>.allow`. Several hooks run in config order and each sees the conversation left by the one before. No LLM concurrency slot is held while waiting for the hook.
 
@@ -438,7 +438,7 @@ A hook replies `{ "action": "continue" }` or:
 
 The replacement is stored with the session in the same SQLite transaction that marks the hook as answered. It applies to later turns and later runs until it is replaced again or the session is reset. Events and stored records are not changed or deleted. Each hook's accepted replacement commits with its answer, so a later hook's failure does not undo an earlier one.
 
-`on_failure` is `continue` by default, which skips the failed hook and leaves the conversation unchanged by it; `block` fails the run with `blocked_by_hook`. An offline hook plugin makes every turn wait for its `timeout`; set `timeout` short for this hook.
+`on_failure` is `continue` by default, which skips the failed hook and leaves the conversation unchanged by it; `block` fails the run with `blocked_by_hook`. An offline hook plugin makes every turn wait for its `timeout`, so make it no longer than the plugin needs: short if it answers from work it did earlier, longer if it summarizes while core waits.
 
 `history_runs` still limits which earlier runs are considered at all. Use a high `history_runs` value for agents with this hook so the hook can see and replace older history.
 
@@ -489,7 +489,7 @@ Only the plugin that owns the open `model.before` hook can read its conversation
 - The current run's input is included as an `input` entry at its position in the conversation. Steered messages are also `input` entries at their positions. Replies and parts hidden by `history_runs` or by an existing replacement are not included.
 - A page's serialized JSON stays below `server.max_message_bytes`. Entries are packed whole. If one text field (replacement text, input, reply text, a tool argument, or tool result text) is too large to fit in a page, core cuts it to fit and sets `"truncated": true` on that entry. If an entry still does not fit as the only entry, core also cuts its remaining text fields until the page fits, marking the entry `"truncated": true`. The cut text is not returned by later pages; `next` continues with the following entry.
 
-This interface is **Reserved**; `hook.read` on a hook that does not exist returns `not_found`.
+`hook.read` on a hook that does not exist returns `not_found`.
 
 ### Context Visibility
 
@@ -656,6 +656,6 @@ Before accepting new work, core recovers incomplete runs from SQLite: expired ho
 - Real-time audio or video streaming
 - Plugin-replaceable agent loops, LLM providers, or storage engines (extended via Rust traits in core)
 - Multi-replica core sharing a single database
-- Reserved protocol features: `model.before` hooks (including replacement storage and `hook.read`), `run.steered` events, `when_busy: "steer"`, and user image inputs with `POST /v1/blobs`
+- Reserved protocol features: `run.steered` events, `when_busy: "steer"`, and user image inputs with `POST /v1/blobs`
 - `model.before` gates (`mode: gate`) and spending caps
 - Automatic event retention pruning (all records are retained in v1); uploaded blobs not used by a run are deleted after one hour (see [User-Uploaded Inputs](#user-uploaded-inputs-reserved))

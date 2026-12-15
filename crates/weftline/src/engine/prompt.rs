@@ -3,17 +3,18 @@
 use crate::tools::is_valid_wire_name;
 use crate::types::{
     ChatMessage, Injections, InputPart, JsonObject, ModelToolCall, PastRun, RunImages, RunState,
-    ToolImage, ToolOutcome, ToolResult, Turn,
+    SessionReplacement, ToolImage, ToolOutcome, ToolResult, Turn,
 };
 
 const UNKNOWN_WARNING: &str = "Outcome unknown: the tool may already have taken effect. Check the current state before trying again.";
 
 /// Builds the full message list for an LLM call from the agent's prompt,
-/// past runs (oldest first), and the current run's state.
+/// past runs (oldest first), optional session replacement, and the current run's state.
 pub(crate) fn build_messages(
     agent_prompt: &str,
     state: &RunState,
     history: &[PastRun],
+    replacement: Option<&SessionReplacement>,
     run_images: &RunImages,
 ) -> Vec<ChatMessage> {
     let mut messages = Vec::new();
@@ -22,10 +23,24 @@ pub(crate) fn build_messages(
         messages.push(ChatMessage::System(system));
     }
 
+    if let Some(rep) = replacement
+        && !rep.text.is_empty()
+    {
+        push_user_message(&mut messages, rep.text.clone());
+    }
+
     let mut omission_noted = false;
     for past in history {
-        push_user_message(&mut messages, format_input(&past.input));
+        let input_replaced = replacement.is_some_and(|rep| past.seq <= rep.through_run_seq);
+        if !input_replaced {
+            push_user_message(&mut messages, format_input(&past.input));
+        }
         for turn in &past.turns {
+            if replacement.is_some_and(|rep| {
+                (past.seq, turn.number) <= (rep.through_run_seq, rep.through_turn_number)
+            }) {
+                continue;
+            }
             push_turn(&mut messages, turn, false, None, &mut omission_noted);
         }
     }
@@ -35,6 +50,11 @@ pub(crate) fn build_messages(
         format_current_input(&state.run.input, state.injections.as_ref()),
     );
     for turn in &state.turns {
+        if replacement.is_some_and(|rep| {
+            (state.run.seq, turn.number) <= (rep.through_run_seq, rep.through_turn_number)
+        }) {
+            continue;
+        }
         push_turn(
             &mut messages,
             turn,
@@ -295,7 +315,7 @@ mod tests {
     #[test]
     fn empty_prompt_and_no_instructions_omits_system_message() {
         let state = make_state("hello", None, Vec::new());
-        let msgs = build_messages("", &state, &[], &RunImages::default());
+        let msgs = build_messages("", &state, &[], None, &RunImages::default());
         assert_eq!(msgs, vec![ChatMessage::User("hello".to_owned())]);
     }
 
@@ -318,7 +338,7 @@ mod tests {
             }],
         };
         let state = make_state("recommend a song", Some(inj), Vec::new());
-        let msgs = build_messages("Base prompt.", &state, &[], &RunImages::default());
+        let msgs = build_messages("Base prompt.", &state, &[], None, &RunImages::default());
         assert_eq!(msgs.len(), 2);
         assert_eq!(
             msgs[0],
@@ -343,6 +363,8 @@ mod tests {
     #[test]
     fn past_runs_strip_reasoning_while_current_run_keeps_reasoning() {
         let past = PastRun {
+            id: RunId("run_old".to_owned()),
+            seq: 1,
             input: vec![InputPart::Text {
                 text: "old q".to_owned(),
             }],
@@ -373,7 +395,7 @@ mod tests {
             usage: None,
         };
         let state = make_state("new q", None, vec![cur_turn]);
-        let msgs = build_messages("sys", &state, &[past], &RunImages::default());
+        let msgs = build_messages("sys", &state, &[past], None, &RunImages::default());
         assert_eq!(
             msgs,
             vec![
@@ -405,12 +427,16 @@ mod tests {
     #[test]
     fn merges_neighbouring_user_messages_and_drops_empty_assistant_turns() {
         let past_no_turns = PastRun {
+            id: RunId("run_p1".to_owned()),
+            seq: 1,
             input: vec![InputPart::Text {
                 text: "first".to_owned(),
             }],
             turns: Vec::new(),
         };
         let past_empty_turn = PastRun {
+            id: RunId("run_p2".to_owned()),
+            seq: 2,
             input: vec![InputPart::Text {
                 text: "second".to_owned(),
             }],
@@ -428,6 +454,7 @@ mod tests {
             "",
             &state,
             &[past_no_turns, past_empty_turn],
+            None,
             &RunImages::default(),
         );
         assert_eq!(
