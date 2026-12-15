@@ -14,12 +14,21 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import http.client
 import itertools
 import json
+import os
 import random
+import socket
+import ssl
+import stat
 import sys
+import threading
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
@@ -34,6 +43,22 @@ _FATAL = frozenset(
     {"unauthorized", "forbidden", "unsupported_version", "invalid", "conflict"}
 )
 _PRE_READY = frozenset({"initialize", "events.subscribe", "events.ack"})
+_IN_HOOK_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "weftline_in_hook_call", default=False
+)
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_SUPPORTED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
+_HTTP_ERROR_CODES = {
+    400: "invalid",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    410: "not_found",
+    413: "invalid",
+    429: "overloaded",
+    500: "internal",
+}
 
 
 class FatalError(Exception):
@@ -50,6 +75,49 @@ class WeftlineError(Exception):
     def __init__(self, code: str, message: str, data: Any = None) -> None:
         super().__init__(f"{code}: {message}")
         self.code, self.message, self.data = code, message, data
+
+
+def _canonical_image_mime(value: str) -> str | None:
+    base = value.split(";", 1)[0].strip().lower()
+    return base if base in _SUPPORTED_IMAGE_MIMES else None
+
+
+def _detect_image_mime(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _blob_http_error(status: int, body: bytes) -> WeftlineError:
+    code: str | None = None
+    message = ""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            raw_code = error.get("code")
+            raw_message = error.get("message")
+            if isinstance(raw_code, str) and raw_code:
+                code = raw_code
+            if isinstance(raw_message, str):
+                message = raw_message
+        elif isinstance(error, str):
+            message = error
+    if code is None:
+        code = _HTTP_ERROR_CODES.get(status, "internal")
+    if not message:
+        if 300 <= status < 400:
+            message = f"core returned redirect ({status}); refusing to follow"
+        else:
+            message = f"core returned HTTP {status}"
+    return WeftlineError(code, message)
 
 
 class _UnknownMethod(Exception):
@@ -306,10 +374,15 @@ class WeftlineClient:
             params = message.get("params")
             if not isinstance(params, dict):
                 raise WeftlineError("invalid", "hook.call params must be an object")
+            token = _IN_HOOK_CALL.set(True)
+            try:
+                result = await self._on_hook(params)
+            finally:
+                _IN_HOOK_CALL.reset(token)
             reply: Params = {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": await self._on_hook(params),
+                "result": result,
             }
         except _UnknownMethod:
             reply = _error_reply(req_id, -32601, "method not found")
@@ -348,7 +421,10 @@ class WeftlineClient:
     ) -> Any:
         """Send a request and wait for the reply with the matching id."""
         if not self._ready.is_set() and method not in _PRE_READY:
-            raise ConnectionLost("not initialized")
+            if _IN_HOOK_CALL.get():
+                await self.wait_ready(timeout=timeout)
+            else:
+                raise ConnectionLost("not initialized")
         ws = self._ws
         if ws is None:
             raise ConnectionLost("not connected")
@@ -401,6 +477,161 @@ class WeftlineClient:
             {"name": name, "cursor": cursor},
             timeout=self._request_timeout,
         )
+
+    def _blob_endpoint(self) -> tuple[str, str, int]:
+        parsed = urlsplit(self.url)
+        scheme = parsed.scheme.lower()
+        if scheme == "ws":
+            http_scheme, default_port = "http", 80
+        elif scheme == "wss":
+            http_scheme, default_port = "https", 443
+        else:
+            raise ValueError(f"unsupported URL scheme for uploads: {parsed.scheme!r}")
+        if not parsed.hostname:
+            raise ValueError(f"invalid WebSocket URL: {self.url!r}")
+        return http_scheme, parsed.hostname, parsed.port or default_port
+
+    async def upload_image(
+        self,
+        path_or_bytes: str | Path | bytes | bytearray,
+        mime_type: str | None = None,
+    ) -> str:
+        """Upload one PNG, JPEG, or WebP image to POST /v1/blobs."""
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            data = bytes(path_or_bytes)
+            source = "image"
+        else:
+            path = Path(os.path.expanduser(str(path_or_bytes)))
+            source = str(path)
+            st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"not a regular file: {path}")
+            if st.st_size > MAX_IMAGE_BYTES:
+                raise ValueError("image exceeds 5 MiB limit")
+            data = path.read_bytes()
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError("image exceeds 5 MiB limit")
+        if not data:
+            raise ValueError(f"{source}: empty image")
+        detected = _detect_image_mime(data)
+        if detected is None:
+            raise ValueError(
+                f"{source}: unsupported image type (expected PNG, JPEG, or WebP)"
+            )
+        if mime_type is not None:
+            if not isinstance(mime_type, str):
+                raise ValueError(f"unsupported mime_type: {mime_type!r}")
+            canonical = _canonical_image_mime(mime_type)
+            if canonical is None:
+                raise ValueError(f"unsupported mime_type: {mime_type!r}")
+            if canonical != detected:
+                raise ValueError(
+                    f"image bytes are {detected}, not {mime_type!r}"
+                )
+
+        cancel_event = threading.Event()
+        lock = threading.Lock()
+        holder: list[http.client.HTTPConnection | None] = [None]
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                self._upload_image_sync, data, detected, cancel_event, lock, holder
+            )
+        )
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            with lock:
+                conn = holder[0]
+            if conn is not None:
+                sock = conn.sock
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    conn.close()
+            with contextlib.suppress(BaseException):
+                await task
+            raise
+
+    def _upload_image_sync(
+        self,
+        data: bytes,
+        mime: str,
+        cancel: threading.Event,
+        lock: threading.Lock,
+        holder: list[http.client.HTTPConnection | None],
+    ) -> str:
+        if cancel.is_set():
+            raise asyncio.CancelledError
+        scheme, host, port = self._blob_endpoint()
+        if scheme == "https":
+            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                host,
+                port,
+                timeout=self._request_timeout,
+                context=ssl.create_default_context(),
+            )
+        else:
+            conn = http.client.HTTPConnection(
+                host, port, timeout=self._request_timeout
+            )
+        with lock:
+            holder[0] = conn
+        send_error: OSError | None = None
+        try:
+            try:
+                conn.putrequest("POST", "/v1/blobs")
+                conn.putheader("Authorization", f"Bearer {self.token}")
+                conn.putheader("Content-Type", mime)
+                conn.putheader("Content-Length", str(len(data)))
+                conn.endheaders()
+            except (OSError, http.client.HTTPException) as exc:
+                if cancel.is_set():
+                    raise asyncio.CancelledError from exc
+                raise ConnectionLost(f"cannot upload image: {exc}") from exc
+            if cancel.is_set():
+                raise asyncio.CancelledError
+            try:
+                conn.send(data)
+            except OSError as exc:
+                if cancel.is_set():
+                    raise asyncio.CancelledError from exc
+                send_error = exc
+            if cancel.is_set():
+                raise asyncio.CancelledError
+            if send_error is not None and conn.sock is None:
+                raise ConnectionLost(
+                    f"image upload failed: {send_error.strerror or send_error}"
+                ) from send_error
+            try:
+                response = conn.getresponse()
+                body = response.read(64 * 1024)
+            except (OSError, http.client.HTTPException) as exc:
+                if cancel.is_set():
+                    raise asyncio.CancelledError from exc
+                if isinstance(exc, TimeoutError):
+                    raise TimeoutError("image upload timed out") from exc
+                if send_error is not None:
+                    raise ConnectionLost(
+                        f"image upload failed: {send_error.strerror or send_error}"
+                    ) from send_error
+                raise ConnectionLost(f"image upload failed: {exc}") from exc
+            if response.status != 201:
+                raise _blob_http_error(response.status, body)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise WeftlineError("internal", "core returned invalid JSON") from exc
+            blob_id = payload.get("blob_id") if isinstance(payload, dict) else None
+            if not isinstance(blob_id, str) or not blob_id:
+                raise WeftlineError("internal", "core returned an invalid blob id")
+            return blob_id
+        finally:
+            with lock:
+                holder[0] = None
+            with contextlib.suppress(OSError):
+                conn.close()
 
     async def close(self) -> None:
         self._closing = True

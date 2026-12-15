@@ -12,9 +12,9 @@
 
 WEFTLINE_URL defaults to ws://127.0.0.1:8787/plugin/v1. Set WORKSPACE_FILES_TOKEN
 (and optionally WORKSPACE_URL, default http://127.0.0.1:8001) to enable /upload
-and /download. Ctrl-C cancels an active file transfer, or cancels the active
-run, or quits when neither is running. /reset clears the session history,
-/quit exits.
+and /download. /image attaches an uploaded image to the next message. Ctrl-C
+cancels an active transfer, or cancels the active run, or quits when neither is
+running. /reset clears the session history, /quit exits.
 
 Input and output take separate paths: `repl` sends each line as a `run.start`
 with `when_busy: "steer"`, and everything the agent says comes back through
@@ -35,10 +35,12 @@ import uuid
 from typing import TextIO
 
 from cli_files import (
+    AttachedImage,
     file_client_from_env,
-    format_attachments,
     format_export_hint,
+    format_input_parts,
     handle_download,
+    handle_image,
     handle_upload,
 )
 from weftline_files import FileClient, UploadedFile
@@ -72,7 +74,9 @@ class Chat:
         # Requests that core has not answered yet, by request id.
         self.pending: dict[str, dict] = {}
         self.pending_attachments: dict[str, list[UploadedFile]] = {}
+        self.pending_images: dict[str, list[AttachedImage]] = {}
         self.attachments: list[UploadedFile] = []
+        self.images: list[AttachedImage] = []
         self.active_transfer: asyncio.Task | None = None
         self.sending: set[str] = set()
         self.cancel_requested: set[str] = set()
@@ -115,7 +119,10 @@ class Chat:
             self.screen.at_line_start = True  # the person pressed Enter
             command = line.strip()
             if not command:
-                self._prompt()
+                if self.images:
+                    self.submit("")
+                else:
+                    self._prompt()
                 continue
             if command.startswith("/"):
                 name, _, rest = command.partition(" ")
@@ -129,6 +136,11 @@ class Chat:
                             self.file_client, rest, self.attachments, self.screen
                         )
                     )
+                elif name == "/image":
+                    await self._run_transfer(
+                        handle_image(self.client, rest, self.images, self.screen),
+                        label="image",
+                    )
                 elif name == "/download":
                     await self._run_transfer(
                         handle_download(self.file_client, rest, self.screen)
@@ -140,7 +152,7 @@ class Chat:
             self.submit(line)
         self.quit.set()
 
-    async def _run_transfer(self, coro) -> None:
+    async def _run_transfer(self, coro, label: str = "file") -> None:
         task = asyncio.create_task(coro)
         self.active_transfer = task
         try:
@@ -148,7 +160,7 @@ class Chat:
         except asyncio.CancelledError:
             if self.quit.is_set():
                 raise
-            self.screen.line("[file] transfer cancelled")
+            self.screen.line(f"[{label}] transfer cancelled")
         finally:
             if self.active_transfer is task:
                 self.active_transfer = None
@@ -160,12 +172,13 @@ class Chat:
         request_id = f"cli-{uuid.uuid4().hex}"
         attached = list(self.attachments)
         self.attachments.clear()
-        full_text = format_attachments(text, attached)
+        attached_images = list(self.images)
+        self.images.clear()
         params = {
             "agent": self.agent,
             "session": self.session,
             "request_id": request_id,
-            "input": [{"type": "text", "text": full_text}],
+            "input": format_input_parts(text, attached, attached_images),
             "when_busy": "steer",
         }
         if self.user:
@@ -173,6 +186,8 @@ class Chat:
         self.pending[request_id] = params
         if attached:
             self.pending_attachments[request_id] = attached
+        if attached_images:
+            self.pending_images[request_id] = attached_images
         task = asyncio.create_task(self._send_pending(request_id))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -354,16 +369,39 @@ class Chat:
                     self.screen.line("[no reply from core; retrying]")
                     continue
                 except WeftlineError as exc:
-                    self.pending.pop(request_id, None)
+                    params = self.pending.pop(request_id, None) or {}
                     restored = self.pending_attachments.pop(request_id, [])
+                    restored_images = self.pending_images.pop(request_id, [])
+                    was_cancelled = request_id in self.cancel_requested
+                    self.cancel_requested.discard(request_id)
+                    if (
+                        restored_images
+                        and exc.code in ("invalid", "not_found")
+                        and not was_cancelled
+                    ):
+                        # Sending the text alone would ask something else than the
+                        # person meant, so show it again and let them decide.
+                        self.screen.line(
+                            f"[image] message not sent ({exc.code}: "
+                            f"{one_line(exc.message)})"
+                        )
+                        for part in params.get("input", []):
+                            if part["type"] == "text":
+                                self.screen.line(f"[image] your text was: {part['text']}")
+                        if restored:
+                            self.attachments = restored + self.attachments
+                        self._prompt()
+                        return
                     if restored:
-                        # Core never accepted the message; keep the attachments.
                         self.attachments = restored + self.attachments
+                    if restored_images:
+                        self.images = restored_images + self.images
                     self.screen.line(f"[cannot start] {exc.code}: {exc.message}")
                     self._prompt()
                     return
                 self.pending.pop(request_id, None)
                 self.pending_attachments.pop(request_id, None)
+                self.pending_images.pop(request_id, None)
                 result = result if isinstance(result, dict) else {}
                 run_id = result.get("run_id")
                 run_id = run_id if isinstance(run_id, str) else ""

@@ -1,9 +1,11 @@
-"""File command helpers (/upload, /download, and export hints) for cli_chat.py."""
+"""File command helpers (/upload, /download, /image, and export hints) for cli_chat.py."""
 
 from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
+from pathlib import Path
 
 from weftline_files import (
     DEFAULT_WORKSPACE_URL,
@@ -14,9 +16,18 @@ from weftline_files import (
     is_valid_file_id,
     sanitize_filename,
 )
+from weftline_plugin import ConnectionLost, WeftlineClient, WeftlineError
 from terminal import Screen, one_line
 
 _SIZE_RE = re.compile(r"^(\d+)(?:\s+bytes)?$", re.IGNORECASE)
+MAX_ATTACHED_IMAGES = 10
+
+
+@dataclass(frozen=True)
+class AttachedImage:
+    blob_id: str
+    name: str
+    size: int
 
 
 def file_client_from_env() -> FileClient | None:
@@ -44,6 +55,73 @@ def format_attachments(text: str, attachments: list[UploadedFile]) -> str:
         for item in attachments
     ]
     return text + "\n" + "\n".join(lines)
+
+
+def format_input_parts(
+    text: str,
+    attachments: list[UploadedFile],
+    images: list[AttachedImage],
+) -> list[dict[str, str]]:
+    """Put the text (with workspace file lines) before the images."""
+    parts: list[dict[str, str]] = []
+    full_text = format_attachments(text, attachments)
+    if full_text.strip():
+        parts.append({"type": "text", "text": full_text})
+    for image in images:
+        parts.append({"type": "image", "blob_id": image.blob_id})
+    return parts
+
+
+def _client_error_text(exc: Exception) -> str:
+    if isinstance(exc, WeftlineError):
+        return f"{exc.code}: {one_line(exc.message)}"
+    if isinstance(exc, ConnectionLost):
+        return one_line(str(exc) or "connection lost")
+    if isinstance(exc, TimeoutError):
+        return "timed out"
+    if isinstance(exc, OSError):
+        return one_line(exc.strerror or str(exc))
+    return one_line(str(exc))
+
+
+async def handle_image(
+    client: WeftlineClient | None,
+    raw_arg: str,
+    images: list[AttachedImage],
+    screen: Screen,
+) -> None:
+    if client is None:
+        screen.line("[image] not connected")
+        return
+    path_arg = strip_matching_quotes(raw_arg)
+    if not path_arg:
+        screen.line("[image] usage: /image <file>")
+        return
+    if len(images) >= MAX_ATTACHED_IMAGES:
+        screen.line(
+            f"[image] at most {MAX_ATTACHED_IMAGES} images can be attached to one message"
+        )
+        return
+    path = Path(os.path.expanduser(path_arg))
+    name = path.name or path_arg
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        screen.line(
+            f"[image] upload failed: {one_line(name)}: {_client_error_text(exc)}"
+        )
+        return
+    try:
+        blob_id = await client.upload_image(path)
+    except (WeftlineError, ConnectionLost, TimeoutError, OSError, ValueError) as exc:
+        screen.line(
+            f"[image] upload failed: {one_line(name)}: {_client_error_text(exc)}"
+        )
+        return
+    images.append(AttachedImage(blob_id=blob_id, name=name, size=size))
+    screen.line(
+        f"[image] {one_line(name)} ({format_size(size)}) is attached to your next message"
+    )
 
 
 def format_export_hint(tool: object, outcome: object, text: object) -> str | None:

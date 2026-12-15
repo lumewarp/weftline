@@ -776,5 +776,393 @@ class CliFilesTests(unittest.TestCase):
             await core.stop()
 
 
+class CliImageTests(unittest.TestCase):
+    PNG = b"\x89PNG\r\n\x1a\n" + b"SECRET_IMAGE_DATA_ONE"
+    JPEG = b"\xff\xd8\xff\xe0" + b"SECRET_IMAGE_DATA_TWO"
+    WEBP = b"RIFF\x18\x00\x00\x00WEBP" + b"SECRET_IMAGE_DATA_THREE"
+
+    async def _wait_for(self, predicate, timeout: float = 5.0) -> None:
+        async def loop() -> None:
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(loop(), timeout)
+
+    async def _connect(self, core, blob):
+        import test_plugins as tp
+
+        await core.start()
+        out = io.StringIO()
+        chat = Chat(None, "assistant", "default", out=out)
+        client = WeftlineClient(
+            core.url,
+            core.token,
+            "cli/0.1.0",
+            on_event=chat.on_event,
+            initial_backoff=0.01,
+            max_backoff=0.05,
+        )
+        upload_client = WeftlineClient(
+            f"ws://127.0.0.1:{blob.port}/plugin/v1", core.token, "cli/0.1.0"
+        )
+
+        async def upload_image(path_or_bytes, mime_type=None):
+            return await upload_client.upload_image(path_or_bytes, mime_type)
+
+        client.upload_image = upload_image  # type: ignore[method-assign]
+        chat.client = client
+        await client.subscribe(chat.subscription, tp.FILTER)
+        task = await tp.start_client(core, client)
+        await asyncio.wait_for(core.subscribe_queue.get(), 5)
+        return chat, client, out, task
+
+    @_async_test()
+    async def test_image_commands_attach_text_first_and_reset_keeps_images(self) -> None:
+        import test_plugins as tp
+
+        core = tp.FakeCore()
+        with tp.FakeBlobServer(token=core.token) as blob, tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            f1 = Path(tmp) / "my photo.png"
+            f1.write_bytes(self.PNG)
+            f2 = home / "small.jpg"
+            f2.write_bytes(self.JPEG)
+            f3 = Path(tmp) / "third.webp"
+            f3.write_bytes(self.WEBP)
+            chat = client = task = repl_task = None
+            q: asyncio.Queue[str | None] = asyncio.Queue()
+            try:
+                with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                    chat, client, out, task = await self._connect(core, blob)
+                    await q.put(f'/image "{f1}"')
+                    await q.put("/image ~/small.jpg")
+                    await q.put(f"/image {f3}")
+                    await q.put("/reset")
+                    await q.put("look at these")
+                    repl_task = asyncio.create_task(chat.repl(q.get))
+                    req = await asyncio.wait_for(core.run_start_queue.get(), 10)
+                    self.assertEqual(
+                        req["input"],
+                        [
+                            {"type": "text", "text": "look at these"},
+                            {"type": "image", "blob_id": "blob_1"},
+                            {"type": "image", "blob_id": "blob_2"},
+                            {"type": "image", "blob_id": "blob_3"},
+                        ],
+                    )
+                    self.assertEqual(req["when_busy"], "steer")
+                    self.assertEqual(
+                        [u["content_type"] for u in blob.uploads],
+                        ["image/png", "image/jpeg", "image/webp"],
+                    )
+                    self.assertEqual(
+                        [u["body"] for u in blob.uploads],
+                        [self.PNG, self.JPEG, self.WEBP],
+                    )
+                    rendered = out.getvalue()
+                    self.assertIn("[session reset]", rendered)
+                    for name, payload in (
+                        ("my photo.png", self.PNG),
+                        ("small.jpg", self.JPEG),
+                        ("third.webp", self.WEBP),
+                    ):
+                        self.assertIn(
+                            f"[image] {name} ({format_size(len(payload))}) "
+                            "is attached to your next message",
+                            rendered,
+                        )
+                    self.assertEqual(
+                        rendered.count("is attached to your next message"), 3
+                    )
+                    self.assertNotIn("SECRET_IMAGE_DATA", rendered)
+                    self.assertNotIn(core.token, rendered)
+                    await self._wait_for(lambda: bool(chat.open_runs))
+                    await core.send_event(
+                        "run.completed", {}, run_id=chat.open_runs[0]
+                    )
+                    await asyncio.wait_for(core.ack_queue.get(), 5)
+                    await q.put("/quit")
+                    await asyncio.wait_for(repl_task, 5)
+            finally:
+                if repl_task is not None and not repl_task.done():
+                    repl_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                        await asyncio.wait_for(repl_task, 5)
+                if chat is not None and client is not None and task is not None:
+                    await chat.stop()
+                    await tp.stop_client(client, task)
+                await core.stop()
+
+    @_async_test(30)
+    async def test_image_limit_and_empty_line_sends_images_alone(self) -> None:
+        import test_plugins as tp
+
+        core = tp.FakeCore()
+        with tp.FakeBlobServer(token=core.token) as blob, tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "pic.png"
+            f.write_bytes(self.PNG)
+            chat = client = task = repl_task = None
+            q: asyncio.Queue[str | None] = asyncio.Queue()
+            try:
+                chat, client, out, task = await self._connect(core, blob)
+                for _ in range(11):
+                    await q.put(f"/image {f}")
+                await q.put("")
+                repl_task = asyncio.create_task(chat.repl(q.get))
+                req = await asyncio.wait_for(core.run_start_queue.get(), 10)
+                self.assertEqual(
+                    req["input"],
+                    [
+                        {"type": "image", "blob_id": f"blob_{i}"}
+                        for i in range(1, 11)
+                    ],
+                )
+                self.assertEqual(len(blob.uploads), 10)
+                rendered = out.getvalue()
+                self.assertIn(
+                    "at most 10 images can be attached to one message", rendered
+                )
+                self.assertEqual(
+                    rendered.count("is attached to your next message"), 10
+                )
+                await self._wait_for(lambda: bool(chat.open_runs))
+                await core.send_event(
+                    "run.completed", {}, run_id=chat.open_runs[0]
+                )
+                await asyncio.wait_for(core.ack_queue.get(), 5)
+                await q.put("/quit")
+                await asyncio.wait_for(repl_task, 5)
+            finally:
+                if repl_task is not None and not repl_task.done():
+                    repl_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                        await asyncio.wait_for(repl_task, 5)
+                if chat is not None and client is not None and task is not None:
+                    await chat.stop()
+                    await tp.stop_client(client, task)
+                await core.stop()
+
+    @_async_test()
+    async def test_refused_image_message_is_not_sent_and_shows_the_text(self) -> None:
+        import test_plugins as tp
+
+        core = tp.FakeCore()
+        with tp.FakeBlobServer(token=core.token) as blob, tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "pic.png"
+            f.write_bytes(self.PNG)
+            chat = client = task = repl_task = None
+            q: asyncio.Queue[str | None] = asyncio.Queue()
+            try:
+                chat, client, out, task = await self._connect(core, blob)
+                core.run_start_error = "invalid"
+                await q.put(f"/image {f}")
+                await q.put("what is this?")
+                repl_task = asyncio.create_task(chat.repl(q.get))
+                first = await asyncio.wait_for(core.run_start_queue.get(), 10)
+                self.assertEqual(
+                    first["input"],
+                    [
+                        {"type": "text", "text": "what is this?"},
+                        {"type": "image", "blob_id": "blob_1"},
+                    ],
+                )
+                self.assertEqual(len(blob.uploads), 1)
+                await self._wait_for(
+                    lambda: "your text was" in out.getvalue()
+                    and out.getvalue().endswith("> ")
+                )
+                rendered = out.getvalue()
+                self.assertIn("[image] message not sent (invalid: test error)", rendered)
+                self.assertIn("[image] your text was: what is this?", rendered)
+                self.assertEqual(chat.images, [])
+                self.assertNotIn("SECRET_IMAGE_DATA", rendered)
+                self.assertNotIn(core.token, rendered)
+                await q.put("/quit")
+                await asyncio.wait_for(repl_task, 5)
+                self.assertEqual(len(core.run_starts), 1)
+            finally:
+                if repl_task is not None and not repl_task.done():
+                    repl_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                        await asyncio.wait_for(repl_task, 5)
+                if chat is not None and client is not None and task is not None:
+                    await chat.stop()
+                    await tp.stop_client(client, task)
+                await core.stop()
+
+    @_async_test()
+    async def test_image_only_not_found_and_bad_uploads_keep_prompt(self) -> None:
+        import test_plugins as tp
+
+        core = tp.FakeCore()
+        with tp.FakeBlobServer(token=core.token) as blob, tempfile.TemporaryDirectory() as tmp:
+            valid = Path(tmp) / "valid.png"
+            valid.write_bytes(self.PNG)
+            bad = Path(tmp) / "bad.txt"
+            bad.write_text("not an image", encoding="utf-8")
+            missing = Path(tmp) / "missing.png"
+            chat = client = task = repl_task = None
+            q: asyncio.Queue[str | None] = asyncio.Queue()
+            try:
+                chat, client, out, task = await self._connect(core, blob)
+                core.run_start_error = "not_found"
+                await q.put(f"/image {missing}")
+                await q.put(f"/image {bad}")
+                await q.put(f"/image {valid}")
+                await q.put("")
+                repl_task = asyncio.create_task(chat.repl(q.get))
+                req = await asyncio.wait_for(core.run_start_queue.get(), 10)
+                self.assertEqual(
+                    req["input"], [{"type": "image", "blob_id": "blob_1"}]
+                )
+                await self._wait_for(
+                    lambda: "[image] message not sent (not_found: test error)"
+                    in out.getvalue()
+                    and out.getvalue().endswith("> ")
+                )
+                rendered = out.getvalue()
+                self.assertEqual(rendered.count("upload failed"), 2)
+                self.assertIn("unsupported image type", rendered)
+                self.assertEqual(
+                    rendered.count("message not sent (not_found: test error)"), 1
+                )
+                self.assertEqual(chat.images, [])
+                self.assertEqual(chat.pending, {})
+                self.assertEqual(len(blob.uploads), 1)
+                await q.put("/quit")
+                await asyncio.wait_for(repl_task, 5)
+                self.assertEqual(len(core.run_starts), 1)
+            finally:
+                if repl_task is not None and not repl_task.done():
+                    repl_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                        await asyncio.wait_for(repl_task, 5)
+                if chat is not None and client is not None and task is not None:
+                    await chat.stop()
+                    await tp.stop_client(client, task)
+                await core.stop()
+
+    @_async_test()
+    async def test_image_message_retry_after_disconnect_uses_same_request(self) -> None:
+        import test_plugins as tp
+
+        core = tp.FakeCore()
+        with tp.FakeBlobServer(token=core.token) as blob, tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "pic.png"
+            f.write_bytes(self.PNG)
+            chat = client = task = repl_task = None
+            q: asyncio.Queue[str | None] = asyncio.Queue()
+            try:
+                chat, client, out, task = await self._connect(core, blob)
+                core.drop_run_start_reply = True
+                await q.put(f"/image {f}")
+                await q.put("retry this")
+                repl_task = asyncio.create_task(chat.repl(q.get))
+                first = await asyncio.wait_for(core.run_start_queue.get(), 10)
+                second = await asyncio.wait_for(core.run_start_queue.get(), 10)
+                self.assertEqual(first, second)
+                self.assertEqual(first["when_busy"], "steer")
+                self.assertEqual(
+                    first["input"],
+                    [
+                        {"type": "text", "text": "retry this"},
+                        {"type": "image", "blob_id": "blob_1"},
+                    ],
+                )
+                self.assertEqual(len(core.run_starts), 2)
+                self.assertEqual(len(core.runs), 1)
+                self.assertEqual(len(blob.uploads), 1)
+                await self._wait_for(
+                    lambda: "[resent]" in out.getvalue() and bool(chat.open_runs)
+                )
+                await core.send_event(
+                    "run.completed", {}, run_id=chat.open_runs[0]
+                )
+                await asyncio.wait_for(core.ack_queue.get(), 5)
+                await q.put("/quit")
+                await asyncio.wait_for(repl_task, 5)
+            finally:
+                if repl_task is not None and not repl_task.done():
+                    repl_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                        await asyncio.wait_for(repl_task, 5)
+                if chat is not None and client is not None and task is not None:
+                    await chat.stop()
+                    await tp.stop_client(client, task)
+                await core.stop()
+
+    @_async_test()
+    async def test_ctrl_c_cancels_image_upload_in_progress(self) -> None:
+        import test_plugins as tp
+
+        core = tp.FakeCore()
+        with tp.FakeBlobServer(token=core.token) as blob, tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "slow.png"
+            f.write_bytes(self.PNG)
+            gate = threading.Event()
+            blob.upload_gate = gate
+            chat = client = task = repl_task = None
+            q: asyncio.Queue[str | None] = asyncio.Queue()
+            try:
+                chat, client, out, task = await self._connect(core, blob)
+                await q.put(f"/image {f}")
+                repl_task = asyncio.create_task(chat.repl(q.get))
+                started = await asyncio.wait_for(
+                    asyncio.to_thread(blob.upload_started.wait, 5), 10
+                )
+                self.assertTrue(started)
+                await chat.interrupt()
+                await self._wait_for(
+                    lambda: "[image] transfer cancelled" in out.getvalue()
+                )
+                gate.set()
+                self.assertEqual(chat.images, [])
+                self.assertEqual(core.run_starts, [])
+                self.assertEqual(len(blob.uploads), 1)
+                self.assertNotIn("SECRET_IMAGE_DATA", out.getvalue())
+                await q.put("/quit")
+                await asyncio.wait_for(repl_task, 5)
+            finally:
+                gate.set()
+                if repl_task is not None and not repl_task.done():
+                    repl_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                        await asyncio.wait_for(repl_task, 5)
+                if chat is not None and client is not None and task is not None:
+                    await chat.stop()
+                    await tp.stop_client(client, task)
+                await core.stop()
+
+    @_async_test()
+    async def test_quit_with_attached_image_does_not_send(self) -> None:
+        import test_plugins as tp
+
+        core = tp.FakeCore()
+        with tp.FakeBlobServer(token=core.token) as blob, tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "pic.png"
+            f.write_bytes(self.PNG)
+            chat = client = task = repl_task = None
+            q: asyncio.Queue[str | None] = asyncio.Queue()
+            try:
+                chat, client, out, task = await self._connect(core, blob)
+                await q.put(f"/image {f}")
+                await q.put("/quit")
+                repl_task = asyncio.create_task(chat.repl(q.get))
+                await asyncio.wait_for(repl_task, 5)
+                self.assertTrue(chat.quit.is_set())
+                self.assertEqual(len(chat.images), 1)
+                self.assertEqual(core.run_starts, [])
+            finally:
+                if repl_task is not None and not repl_task.done():
+                    repl_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                        await asyncio.wait_for(repl_task, 5)
+                if chat is not None and client is not None and task is not None:
+                    await chat.stop()
+                    await tp.stop_client(client, task)
+                await core.stop()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

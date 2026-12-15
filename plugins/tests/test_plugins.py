@@ -17,6 +17,7 @@ uses events/queues rather than fixed sleeps.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import io
 import json
@@ -26,12 +27,20 @@ import signal
 import socket
 import sys
 import tempfile
+import threading
 import unittest
 from collections.abc import Awaitable, Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from weftline_plugin import ConnectionLost, FatalError, WeftlineClient, WeftlineError
+from weftline_plugin import (
+    MAX_IMAGE_BYTES,
+    ConnectionLost,
+    FatalError,
+    WeftlineClient,
+    WeftlineError,
+)
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
@@ -469,6 +478,271 @@ class FakeCore:
             )
         )
         return await asyncio.wait_for(future, timeout)
+
+
+class FakeBlobServer:
+    """Threaded HTTP server implementing POST /v1/blobs for client/CLI tests."""
+
+    def __init__(self, token: str = "blob-secret") -> None:
+        self.token = token
+        self.uploads: list[dict[str, Any]] = []
+        self.next_id = 1
+        self.error: tuple[int, str, str] | None = None
+        self.redirect_to: str | None = None
+        self.upload_gate: threading.Event | None = None
+        self.upload_started = threading.Event()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port = 0
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> None:
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                self.close_connection = True
+
+            def do_POST(self) -> None:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(content_length) if content_length else b""
+                parent.uploads.append(
+                    {
+                        "path": self.path,
+                        "authorization": self.headers.get("Authorization", ""),
+                        "content_type": self.headers.get("Content-Type", ""),
+                        "body": body,
+                    }
+                )
+                if parent.redirect_to is not None:
+                    self.send_response(302)
+                    self.send_header("Location", parent.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+                if parent.upload_gate is not None:
+                    parent.upload_started.set()
+                    parent.upload_gate.wait(timeout=10)
+                if self.path != "/v1/blobs":
+                    self._send_json(
+                        404, {"error": {"code": "not_found", "message": "not found"}}
+                    )
+                    return
+                if self.headers.get("Authorization") != f"Bearer {parent.token}":
+                    self._send_json(
+                        401,
+                        {
+                            "error": {
+                                "code": "unauthorized",
+                                "message": "missing or invalid bearer token",
+                            }
+                        },
+                    )
+                    return
+                if parent.error is not None:
+                    status, code, message = parent.error
+                    self._send_json(status, {"error": {"code": code, "message": message}})
+                    return
+                mime = self.headers.get("Content-Type", "")
+                blob_id = f"blob_{parent.next_id}"
+                parent.next_id += 1
+                self._send_json(
+                    201,
+                    {"blob_id": blob_id, "mime_type": mime, "size": len(body)},
+                )
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self.upload_gate is not None:
+            self.upload_gate.set()
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def __enter__(self) -> FakeBlobServer:
+        self.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.stop()
+
+
+class UploadImageTests(unittest.TestCase):
+    PNG = b"\x89PNG\r\n\x1a\n" + b"png-payload"
+    JPEG = b"\xff\xd8\xff\xe0" + b"jpeg-payload"
+    WEBP = b"RIFF\x18\x00\x00\x00WEBP" + b"webp-payload"
+
+    def _client(self, server: FakeBlobServer, token: str | None = None) -> WeftlineClient:
+        return WeftlineClient(
+            f"ws://127.0.0.1:{server.port}/plugin/v1",
+            token if token is not None else server.token,
+            "test/0.1.0",
+        )
+
+    @async_test()
+    async def test_upload_image_detects_type_from_bytes_and_derives_http_url(
+        self,
+    ) -> None:
+        with FakeBlobServer() as srv, tempfile.TemporaryDirectory() as tmp:
+            misleading = Path(tmp) / "looks like jpeg.jpg"
+            misleading.write_bytes(self.PNG)
+            client = self._client(srv)
+
+            self.assertEqual(await client.upload_image(misleading), "blob_1")
+            self.assertEqual(len(srv.uploads), 1)
+            upload = srv.uploads[0]
+            self.assertEqual(upload["path"], "/v1/blobs")
+            self.assertEqual(upload["authorization"], f"Bearer {srv.token}")
+            self.assertEqual(upload["content_type"], "image/png")
+            self.assertEqual(upload["body"], self.PNG)
+
+            self.assertEqual(await client.upload_image(self.JPEG), "blob_2")
+            self.assertEqual(srv.uploads[1]["content_type"], "image/jpeg")
+            self.assertEqual(await client.upload_image(self.WEBP), "blob_3")
+            self.assertEqual(srv.uploads[2]["content_type"], "image/webp")
+            self.assertEqual(
+                await client.upload_image(self.PNG, "image/png"), "blob_4"
+            )
+
+    @async_test()
+    async def test_upload_image_rejects_bad_type_size_and_missing_file(self) -> None:
+        with FakeBlobServer() as srv, tempfile.TemporaryDirectory() as tmp:
+            client = self._client(srv)
+            for bad in (b"", b"not an image", b"GIF89a...."):
+                with self.assertRaises(ValueError):
+                    await client.upload_image(bad)
+            with self.assertRaises(ValueError):
+                await client.upload_image(self.PNG, "image/jpeg")
+            with self.assertRaises(ValueError):
+                await client.upload_image(self.PNG, "image/gif")
+            with self.assertRaises(ValueError):
+                await client.upload_image(self.PNG + b"x" * MAX_IMAGE_BYTES)
+            big_file = Path(tmp) / "big.png"
+            with big_file.open("wb") as fh:
+                fh.write(self.PNG)
+                fh.truncate(MAX_IMAGE_BYTES + 1)
+            with self.assertRaises(ValueError):
+                await client.upload_image(big_file)
+            with self.assertRaises(FileNotFoundError):
+                await client.upload_image(Path(tmp) / "missing.png")
+            self.assertEqual(srv.uploads, [])
+
+    @async_test()
+    async def test_upload_image_maps_http_errors_and_refuses_redirect(self) -> None:
+        with FakeBlobServer() as srv, FakeBlobServer() as other:
+            client = self._client(srv)
+            cases = [
+                (400, "invalid", "bad image"),
+                (401, "unauthorized", "bad token"),
+                (403, "forbidden", "lacks trigger"),
+                (413, "invalid", "too large"),
+                (429, "overloaded", "stored blob limit"),
+                (500, "internal", "boom"),
+            ]
+            for status, code, message in cases:
+                srv.error = (status, code, message)
+                with self.assertRaises(WeftlineError) as cm:
+                    await client.upload_image(self.PNG)
+                self.assertEqual(cm.exception.code, code)
+                self.assertEqual(cm.exception.message, message)
+
+            srv.error = None
+            srv.redirect_to = f"{other.url}/v1/blobs"
+            with self.assertRaises(WeftlineError) as cm:
+                await client.upload_image(self.PNG)
+            self.assertIn("redirect", cm.exception.message.lower())
+            self.assertEqual(other.uploads, [])
+
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                dead_port = sock.getsockname()[1]
+            dead = WeftlineClient(
+                f"ws://127.0.0.1:{dead_port}/plugin/v1", srv.token, "test/0.1.0"
+            )
+            with self.assertRaises(ConnectionLost):
+                await dead.upload_image(self.PNG)
+
+    @async_test()
+    async def test_upload_image_cancellation_aborts_in_flight_request(self) -> None:
+        with FakeBlobServer() as srv:
+            gate = threading.Event()
+            srv.upload_gate = gate
+            client = self._client(srv)
+            task = asyncio.create_task(client.upload_image(self.PNG))
+            await asyncio.wait_for(
+                asyncio.to_thread(srv.upload_started.wait, 5), 10
+            )
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual(len(srv.uploads), 1)
+
+
+class HookReadyTests(unittest.TestCase):
+    @async_test()
+    async def test_request_from_hook_waits_until_initialize_finishes(self) -> None:
+        core = FakeCore(plugin="approval")
+        core.init_gate = asyncio.Event()
+        await core.start()
+        hook_started = asyncio.Event()
+        client: WeftlineClient | None = None
+
+        async def on_hook(params: dict) -> dict:
+            hook_started.set()
+            assert client is not None
+            await client.request("session.reset", {"session": "default"}, timeout=5)
+            return {"action": "continue"}
+
+        client = WeftlineClient(
+            core.url,
+            core.token,
+            "approval/0.1.0",
+            hooks=["tool.before"],
+            on_hook=on_hook,
+            initial_backoff=0.01,
+            max_backoff=0.05,
+        )
+        task = asyncio.create_task(client.run())
+        try:
+            await asyncio.wait_for(core.handshake_queue.get(), 5)
+            hook_task = asyncio.create_task(core.call_hook(HOOK_PARAMS))
+            await asyncio.wait_for(hook_started.wait(), 5)
+            self.assertEqual(core.resets, [])
+            core.init_gate.set()
+            answer = await asyncio.wait_for(hook_task, 5)
+            self.assertEqual(answer, {"action": "continue"})
+            self.assertEqual(core.resets, [{"session": "default"}])
+            await asyncio.wait_for(client.wait_ready(), 5)
+        finally:
+            await stop_client(client, task)
+            await core.stop()
 
 
 class ClientTests(unittest.TestCase):
@@ -1251,6 +1525,150 @@ class RealCoreSteerTests(unittest.TestCase):
                         )
                     )
                 finally:
+                    await chat.stop()
+                    if client is not None and client_task is not None:
+                        await stop_client(client, client_task)
+                    if hook_client is not None and hook_task is not None:
+                        await hook_client.close()
+                        with contextlib.suppress(
+                            FatalError,
+                            ConnectionLost,
+                            asyncio.CancelledError,
+                            TimeoutError,
+                        ):
+                            await asyncio.wait_for(hook_task, 5)
+                    await core.stop()
+        finally:
+            await llm.stop()
+
+
+class RealCoreImageTests(unittest.TestCase):
+    @async_test(60)
+    async def test_cli_image_reaches_model_after_text_with_vision(self) -> None:
+        tests_dir = str(Path(__file__).resolve().parent)
+        if tests_dir not in sys.path:
+            sys.path.insert(0, tests_dir)
+        from test_compact import (
+            CLI_TOKEN,
+            COMPACT_TOKEN,
+            CoreProcess,
+            FakeLlm,
+            find_core_binary,
+        )
+
+        core_bin = find_core_binary()
+        if core_bin is None:
+            self.skipTest("weftline binary not found")
+
+        payload = b"\x89PNG\r\n\x1a\n" + b"SECRET-REAL-CORE-IMAGE"
+        llm = FakeLlm(lambda req: {"type": "text", "text": "I see the image."})
+        await llm.start()
+        hook_client: WeftlineClient | None = None
+        hook_task: asyncio.Task | None = None
+        client: WeftlineClient | None = None
+        client_task: asyncio.Task | None = None
+        repl_task: asyncio.Task | None = None
+        q: asyncio.Queue[str | None] = asyncio.Queue()
+        out = io.StringIO()
+        chat = Chat(None, "assistant", "default", out=out)
+        try:
+            with tempfile.TemporaryDirectory(prefix="weftline-cli-image-") as tmp:
+                core_dir = Path(tmp)
+                core = CoreProcess(
+                    core_bin,
+                    core_dir,
+                    llm_base_url=llm.base_url,
+                    hook_timeout="5s",
+                )
+                config = core.config_path.read_text(encoding="utf-8").replace(
+                    '    model: "main-model"\n',
+                    '    model: "main-model"\n    vision: true\n',
+                    1,
+                )
+                core.config_path.write_text(config, encoding="utf-8")
+                image_path = core_dir / "my image.png"
+                image_path.write_bytes(payload)
+                try:
+                    await core.start()
+                    hook_client = WeftlineClient(
+                        core.ws_url,
+                        COMPACT_TOKEN,
+                        "dummy-hook/0.1.0",
+                        hooks=["model.before"],
+                        on_hook=lambda params: asyncio.sleep(
+                            0, result={"action": "continue"}
+                        ),
+                        initial_backoff=0.01,
+                        max_backoff=0.05,
+                    )
+                    hook_task = asyncio.create_task(hook_client.run())
+                    await asyncio.wait_for(hook_client.wait_ready(), 10)
+
+                    client = WeftlineClient(
+                        core.ws_url,
+                        CLI_TOKEN,
+                        "cli/0.1.0",
+                        on_event=chat.on_event,
+                        initial_backoff=0.01,
+                        max_backoff=0.05,
+                    )
+                    chat.client = client
+                    await client.subscribe(chat.subscription, FILTER)
+                    client_task = asyncio.create_task(client.run())
+                    await asyncio.wait_for(client.wait_ready(), 10)
+
+                    await q.put(f'/image "{image_path}"')
+                    await q.put("what is in this image?")
+                    repl_task = asyncio.create_task(chat.repl(q.get))
+
+                    async def finished() -> None:
+                        while (
+                            "I see the image." not in out.getvalue()
+                            or not chat.finished_runs
+                            or not out.getvalue().endswith("> ")
+                        ):
+                            await asyncio.sleep(0.01)
+
+                    await asyncio.wait_for(finished(), 30)
+                    await q.put("/quit")
+                    await asyncio.wait_for(repl_task, 10)
+
+                    rendered = out.getvalue()
+                    self.assertIn("[image] my image.png (", rendered)
+                    self.assertEqual(rendered.count("I see the image."), 1)
+                    self.assertNotIn("SECRET-REAL-CORE-IMAGE", rendered)
+                    self.assertEqual(len(llm.requests), 1)
+                    messages = llm.requests[0].get("messages", [])
+                    user_parts = None
+                    for message in messages:
+                        if message.get("role") == "user" and isinstance(
+                            message.get("content"), list
+                        ):
+                            user_parts = message["content"]
+                    self.assertIsNotNone(user_parts)
+                    assert user_parts is not None
+                    text_index = next(
+                        i
+                        for i, part in enumerate(user_parts)
+                        if part.get("type") == "text"
+                        and part.get("text") == "what is in this image?"
+                    )
+                    image_index = next(
+                        i
+                        for i, part in enumerate(user_parts)
+                        if part.get("type") == "image_url"
+                    )
+                    self.assertLess(text_index, image_index)
+                    image_url = user_parts[image_index]["image_url"]["url"]
+                    self.assertTrue(image_url.startswith("data:image/png;base64,"))
+                    self.assertEqual(
+                        base64.b64decode(image_url.split(",", 1)[1]), payload
+                    )
+                finally:
+                    if repl_task is not None and not repl_task.done():
+                        repl_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                            await asyncio.wait_for(repl_task, 5)
                     await chat.stop()
                     if client is not None and client_task is not None:
                         await stop_client(client, client_task)

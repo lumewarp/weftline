@@ -21,12 +21,19 @@ uv run plugins/cli/cli_chat.py --agent assistant
 | Input | Effect |
 |---|---|
 | `/upload <file>` | Upload a file and attach it to the next message |
+| `/image <file>` | Upload an image (PNG, JPEG, or WebP, up to 5 MiB) and attach it to the next message; up to 10 images |
 | `/download <ID> [dest]` | Download a file that the agent exported; never overwrites |
 | `/reset` | Clear the session history |
 | `/quit` | Exit |
-| `Ctrl-C` | Cancel the active file transfer, else the active run, else quit |
+| `Ctrl-C` | Cancel the active file or image transfer, else the active run, else quit |
 
 `/upload` and `/download` need a [workspace](../workspace_common/README.md#file-transfer) and `WORKSPACE_FILES_TOKEN`.
+
+## Images
+
+`/image <path>` uploads an image and attaches it to the next message; repeat it up to 10 times. Paths may be quoted and may start with `~`, and each successful command prints `[image] <name> (<size>) is attached to your next message`. The next message sends its text first and then the images in attachment order. When images are attached, pressing Enter on an empty line sends them without text; an empty line with no images is still ignored. `/reset` leaves attached images and files for the next message, and `/quit` exits without sending them. Ctrl-C cancels an image upload in progress (`[image] transfer cancelled`).
+
+If core refuses a message that has images with `invalid` (for example when the model has `vision: false`) or `not_found` (for example an expired blob), the CLI prints `[image] message not sent (...)`; the images from that message are dropped. Nothing is sent in its place: the CLI shows your text again, so you can send it without the images or attach them once more. Other start errors keep attached files and images for the next attempt as before.
 
 ## Steering
 
@@ -48,7 +55,7 @@ Ctrl-C still cancels an active transfer, else the active run, else pending reque
 | File | Responsibility |
 |---|---|
 | `cli_chat.py` | Chat loop, run control, and event display |
-| `cli_files.py` | `/upload` and `/download` |
+| `cli_files.py` | `/upload`, `/download`, and `/image` |
 | `terminal.py` | Line input and safe output |
 
 ## Tests
