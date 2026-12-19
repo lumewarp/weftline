@@ -44,6 +44,26 @@ curl http://127.0.0.1:8787/healthz
 # {"status":"ok"}
 ```
 
+### Copying Core into Another Image
+
+The binary in the image is statically linked (musl), so it runs in any Linux image, glibc or musl, without the rest of this image. Copy it the way you would copy `uv`:
+
+```dockerfile
+COPY --from=ghcr.io/lumewarp/weftline:latest /usr/local/bin/weftline /usr/local/bin/weftline
+```
+
+Core reads CA certificates from the system to verify HTTPS model endpoints and tool servers. If it finds none, it stops at startup with `cannot build LLM client: failed to build HTTP client: builder error`. Images such as `alpine`, `python:*-slim`, and `gcr.io/distroless/static` already include them; `debian:*-slim` and `ubuntu` do not, so install them:
+
+```dockerfile
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+To trust your own CA, add it to the system store of the image (`update-ca-certificates`), or point `SSL_CERT_FILE` at a PEM bundle (or `SSL_CERT_DIR` at a directory of certificates). Core then uses those instead of the system store, so put the public CAs in the bundle too if you still need them.
+
+The same image serves both uses: run it as core as shown above, or copy the binary out of it. Both use the same static binary.
+
 ### Operational Notes
 
 - **Terminate TLS in front of core.** Core does not serve TLS directly, while plugin tokens travel in `Authorization` headers. Place port `8787` behind a TLS-terminating reverse proxy before exposing it outside localhost.

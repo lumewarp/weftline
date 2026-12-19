@@ -1,10 +1,19 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.99-bookworm AS builder
+# One image, two uses:
+#
+# - Run it as core, as before (see docs/deployment.md).
+# - Copy the binary into your own image, the way uv's image is used:
+#
+#     COPY --from=ghcr.io/lumewarp/weftline:latest /usr/local/bin/weftline /usr/local/bin/weftline
+#
+#   The builder is Alpine, so the host target is musl and the binary is fully
+#   static: it runs in any Linux image, glibc or musl. That image needs CA
+#   certificates for HTTPS model endpoints; see docs/deployment.md.
+FROM rust:1.99-alpine AS builder
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake \
-    && rm -rf /var/lib/apt/lists/*
+# cmake and make build aws-lc (rustls); SQLite is bundled and built by cc.
+RUN apk add --no-cache musl-dev cmake make
 
 WORKDIR /src
 
