@@ -2,6 +2,8 @@ name: images
 
 # Builds and tests the three images. The release workflow calls this with a
 # version, and only then are they published; every other run is a rehearsal.
+# Core is built for amd64 and arm64, each on its own native runner; the
+# workspace images are amd64 only.
 on:
   push:
     branches: [main]
@@ -40,21 +42,32 @@ concurrency:
 
 jobs:
   image:
-    name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: weftline
+            arch: amd64
+            runner: ubuntu-latest
+            build: docker build -t weftline .
+          - name: weftline
+            arch: arm64
+            runner: ubuntu-24.04-arm
             build: docker build -t weftline .
           - name: weftline-workspace
+            arch: amd64
+            runner: ubuntu-latest
             build: plugins/workspace/build.sh weftline-workspace
           - name: weftline-workspace-slim
+            arch: amd64
+            runner: ubuntu-latest
             build: plugins/workspace-slim/build.sh weftline-workspace-slim
     env:
       NAME: ${{ matrix.name }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
       - name: Build
@@ -63,16 +76,16 @@ jobs:
         run: scripts/test-image.sh "$NAME" "$NAME"
       - name: Keep the image for publishing
         if: inputs.version != ''
-        run: docker save "$NAME" | zstd -q -o "$NAME.tar.zst"
+        run: docker save "$NAME" | zstd -q -o "$NAME-$ARCH.tar.zst"
       - uses: actions/upload-artifact@v4
         if: inputs.version != ''
         with:
-          name: image-${{ matrix.name }}
-          path: ${{ matrix.name }}.tar.zst
+          name: image-${{ matrix.name }}-${{ matrix.arch }}
+          path: ${{ matrix.name }}-${{ matrix.arch }}.tar.zst
           compression-level: 0
           retention-days: 1
 
-  # One job after all three, so a release never has only some of its images.
+  # One job after all builds, so a release never has only some of its images.
   publish:
     needs: image
     if: inputs.version != ''
@@ -96,12 +109,28 @@ jobs:
           # A pre-release gets only its own version; X.Y and latest follow stable releases.
           tags=("$VERSION")
           [[ "$VERSION" == *-* ]] || tags+=("${VERSION%.*}" latest)
+          # ghcr.io refuses the rest of the push that creates a package; the next one works.
+          retry() { "$@" || { sleep 10; "$@"; }; }
           for name in weftline weftline-workspace weftline-workspace-slim; do
-            zstd -dc "$name.tar.zst" | docker load
-            for tag in "${tags[@]}"; do
-              docker tag "$name" "$REGISTRY/$name:$tag"
-              # ghcr.io refuses the rest of the push that creates a package; the next one works.
-              docker push -q "$REGISTRY/$name:$tag" \
-                || { sleep 10; docker push -q "$REGISTRY/$name:$tag"; }
+            # Push each architecture by digest, then point every tag at one
+            # index that lists them all.
+            sources=()
+            for archive in "$name"-{amd64,arm64}.tar.zst; do
+              [[ -f "$archive" ]] || continue
+              docker rmi -f "$name" >/dev/null 2>&1 || true
+              zstd -dc "$archive" | docker load -q
+              docker tag "$name" "$REGISTRY/$name:$VERSION"
+              retry docker push -q "$REGISTRY/$name:$VERSION"
+              digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+                "$REGISTRY/$name:$VERSION" | grep -m1 "^$REGISTRY/$name@")"
+              sources+=("$digest")
             done
+            if [[ ${#sources[@]} -eq 0 ]]; then
+              echo "::error::no image archive for $name"
+              exit 1
+            fi
+            refs=()
+            for tag in "${tags[@]}"; do refs+=(-t "$REGISTRY/$name:$tag"); done
+            retry docker buildx imagetools create "${refs[@]}" "${sources[@]}"
+            docker buildx imagetools inspect "$REGISTRY/$name:$VERSION"
           done

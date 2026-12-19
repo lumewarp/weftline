@@ -2,7 +2,7 @@
 
 ## Running Core with Docker
 
-Each release publishes `ghcr.io/lumewarp/weftline` for `linux/amd64`, tagged `X.Y.Z`, `X.Y`, and `latest`. Pre-releases only get their exact version. To build the image yourself instead:
+Each release publishes `ghcr.io/lumewarp/weftline` for `linux/amd64` and `linux/arm64`, tagged `X.Y.Z`, `X.Y`, and `latest`. Pre-releases only get their exact version. To build the image yourself instead:
 
 ```bash
 docker build -t weftline .
@@ -62,7 +62,7 @@ RUN apt-get update \
 
 To trust your own CA, add it to the system store of the image (`update-ca-certificates`), or point `SSL_CERT_FILE` at a PEM bundle (or `SSL_CERT_DIR` at a directory of certificates). Core then uses those instead of the system store, so put the public CAs in the bundle too if you still need them.
 
-The same image serves both uses: run it as core as shown above, or copy the binary out of it. Both use the same static binary.
+Docker picks the binary for your architecture (`linux/amd64` or `linux/arm64`). The same image serves both uses: run it as core as shown above, or copy the binary out of it. Both use the same static binary.
 
 ### Operational Notes
 
